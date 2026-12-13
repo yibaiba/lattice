@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { LatticeConfig, LocalIdentity, TaskRecord } from '../schema/index.js';
@@ -103,7 +104,21 @@ function capTextBytes(text: string, maxBytes: number): string {
 
 function toRepoRelative(repoRoot: string, rawFile?: string): string | undefined {
   if (!rawFile) return undefined;
-  const resolved = path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile);
+  let resolved = path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile);
+  if (path.isAbsolute(rawFile)) {
+    try {
+      if (fs.existsSync(resolved)) {
+        resolved = fs.realpathSync(resolved);
+      } else {
+        const dir = path.dirname(resolved);
+        if (fs.existsSync(dir)) {
+          resolved = path.join(fs.realpathSync(dir), path.basename(resolved));
+        }
+      }
+    } catch {
+      // Keep original resolved path
+    }
+  }
   const rel = path.relative(repoRoot, resolved);
   if (rel.startsWith('..')) return normalizeRelPath(rawFile);
   return normalizeRelPath(rel);
@@ -128,17 +143,19 @@ function setCounter(db: DatabaseSync, key: string, count: number, text = ''): vo
 function recordFlightEvent(
   db: DatabaseSync,
   input: NormalizedHookInput,
+  modelFamily: string,
   taskId: string | null,
   decision: HookDecision,
 ): void {
   try {
     db.prepare(
       `INSERT INTO hook_events(
-        event_name, client, task_id, decision, rule_id, bypassed, latency_ms, saved_bytes, detail, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        event_name, client, model_family, task_id, decision, rule_id, bypassed, latency_ms, saved_bytes, detail, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       input.event,
       input.client,
+      modelFamily || 'other',
       taskId,
       decision.decision,
       decision.ruleId ?? null,
@@ -222,7 +239,8 @@ export function evaluateHookEvent(
   }
 
   result.latencyMs = Math.round((performance.now() - t0) * 100) / 100;
-  recordFlightEvent(db, input, task?.id ?? null, result);
+  const modelFamily = task?.assigneeModel ?? identity.modelFamily ?? 'other';
+  recordFlightEvent(db, input, modelFamily, task?.id ?? null, result);
   return result;
 }
 
@@ -260,6 +278,13 @@ function handleSessionStart(
   }
 
   const lines: string[] = ['[Lattice Session Context]'];
+  const activeModel = task?.assigneeModel ?? identity.modelFamily ?? 'other';
+  const adaptive = config.adaptiveHarness[activeModel];
+  if (adaptive?.extraGroundReminder) {
+    lines.push(
+      `[Adaptive/${activeModel}] Verify real paths/symbols via 'lt map' / 'lt slice' / 'lt blast' before editing.`,
+    );
+  }
 
   if (task) {
     const nextStep = getNextStep(task);
@@ -318,7 +343,10 @@ function handleSessionStart(
     );
   }
 
-  const contextText = capTextBytes(lines.join('\n'), config.budget.maxSessionInjectBytes);
+  const injectCap = adaptive?.compactInject
+    ? Math.max(400, Math.round(config.budget.maxSessionInjectBytes * 0.6))
+    : config.budget.maxSessionInjectBytes;
+  const contextText = capTextBytes(lines.join('\n'), injectCap);
   return {
     decision: 'allow',
     additionalContext: contextText,

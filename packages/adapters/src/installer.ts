@@ -4,6 +4,8 @@ import path from 'node:path';
 import YAML from 'yaml';
 import {
   defaultConfig,
+  inoculateRepoFromBrain,
+  loadConfig,
   openStateDb,
   refreshRepoMap,
   registerRepo,
@@ -692,13 +694,26 @@ export function initProject(opts: InitOptions): InitResult {
     }
   }
 
-  // 5. Initialize SQLite state, register in global registry, and warm incremental Repo Map
+  // 5. Initialize SQLite state, register in global registry, warm Repo Map, and auto-inoculate from Global Brain
   let indexedFiles = 0;
   if (!dryRun) {
     const db = openStateDb(paths.stateDbPath);
     try {
       const scan = refreshRepoMap(db, paths.worktreeRoot);
       indexedFiles = scan.scanned;
+      if (opts.auto) {
+        const activeConfig = loadConfig(paths);
+        const inoc = inoculateRepoFromBrain(db, paths, activeConfig, {
+          actor: opts.actor || os.userInfo().username || 'dev',
+        });
+        if (inoc.inoculatedCount > 0) {
+          actions.push({
+            op: 'update',
+            path: paths.stateDbPath,
+            detail: `Auto-inoculated ${inoc.inoculatedCount} stack-matched vaccine(s) from Global Brain [${inoc.detectedStacks.join(',')}]`,
+          });
+        }
+      }
     } finally {
       db.close();
     }

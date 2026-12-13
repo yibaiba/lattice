@@ -3,6 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import {
   acquireLease,
+  applyRuleGraduations,
   archiveTask,
   buildHandoffPacket,
   buildTaskExplainBrief,
@@ -27,6 +28,7 @@ import {
   getStateFactHistory,
   getTaskById,
   initLivingSpec,
+  inoculateRepoFromBrain,
   listAllTasks,
   listCheckpoints,
   listLeases,
@@ -38,6 +40,7 @@ import {
   markSpecVerified,
   openStateDb,
   promoteChangeSpecToReady,
+  proposeRuleGraduations,
   queryRepoMap,
   readLogLines,
   recallRecentSessions,
@@ -49,6 +52,7 @@ import {
   resolveRepoPaths,
   rollbackToCheckpoint,
   runCapturedCommand,
+  runCrossModelRelay,
   runDeterministicGate,
   runTargetedMutationProbe,
   saveLesson,
@@ -359,15 +363,18 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
   // 4. handoff
   server.tool(
     'handoff',
-    'Generate a <300-token cold-start handoff brief, finish a session with breakpoint, or inspect chronological Flight Recorder replay with anomaly detection',
+    'Generate a <300-token cold-start handoff brief, finish a session with breakpoint, inspect Flight Recorder replay, or relay task to another headless AI client (diagnose/review/verify)',
     {
-      action: z.enum(['get', 'finish', 'replay']),
+      action: z.enum(['get', 'finish', 'replay', 'relay']),
       taskId: z.string().optional(),
       summary: z.string().optional(),
       decisions: z.array(z.string()).optional(),
       openLoops: z.array(z.string()).optional(),
       nextStep: z.string().optional(),
       limit: z.number().int().positive().optional(),
+      target: z.enum(['claude', 'codex', 'gemini', 'pi']).optional(),
+      mode: z.enum(['diagnose', 'review', 'verify', 'implement']).optional(),
+      dryRun: z.boolean().optional(),
     },
     async (args) => {
       try {
@@ -375,6 +382,19 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
           const taskId = args.taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
           if (args.action === 'replay') {
             return okJson(buildTaskReplay(db, taskId, args.limit ?? 80));
+          }
+          if (args.action === 'relay') {
+            if (!taskId) throw new Error('taskId is required for handoff(action="relay")');
+            if (!args.target)
+              throw new Error('target (claude|codex|gemini|pi) is required for relay');
+            return okJson(
+              runCrossModelRelay(db, paths, config, {
+                taskId,
+                target: args.target,
+                mode: args.mode ?? 'diagnose',
+                dryRun: args.dryRun,
+              }),
+            );
           }
           if (args.action === 'get') {
             if (!taskId) throw new Error('taskId is required for handoff(get)');
@@ -415,6 +435,8 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
         'compact',
         'check_stale',
         'export',
+        'graduate',
+        'inoculate',
       ]),
       query: z.string().optional(),
       id: z.string().optional(),
@@ -434,6 +456,10 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
       fixPattern: z.string().optional(),
       scope: z.enum(['repo', 'global']).optional(),
       limit: z.number().int().positive().optional(),
+      apply: z.boolean().optional(),
+      minHits: z.number().int().positive().optional(),
+      stackTags: z.array(z.string()).optional(),
+      dryRun: z.boolean().optional(),
     },
     async (args) => {
       try {
@@ -513,6 +539,23 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
               return okJson(checkStaleSpecs(db, paths));
             case 'export':
               return okJson({ markdown: renderMemoryDigestMarkdown(db, paths) });
+            case 'graduate':
+              return okJson(
+                args.apply
+                  ? applyRuleGraduations(db, paths, config, {
+                      minHits: args.minHits ?? 3,
+                      actor: identity.actor,
+                    })
+                  : proposeRuleGraduations(db, config, { minHits: args.minHits ?? 3 }),
+              );
+            case 'inoculate':
+              return okJson(
+                inoculateRepoFromBrain(db, paths, config, {
+                  stackTags: args.stackTags,
+                  actor: identity.actor,
+                  dryRun: args.dryRun,
+                }),
+              );
           }
         });
       } catch (err) {

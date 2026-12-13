@@ -38,6 +38,17 @@ export interface RepoStatsSummary {
   gatePassRate: number;
 }
 
+export interface ModelTelemetryEntry {
+  modelFamily: string;
+  totalHookEvents: number;
+  blockedCount: number;
+  hallucinationCount: number;
+  antiLazinessCount: number;
+  bypassedCount: number;
+  tasksHandled: number;
+  avgRejectRounds: number;
+}
+
 export interface DoctorCheck {
   name: string;
   ok: boolean;
@@ -127,6 +138,80 @@ export function getRepoStats(db: DatabaseSync, paths: RepoPaths): RepoStatsSumma
     totalGates,
     gatePassRate: totalGates > 0 ? Math.round((passedGates / totalGates) * 1000) / 10 : 100,
   };
+}
+
+/**
+ * Aggregates real hook interception & review-rejection telemetry grouped by model family
+ * (`claude`, `openai`, `gemini`, `other`) to calibrate adaptive harness policies.
+ */
+export function getModelTelemetryStats(db: DatabaseSync): ModelTelemetryEntry[] {
+  const hookRows = db
+    .prepare(
+      `SELECT
+         model_family,
+         COUNT(*) AS total,
+         SUM(CASE WHEN decision IN ('deny', 'block') THEN 1 ELSE 0 END) AS blocked,
+         SUM(CASE WHEN rule_id LIKE '%hallucination%' OR rule_id LIKE '%import%' OR detail LIKE '%Hallucination%' THEN 1 ELSE 0 END) AS halluc,
+         SUM(CASE WHEN rule_id LIKE 'no-%' OR detail LIKE '%Anti-Laziness%' THEN 1 ELSE 0 END) AS lazy,
+         SUM(CASE WHEN bypassed = 1 THEN 1 ELSE 0 END) AS bypassed
+       FROM hook_events
+       GROUP BY model_family`,
+    )
+    .all() as Array<{
+    model_family: string;
+    total: number;
+    blocked: number | null;
+    halluc: number | null;
+    lazy: number | null;
+    bypassed: number | null;
+  }>;
+
+  const taskRows = db
+    .prepare(
+      `SELECT
+         COALESCE(last_implementer_model, assignee_model, 'other') AS model_family,
+         COUNT(*) AS tasks_cnt,
+         AVG(reject_count) AS avg_rej
+       FROM tasks
+       WHERE assignee IS NOT NULL OR last_implementer IS NOT NULL
+       GROUP BY COALESCE(last_implementer_model, assignee_model, 'other')`,
+    )
+    .all() as Array<{ model_family: string; tasks_cnt: number; avg_rej: number | null }>;
+
+  const map = new Map<string, ModelTelemetryEntry>();
+  const ensure = (mf: string): ModelTelemetryEntry => {
+    let e = map.get(mf);
+    if (!e) {
+      e = {
+        modelFamily: mf,
+        totalHookEvents: 0,
+        blockedCount: 0,
+        hallucinationCount: 0,
+        antiLazinessCount: 0,
+        bypassedCount: 0,
+        tasksHandled: 0,
+        avgRejectRounds: 0,
+      };
+      map.set(mf, e);
+    }
+    return e;
+  };
+
+  for (const r of hookRows) {
+    const e = ensure(r.model_family || 'other');
+    e.totalHookEvents = Number(r.total ?? 0);
+    e.blockedCount = Number(r.blocked ?? 0);
+    e.hallucinationCount = Number(r.halluc ?? 0);
+    e.antiLazinessCount = Number(r.lazy ?? 0);
+    e.bypassedCount = Number(r.bypassed ?? 0);
+  }
+  for (const r of taskRows) {
+    const e = ensure(r.model_family || 'other');
+    e.tasksHandled = Number(r.tasks_cnt ?? 0);
+    e.avgRejectRounds = Math.round(Number(r.avg_rej ?? 0) * 100) / 100;
+  }
+
+  return [...map.values()].sort((a, b) => b.totalHookEvents - a.totalHookEvents);
 }
 
 export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[] {

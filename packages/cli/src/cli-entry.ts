@@ -8,6 +8,7 @@ import {
 } from '@lattice/adapters';
 import {
   acquireLease,
+  applyRuleGraduations,
   archiveTask,
   buildHandoffPacket,
   buildTaskExplainBrief,
@@ -29,12 +30,14 @@ import {
   getAllRegisteredRepoStatuses,
   getMemoryDetail,
   getMemoryTimeline,
+  getModelTelemetryStats,
   getReadyTasks,
   getRepoStats,
   getRepoStatus,
   getStateFactHistory,
   getTaskById,
   initLivingSpec,
+  inoculateRepoFromBrain,
   listAllTasks,
   listCheckpoints,
   listLeases,
@@ -45,7 +48,10 @@ import {
   loadLocalIdentity,
   markSpecVerified,
   openStateDb,
+  pickArenaWinner,
   promoteChangeSpecToReady,
+  promoteLessonToBrain,
+  proposeRuleGraduations,
   queryRepoMap,
   readLogLines,
   recallRecentSessions,
@@ -57,8 +63,10 @@ import {
   resolveRepoPaths,
   rollbackToCheckpoint,
   runCapturedCommand,
+  runCrossModelRelay,
   runDeterministicGate,
   runHookFast,
+  runModelArena,
   runRepoDoctor,
   saveLesson,
   saveSessionMemory,
@@ -74,6 +82,8 @@ import {
   verifyTaskGrounding,
   type HookClient,
   type ModelFamily,
+  type RelayMode,
+  type RelayTarget,
   type Rigor,
   type Role,
   type TaskStatus,
@@ -938,7 +948,15 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--fingerprint <fp>', 'Error fingerprint that triggers this vaccine')
     .option('--fix <pattern>', 'Fix pattern')
     .option('--topic <key>', 'Topic key (supersedes older lesson)')
-    .option('--global', 'Save to ~/.lattice/lessons.jsonl for all repos', false)
+    .option(
+      '--global',
+      'Save to ~/.lattice/lessons.jsonl & ~/.lattice/brain.sqlite for all repos',
+      false,
+    )
+    .option(
+      '--tags <tag...>',
+      'Tech-stack tags when saving to global brain (auto-detected if omitted)',
+    )
     .action((rule: string, opts) => {
       const { paths, config, identity, db } = openCtx(globalCwd());
       try {
@@ -952,7 +970,79 @@ export async function runMainCli(argv: string[]): Promise<void> {
           fixPattern: opts.fix as string | undefined,
           scope: opts.global ? 'global' : 'repo',
         });
+        if (opts.global) {
+          promoteLessonToBrain(l, paths.worktreeRoot, (opts.tags as string[] | undefined) ?? []);
+        }
         printOut(l, globalJson(), `Recorded ${l.scope} pitfall vaccine ${l.id}`);
+      } finally {
+        db.close();
+      }
+    });
+
+  memCmd
+    .command('graduate')
+    .description(
+      'Promote recurring Pitfall Vaccines into deterministic .lattice/lattice.yaml hard rules',
+    )
+    .option('--min-hits <n>', 'Minimum hit count threshold', '3')
+    .option('--apply', 'Apply proposed hard rules into lattice.yaml', false)
+    .action((opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const minHits = Number.parseInt(opts.minHits as string, 10);
+        if (opts.apply) {
+          const res = applyRuleGraduations(db, paths, config, { minHits, actor: identity.actor });
+          printOut(
+            res,
+            globalJson(),
+            res.graduated.length === 0
+              ? 'No vaccines eligible for graduation.'
+              : `Graduated ${res.graduated.length} vaccine(s) into ${res.configPath}:\n` +
+                  res.graduated
+                    .map(
+                      (g) =>
+                        `  + ${g.proposedRule.id} (${g.proposedRule.action}): ${g.proposedRule.message}`,
+                    )
+                    .join('\n'),
+          );
+          return;
+        }
+        const proposals = proposeRuleGraduations(db, config, { minHits });
+        printOut(
+          proposals,
+          globalJson(),
+          proposals.length === 0
+            ? 'No vaccines eligible for graduation.'
+            : proposals
+                .map(
+                  (p) =>
+                    `  [${p.proposedRule.action}] ${p.proposedRule.id} <- ${p.lesson.id} (${p.rationale})`,
+                )
+                .join('\n'),
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  memCmd
+    .command('inoculate')
+    .description('Auto-inoculate this repo with stack-matched lessons from ~/.lattice/brain.sqlite')
+    .option('--tags <tag...>', 'Explicit tech-stack tags override')
+    .option('--dry-run', 'Preview matching global brain lessons without importing', false)
+    .action((opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const res = inoculateRepoFromBrain(db, paths, config, {
+          stackTags: opts.tags as string[] | undefined,
+          actor: identity.actor,
+          dryRun: Boolean(opts.dryRun),
+        });
+        printOut(
+          res,
+          globalJson(),
+          `Stacks: [${res.detectedStacks.join(', ')}] | matched=${res.matched.length}, ${res.dryRun ? 'dry-run' : `inoculated=${res.inoculatedCount}`}`,
+        );
       } finally {
         db.close();
       }
@@ -1492,6 +1582,100 @@ export async function runMainCli(argv: string[]): Promise<void> {
       }
     });
 
+  // --- relay / arena ---
+  program
+    .command('relay <taskId>')
+    .description(
+      'Cross-model headless handoff relay (diagnose, independent review, verify, or implement)',
+    )
+    .requiredOption('--to <client>', 'Target headless client: claude|codex|gemini|pi')
+    .option('--mode <mode>', 'diagnose|review|verify|implement', 'diagnose')
+    .option('--cmd <shellCmd>', 'Custom headless command override')
+    .option('--timeout <sec>', 'Timeout seconds', '120')
+    .option('--dry-run', 'Preview assembled prompt without invoking external CLI', false)
+    .action((taskId: string, opts) => {
+      const { paths, config, db } = openCtx(globalCwd());
+      try {
+        const res = runCrossModelRelay(db, paths, config, {
+          taskId,
+          target: opts.to as RelayTarget,
+          mode: opts.mode as RelayMode,
+          commandOverride: opts.cmd as string | undefined,
+          timeoutSec: Number.parseInt(opts.timeout as string, 10),
+          dryRun: Boolean(opts.dryRun),
+        });
+        printOut(
+          res,
+          globalJson(),
+          res.dryRun
+            ? res.prompt
+            : `Relay ${res.target}/${res.mode} exited ${res.exitCode} (${res.durationMs}ms)${
+                res.verdict ? ` -> verdict=${res.verdict.decision}` : ''
+              }${res.sessionId ? ` -> saved session ${res.sessionId}` : ''}`,
+        );
+        if (res.exitCode !== 0) process.exitCode = res.exitCode;
+      } finally {
+        db.close();
+      }
+    });
+
+  const arenaCmd = program
+    .command('arena')
+    .description('Run multi-model isolated worktree race and pick objective winner');
+
+  arenaCmd
+    .command('run <taskId>')
+    .requiredOption('--models <list>', 'Comma-separated targets, e.g. claude,codex')
+    .option('--mutate', 'Include diff mutation kill score in ranking', false)
+    .option('--test-cmd <cmd>', 'Test command for mutation scoring')
+    .option('--timeout <sec>', 'Per-model timeout seconds', '180')
+    .action((taskId: string, opts) => {
+      const { paths, config, db } = openCtx(globalCwd());
+      try {
+        const models = String(opts.models)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean) as RelayTarget[];
+        const res = runModelArena(db, paths, config, {
+          taskId,
+          candidates: models.map((m) => ({ name: m, target: m })),
+          mutate: Boolean(opts.mutate),
+          testCommand: opts.testCmd as string | undefined,
+          timeoutSec: Number.parseInt(opts.timeout as string, 10),
+        });
+        printOut(
+          res,
+          globalJson(),
+          `Arena ${res.taskId} winner: ${res.winner ?? 'none'}\n` +
+            res.candidates
+              .map(
+                (c, i) =>
+                  `  #${i + 1} ${c.name} | score=${c.score} gate=${c.gatePassed ? 'PASS' : 'FAIL'} kill=${c.killScore}% diff=${c.diffLines}L escapes=${c.escapeCount}`,
+              )
+              .join('\n'),
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  arenaCmd
+    .command('pick <taskId> <winner>')
+    .description('Merge chosen arena candidate branch and clean up arena worktrees')
+    .action((taskId: string, winner: string) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const res = pickArenaWinner(db, paths, taskId, winner);
+        printOut(
+          res,
+          globalJson(),
+          `Merged arena winner ${res.mergedBranch} and cleaned ${res.cleanedWorktrees} worktree(s).`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
   // --- hook test / sync / status / stats / doctor / mcp ---
   const hookCmd = program.command('hook').description('Hook utilities (dry-run test your rules)');
   hookCmd
@@ -1561,7 +1745,33 @@ export async function runMainCli(argv: string[]): Promise<void> {
   program
     .command('stats')
     .option('--all', 'Aggregate ROI stats across all registered repos', false)
+    .option(
+      '--by-model',
+      'Break down hook blocks, hallucinations, and rejections by model family',
+      false,
+    )
     .action((opts) => {
+      if (opts.byModel) {
+        const { db } = openCtx(globalCwd());
+        try {
+          const rows = getModelTelemetryStats(db);
+          printOut(
+            rows,
+            globalJson(),
+            rows.length === 0
+              ? 'No model telemetry recorded yet.'
+              : rows
+                  .map(
+                    (r) =>
+                      `${r.modelFamily.padEnd(8)} hooks=${r.totalHookEvents} blocked=${r.blockedCount} halluc=${r.hallucinationCount} lazy=${r.antiLazinessCount} tasks=${r.tasksHandled} avgRejects=${r.avgRejectRounds}`,
+                  )
+                  .join('\n'),
+          );
+        } finally {
+          db.close();
+        }
+        return;
+      }
       if (opts.all) {
         const all = getAllRegisteredRepoStats();
         printOut(
