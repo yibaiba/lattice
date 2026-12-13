@@ -1,3 +1,4 @@
 export * from './skills.js';
 export * from './detect.js';
+export * from './pi-extension.js';
 export * from './installer.js';

@@ -39,7 +39,7 @@ export type CanonicalHookEvent =
 
 export interface NormalizedHookInput {
   event: CanonicalHookEvent;
-  client: 'claude' | 'gemini' | 'codex' | 'cursor';
+  client: 'claude' | 'gemini' | 'codex' | 'cursor' | 'pi';
   cwd: string;
   sessionId?: string;
   toolName?: string;

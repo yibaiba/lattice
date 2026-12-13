@@ -155,6 +155,7 @@ export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[]
     '.cursor/mcp.json',
     '.cursor/hooks.json',
     '.codex/hooks.json',
+    '.pi/mcp.json',
     'opencode.json',
   ];
   for (const rel of jsonConfigs) {

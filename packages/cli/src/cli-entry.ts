@@ -85,12 +85,20 @@ function openCtx(cwd?: string) {
 }
 
 function collectTargets(opts: Record<string, unknown>): AdapterTarget[] {
-  if (opts.all) return ['claude', 'gemini', 'codex', 'cursor', 'opencode', 'antigravity'];
+  if (opts.all) return ['claude', 'gemini', 'codex', 'cursor', 'opencode', 'antigravity', 'pi'];
   const list: AdapterTarget[] = [];
-  for (const t of ['claude', 'gemini', 'codex', 'cursor', 'opencode', 'antigravity'] as const) {
+  for (const t of [
+    'claude',
+    'gemini',
+    'codex',
+    'cursor',
+    'opencode',
+    'antigravity',
+    'pi',
+  ] as const) {
     if (opts[t]) list.push(t);
   }
-  return list.length > 0 ? list : ['claude', 'gemini', 'codex', 'cursor'];
+  return list.length > 0 ? list : ['claude', 'gemini', 'codex', 'cursor', 'pi'];
 }
 
 export async function runMainCli(argv: string[]): Promise<void> {
@@ -122,6 +130,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--codex', 'Configure Codex CLI')
     .option('--cursor', 'Configure Cursor')
     .option('--opencode', 'Configure OpenCode')
+    .option('--pi', 'Configure Pi coding agent (.pi/extensions, skills, mcp)')
     .option('--all', 'Configure all supported clients')
     .action((opts) => {
       const res = initProject({
@@ -155,6 +164,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--codex', 'Codex CLI')
     .option('--cursor', 'Cursor')
     .option('--opencode', 'OpenCode')
+    .option('--pi', 'Pi coding agent')
     .option('--all', 'All clients')
     .action((opts) => {
       const res = upgradeProject({
@@ -1007,7 +1017,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
   const hookCmd = program.command('hook').description('Hook utilities (dry-run test your rules)');
   hookCmd
     .command('test <event>')
-    .option('-c, --client <client>', 'claude|gemini|codex|cursor', 'claude')
+    .option('-c, --client <client>', 'claude|gemini|codex|cursor|pi', 'claude')
     .option('--payload <json>', 'JSON stdin payload', '{}')
     .action((event: string, opts) => {
       const res = runHookFast({

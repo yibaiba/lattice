@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { runHookFast, type HookClient } from '@lattice/core/hook-fast';
 
-const VALID_CLIENTS = new Set<HookClient>(['claude', 'gemini', 'codex', 'cursor']);
+const VALID_CLIENTS = new Set<HookClient>(['claude', 'gemini', 'codex', 'cursor', 'pi']);
 
 export async function runHookCliFast(args: string[]): Promise<void> {
   const event = args[0] ?? 'pre_tool';

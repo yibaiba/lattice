@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { CanonicalHookEvent, HookDecision, NormalizedHookInput } from './engine.js';
 
-export type HookClient = 'claude' | 'gemini' | 'codex' | 'cursor';
+export type HookClient = 'claude' | 'gemini' | 'codex' | 'cursor' | 'pi';
 
 export interface SerializedHookResponse {
   exitCode: number;
@@ -13,13 +13,19 @@ export interface SerializedHookResponse {
 const EVENT_ALIASES: Record<string, CanonicalHookEvent> = {
   session_start: 'session_start',
   sessionstart: 'session_start',
+  before_agent_start: 'session_start',
+  beforeagentstart: 'session_start',
   pre_tool: 'pre_tool',
   pretooluse: 'pre_tool',
+  tool_call: 'pre_tool',
+  toolcall: 'pre_tool',
   beforetool: 'pre_tool',
   beforeshellexecution: 'pre_tool',
   beforefileedit: 'pre_tool',
   post_tool: 'post_tool',
   posttooluse: 'post_tool',
+  tool_result: 'post_tool',
+  toolresult: 'post_tool',
   aftertool: 'post_tool',
   afterfileedit: 'post_tool',
   subagent_start: 'subagent_start',
@@ -28,8 +34,12 @@ const EVENT_ALIASES: Record<string, CanonicalHookEvent> = {
   subagentstop: 'subagent_stop',
   stop: 'stop',
   afteragent: 'stop',
+  agent_end: 'stop',
+  agentend: 'stop',
   pre_compact: 'pre_compact',
   precompact: 'pre_compact',
+  session_before_compact: 'pre_compact',
+  sessionbeforecompact: 'pre_compact',
 };
 
 export function canonicalizeEventName(raw: string): CanonicalHookEvent {
@@ -86,13 +96,14 @@ export function normalizeHookStdin(
     parsed.filePath,
   );
 
-  // Extract proposed new text across Write / Edit / MultiEdit / replace payloads
+  // Extract proposed new text across Write / Edit / MultiEdit / replace / Pi edit payloads
   let content = pickStr(
     toolInput.content,
     toolInput.Content,
     toolInput.new_string,
     toolInput.newString,
     toolInput.new_str,
+    toolInput.newText,
     toolInput.Replacement,
     toolInput.replacement,
     parsed.new_content,
@@ -290,6 +301,28 @@ export function serializeHookDecision(
       stdout: decision.additionalContext
         ? JSON.stringify({ agent_message: decision.additionalContext })
         : '{}',
+      stderr: '',
+    };
+  }
+
+  if (client === 'pi') {
+    if (decision.decision === 'deny' || decision.decision === 'block') {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          block: true,
+          reason: decision.reason ?? 'Blocked by Lattice hook',
+          ...(decision.ruleId ? { ruleId: decision.ruleId } : {}),
+        }),
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        block: false,
+        ...(decision.additionalContext ? { additionalContext: decision.additionalContext } : {}),
+      }),
       stderr: '',
     };
   }

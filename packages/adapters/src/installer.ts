@@ -15,6 +15,7 @@ import {
   type SyncMode,
 } from '@lattice/core';
 import { buildAutoConfig, type DetectedRepoProfile } from './detect.js';
+import { renderPiExtension } from './pi-extension.js';
 import {
   AGENTS_MD_SNIPPET,
   LATTICE_DEV_SKILL_MD,
@@ -23,7 +24,8 @@ import {
   LATTICE_MARKER_START,
 } from './skills.js';
 
-export type AdapterTarget = 'claude' | 'gemini' | 'codex' | 'cursor' | 'opencode' | 'antigravity';
+export type AdapterTarget =
+  'claude' | 'gemini' | 'codex' | 'cursor' | 'opencode' | 'antigravity' | 'pi';
 
 export interface InitOptions {
   cwd: string;
@@ -513,6 +515,39 @@ export function initProject(opts: InitOptions): InitResult {
     );
   }
 
+  if (targetSet.has('pi')) {
+    writeFileManaged(
+      path.join(paths.worktreeRoot, '.pi', 'extensions', 'lattice.ts'),
+      renderPiExtension(bin),
+      actions,
+      dryRun,
+      'Pi native extension (hooks + TUI commands)',
+    );
+    writeFileManaged(
+      path.join(paths.worktreeRoot, '.pi', 'skills', 'lattice-dev', 'SKILL.md'),
+      LATTICE_DEV_SKILL_MD,
+      actions,
+      dryRun,
+      'Pi skill: lattice-dev',
+    );
+    writeFileManaged(
+      path.join(paths.worktreeRoot, '.pi', 'skills', 'lattice-audit', 'SKILL.md'),
+      LATTICE_AUDIT_SKILL_MD,
+      actions,
+      dryRun,
+      'Pi skill: lattice-audit',
+    );
+    const piMcpPath = path.join(paths.worktreeRoot, '.pi', 'mcp.json');
+    const mergedPiMcp = mergeMcpJson(readJsonObj(piMcpPath), bin, 'mcpServers');
+    writeFileManaged(
+      piMcpPath,
+      JSON.stringify(mergedPiMcp, null, 2) + '\n',
+      actions,
+      dryRun,
+      'Pi MCP config (.pi/mcp.json)',
+    );
+  }
+
   // 4. Optional native Git pre-commit safety net (covers Antigravity / clients without PreToolUse hooks)
   if (opts.gitHooks && paths.isGitRepo) {
     const preCommitPath = path.join(paths.mainRepoRoot, '.git', 'hooks', 'pre-commit');
@@ -589,12 +624,20 @@ export function uninstallProject(cwd: string, dryRun = false): PlannedAction[] {
     path.join(paths.worktreeRoot, '.agents', 'skills', 'lattice-audit'),
     path.join(paths.worktreeRoot, '.claude', 'skills', 'lattice-dev'),
     path.join(paths.worktreeRoot, '.claude', 'skills', 'lattice-audit'),
+    path.join(paths.worktreeRoot, '.pi', 'skills', 'lattice-dev'),
+    path.join(paths.worktreeRoot, '.pi', 'skills', 'lattice-audit'),
   ];
   for (const dir of skillDirs) {
     if (fs.existsSync(dir)) {
       actions.push({ op: 'delete', path: dir, detail: 'Remove managed Lattice skill' });
       if (!dryRun) fs.rmSync(dir, { recursive: true, force: true });
     }
+  }
+
+  const piExtPath = path.join(paths.worktreeRoot, '.pi', 'extensions', 'lattice.ts');
+  if (fs.existsSync(piExtPath)) {
+    actions.push({ op: 'delete', path: piExtPath, detail: 'Remove managed Pi extension' });
+    if (!dryRun) fs.unlinkSync(piExtPath);
   }
 
   // 3. Remove lattice entries from JSON configs without losing user settings
@@ -635,6 +678,7 @@ export function uninstallProject(cwd: string, dryRun = false): PlannedAction[] {
   stripMcpFromJson('.cursor/mcp.json', 'mcpServers');
   stripMcpFromJson('.cursor/hooks.json', 'mcpServers');
   stripMcpFromJson('.codex/hooks.json', 'mcpServers');
+  stripMcpFromJson('.pi/mcp.json', 'mcpServers');
   stripMcpFromJson('opencode.json', 'mcp');
 
   // 4. Clean Codex config.toml block & Git pre-commit block

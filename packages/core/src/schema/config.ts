@@ -99,6 +99,7 @@ export const ClientTypeSchema = z.enum([
   'cursor',
   'opencode',
   'antigravity',
+  'pi',
   'cli',
 ]);
 export type ClientType = z.infer<typeof ClientTypeSchema>;

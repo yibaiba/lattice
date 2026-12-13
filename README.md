@@ -4,7 +4,7 @@ Next-generation, zero-bloat AI coding harness (**CLI + MCP + OpenSpec Living Spe
 
 - **Zero native compilation**: Pure TypeScript (ESM, Node `>= 22.13`) powered by built-in `node:sqlite` + FTS5.
 - **Minimal Git footprint**: Only `.lattice/{lattice.yaml, specs/, stream.jsonl}` live in Git (`merge=union` zero-conflict across machines & worktrees). All runtime state, SQLite indexes, and worktrees live in `.lattice/.local/` (`.gitignore`d).
-- **10 MCP Tools & 2 Skills**: Tight schema overhead for high routing accuracy and stable Prompt Cache across **Claude Code, Gemini CLI / Antigravity, Codex CLI, Cursor, and OpenCode**.
+- **10 MCP Tools & 2 Skills**: Tight schema overhead for high routing accuracy and stable Prompt Cache across **Claude Code, Gemini CLI / Antigravity, Codex CLI, Cursor, OpenCode, and Pi coding agent**.
 - **Built-in Anti-Laziness & Anti-Hallucination**: Real-time `PreToolUse` blocking of truncation placeholders (`// ... existing code`), `test.skip`, `@ts-ignore`, and tautological tests; `<5ms` `PostToolUse` import hallucination probe; SHA-bound deterministic gates; Doom-Loop error fingerprint breaker; and 3-retry Stop circuit breaker.
 
 ## Quick Start
