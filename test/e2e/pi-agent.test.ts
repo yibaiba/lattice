@@ -110,8 +110,20 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
     };
 
     type Handler = (event: Record<string, unknown>, ctx?: unknown) => unknown;
+    type ToolDef = {
+      name: string;
+      execute: (
+        id: string,
+        params: Record<string, unknown>,
+        signal?: unknown,
+        onUpdate?: unknown,
+        ctx?: unknown,
+      ) => Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }>;
+    };
     const listeners = new Map<string, Handler>();
+    const tools = new Map<string, ToolDef>();
     const commands = new Map<string, (args: string, ctx?: unknown) => unknown>();
+    const appendedEntries: Array<{ customType: string; data: Record<string, unknown> }> = [];
     const followUps: string[] = [];
     const notifications: Array<{ message: string; level?: string }> = [];
 
@@ -119,11 +131,17 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
       on: (event: string, handler: Handler) => {
         listeners.set(event, handler);
       },
+      registerTool: (tool: ToolDef) => {
+        tools.set(tool.name, tool);
+      },
       registerCommand: (
         name: string,
         opts: { description: string; handler: (args: string, ctx?: unknown) => unknown },
       ) => {
         commands.set(name, opts.handler);
+      },
+      appendEntry: (customType: string, data: Record<string, unknown>) => {
+        appendedEntries.push({ customType, data });
       },
       sendUserMessage: (content: string) => {
         followUps.push(content);
@@ -143,10 +161,15 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
       'agent_end',
       'before_agent_start',
       'session_before_compact',
+      'session_before_tree',
+      'session_compact',
+      'session_switch',
       'tool_call',
       'tool_result',
     ]);
+    expect([...tools.keys()].sort()).toEqual(['lattice_gate', 'lattice_ground', 'lattice_memory']);
     expect([...commands.keys()].sort()).toEqual([
+      'lattice-dream',
       'lattice-gate',
       'lattice-handoff',
       'lattice-mem',
@@ -221,21 +244,76 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
     expect(followUps).toHaveLength(3);
     expect(followUps[0]).toContain('Lattice Stop Gate 1/3');
 
-    // 5. session_before_compact snapshots cleanly
+    // 5. session_before_compact & session_before_tree persist via pi.appendEntry AND re-arm context injection!
     listeners.get('session_before_compact')!({}, mockCtx);
     expect(notifications.some((n) => n.message.includes('PreCompact'))).toBe(true);
+    expect(
+      appendedEntries.some(
+        (e) => e.customType === 'lattice-snapshot' && e.data.reason === 'compact',
+      ),
+    ).toBe(true);
+    // After compact, before_agent_start re-injects context cleanly (zero post-compact amnesia)
+    const startAfterCompact = listeners.get('before_agent_start')!(
+      { systemPrompt: 'BASE2' },
+      mockCtx,
+    ) as {
+      systemPrompt: string;
+    };
+    expect(startAfterCompact.systemPrompt).toContain(task.id);
 
-    // 6. TUI slash commands `/lattice-status`, `/lattice-remember`, `/lattice-mem` run real CLI
+    listeners.get('session_before_tree')!({}, mockCtx);
+    expect(
+      appendedEntries.some(
+        (e) => e.customType === 'lattice-snapshot' && e.data.reason === 'tree-switch',
+      ),
+    ).toBe(true);
+
+    // 6. Native Pi tools (`lattice_memory`, `lattice_ground`, `lattice_gate`) work without pi-mcp-adapter
+    const setFactToolRes = await tools
+      .get('lattice_memory')!
+      .execute(
+        'tc-1',
+        { action: 'set_fact', topicKey: 'orm', value: 'Drizzle only' },
+        undefined,
+        undefined,
+        mockCtx,
+      );
+    expect(setFactToolRes.isError).toBe(false);
+    expect(setFactToolRes.content[0]?.text).toContain('Drizzle only');
+
+    const exportToolRes = await tools
+      .get('lattice_memory')!
+      .execute('tc-2', { action: 'export' }, undefined, undefined, mockCtx);
+    expect(exportToolRes.isError).toBe(false);
+    expect(exportToolRes.content[0]?.text).toContain('# Lattice Memory Digest');
+    expect(exportToolRes.content[0]?.text).toContain('**orm**: Drizzle only');
+
+    const groundToolRes = await tools
+      .get('lattice_ground')!
+      .execute('tc-3', { action: 'map', query: 'ready' }, undefined, undefined, mockCtx);
+    expect(groundToolRes.isError).toBe(false);
+    expect(groundToolRes.content[0]?.text).toContain('src/auth/index.ts');
+
+    const statusToolRes = await tools
+      .get('lattice_gate')!
+      .execute('tc-4', { action: 'status' }, undefined, undefined, mockCtx);
+    expect(statusToolRes.isError).toBe(false);
+    expect(statusToolRes.content[0]?.text).toContain('"activeTasks": 1');
+
+    // 7. TUI slash commands `/lattice-status`, `/lattice-remember`, `/lattice-mem`, `/lattice-dream`
     commands.get('lattice-status')!('', mockCtx);
     expect(notifications.some((n) => n.message.includes('active=1'))).toBe(true);
 
-    commands.get('lattice-remember')!('orm=Drizzle only', mockCtx);
-    expect(notifications.some((n) => n.message.includes('Pinned fact orm = Drizzle only'))).toBe(
-      true,
-    );
+    commands.get('lattice-remember')!('api=Action POST/GET only', mockCtx);
+    expect(
+      notifications.some((n) => n.message.includes('Pinned fact api = Action POST/GET only')),
+    ).toBe(true);
 
-    commands.get('lattice-mem')!('Drizzle', mockCtx);
-    expect(notifications.some((n) => n.message.includes('Drizzle only'))).toBe(true);
+    commands.get('lattice-mem')!('export', mockCtx);
+    expect(notifications.some((n) => n.message.includes('# Lattice Memory Digest'))).toBe(true);
+
+    commands.get('lattice-dream')!('', mockCtx);
+    expect(notifications.some((n) => n.message.includes('Compacted memory'))).toBe(true);
 
     // 7. Uninstall cleans up all `.pi/` managed artifacts without deleting `.pi/mcp.json` user fields
     uninstallProject(repo);

@@ -608,6 +608,77 @@ export function maybeRunAutoDream(
   return report;
 }
 
+/**
+ * Renders a concise, human-readable Markdown digest (inspired by Claude Code MEMORY.md & pi-memory)
+ * directly from SQLite projections on demand—zero conflict-prone index files committed to Git.
+ */
+export function renderMemoryDigestMarkdown(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  opts: { maxFacts?: number; maxLessons?: number; maxSessions?: number } = {},
+): string {
+  const facts = listStateFacts(db, opts.maxFacts ?? 15);
+  const lessonsRows = db
+    .prepare(
+      'SELECT * FROM lessons WHERE superseded_by IS NULL ORDER BY hit_count DESC, created_at DESC LIMIT ?',
+    )
+    .all(opts.maxLessons ?? 15) as Array<Record<string, unknown>>;
+  const sessions = recallRecentSessions(db, { limit: opts.maxSessions ?? 5 });
+  const specs = checkStaleSpecs(db, paths);
+
+  const lines: string[] = [
+    `# Lattice Memory Digest (${path.basename(paths.mainRepoRoot)})`,
+    '',
+    '## Pinned Facts (Current Truth)',
+  ];
+  if (facts.length === 0) {
+    lines.push('- *(none)*');
+  } else {
+    for (const f of facts) {
+      lines.push(
+        `- **${f.topicKey}**: ${f.value} *(since ${f.validFrom.slice(0, 10)}, @${f.actor})*`,
+      );
+    }
+  }
+
+  lines.push('', '## Active Pitfall Vaccines');
+  if (lessonsRows.length === 0) {
+    lines.push('- *(none)*');
+  } else {
+    for (const r of lessonsRows) {
+      const globs = (JSON.parse(String(r.path_globs_json ?? '["**/*"]')) as string[]).join(', ');
+      const fix = String(r.fix_pattern ?? '');
+      lines.push(
+        `- \`${String(r.id)}\` [${globs}] (hits: ${Number(r.hit_count ?? 0)}): ${String(r.rule_text)}${fix ? ` -> ${fix}` : ''}`,
+      );
+    }
+  }
+
+  lines.push('', '## Recent Session Breakpoints');
+  if (sessions.length === 0) {
+    lines.push('- *(none)*');
+  } else {
+    for (const s of sessions) {
+      lines.push(
+        `- \`${s.id}\` (${s.branch || 'main'}, @${s.actor}): ${s.summary}${s.nextStep ? ` | Next: ${s.nextStep}` : ''}`,
+      );
+    }
+  }
+
+  lines.push('', '## Living Specs Health');
+  if (specs.length === 0) {
+    lines.push('- *(none)*');
+  } else {
+    for (const sp of specs) {
+      lines.push(
+        `- ${sp.stale ? '⚠️ STALE' : '✅ FRESH'} \`${sp.domain}\` (${sp.relPath}, +${sp.commitsSinceVerified}/${sp.threshold} commits)`,
+      );
+    }
+  }
+
+  return lines.join('\n') + '\n';
+}
+
 export interface CompactMemoryReport {
   supersededSessionsPruned: number;
   zombieLessonsArchived: number;

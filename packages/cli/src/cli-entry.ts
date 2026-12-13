@@ -43,6 +43,7 @@ import {
   recallRecentSessions,
   recordVerdict,
   releaseLease,
+  renderMemoryDigestMarkdown,
   renewLease,
   resolveActiveTask,
   resolveRepoPaths,
@@ -760,6 +761,19 @@ export async function runMainCli(argv: string[]): Promise<void> {
         const detail = getMemoryDetail(db, paths, id);
         if (!detail) throw new Error(`Memory item not found: ${id}`);
         printOut(detail, globalJson());
+      } finally {
+        db.close();
+      }
+    });
+
+  memCmd
+    .command('export')
+    .description('Render human-readable MEMORY.md-style digest from SQLite projections')
+    .action(() => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const markdown = renderMemoryDigestMarkdown(db, paths);
+        printOut({ markdown }, globalJson(), markdown.trimEnd());
       } finally {
         db.close();
       }

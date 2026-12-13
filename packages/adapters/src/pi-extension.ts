@@ -1,8 +1,12 @@
 /**
  * Generates a zero-dependency native Pi coding agent extension (`.pi/extensions/lattice.ts`).
  *
- * Uses `node:child_process` `spawnSync` with closed pipes and strict timeouts so Pi never
- * hangs on shutdown (preventing Trellis #662) and fails open if Lattice is unavailable.
+ * Combines the best patterns from Pi's memory ecosystem (click, pi-memory, pi-memory-dreaming,
+ * pi-cc-compact, and Pi's native tree/compaction API):
+ * - Native `pi.registerTool` tools (`lattice_memory`, `lattice_ground`, `lattice_gate`) working
+ *   even in vanilla Pi without `pi-mcp-adapter`
+ * - Native `pi.appendEntry` checkpoints & re-injection after `session_before_compact` / `session_before_tree` / `session_switch`
+ * - Closed-pipe, timeout-bounded `spawnSync` so Pi never hangs on shutdown (preventing Trellis #662)
  */
 export function renderPiExtension(commandBin: string): string {
   const parts = commandBin.trim().split(/\s+/).filter(Boolean);
@@ -36,12 +40,31 @@ interface PiExtensionContext {
   };
 }
 
+interface PiToolDef {
+  name: string;
+  label?: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  execute: (
+    toolCallId: string,
+    params: Record<string, unknown>,
+    signal?: unknown,
+    onUpdate?: unknown,
+    ctx?: PiExtensionContext,
+  ) => Promise<{ content: PiContentPart[]; isError?: boolean }>;
+}
+
 interface PiExtensionAPI {
-  on: (event: string, handler: (event: Record<string, unknown>, ctx?: PiExtensionContext) => unknown) => void;
+  on: (
+    event: string,
+    handler: (event: Record<string, unknown>, ctx?: PiExtensionContext) => unknown,
+  ) => void;
+  registerTool?: (tool: PiToolDef) => void;
   registerCommand?: (
     name: string,
     opts: { description: string; handler: (args: string, ctx?: PiExtensionContext) => unknown },
   ) => void;
+  appendEntry?: (customType: string, data: Record<string, unknown>) => void;
   sendUserMessage?: (content: string, opts?: Record<string, unknown>) => void;
   sendMessage?: (message: Record<string, unknown>, opts?: Record<string, unknown>) => void;
 }
@@ -109,7 +132,21 @@ function extractTextContent(content: unknown): string {
 export default function latticePiExtension(pi: PiExtensionAPI): void {
   let injectedThisSession = false;
 
-  // 1. Session context injection (capped <300 tokens, once per session for prompt-cache stability)
+  const snapshotAndReset = (reason: string, ctx?: PiExtensionContext) => {
+    injectedThisSession = false;
+    const cwd = ctx?.cwd ?? process.cwd();
+    const res = callLatticeHook('pre_compact', { cwd, reason }, cwd);
+    pi.appendEntry?.('lattice-snapshot', {
+      reason,
+      summary: res.additionalContext ?? '',
+      ts: new Date().toISOString(),
+    });
+    if (res.additionalContext) {
+      ctx?.ui?.notify?.(res.additionalContext, 'info');
+    }
+  };
+
+  // 1. Session context injection (capped <300 tokens; auto re-injects after compact or tree switch)
   pi.on('before_agent_start', (event, ctx) => {
     if (injectedThisSession) return;
     injectedThisSession = true;
@@ -129,11 +166,7 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
     const cwd = ctx?.cwd ?? process.cwd();
     const toolName = String(event.toolName ?? event.tool_name ?? '');
     const input = (event.input ?? event.tool_input ?? {}) as Record<string, unknown>;
-    const res = callLatticeHook(
-      'pre_tool',
-      { cwd, tool_name: toolName, tool_input: input },
-      cwd,
-    );
+    const res = callLatticeHook('pre_tool', { cwd, tool_name: toolName, tool_input: input }, cwd);
     if (res.block) {
       ctx?.ui?.notify?.(\`[Lattice] Blocked \${toolName}: \${res.reason ?? 'policy'}\`, 'warning');
       return { block: true, reason: res.reason ?? 'Blocked by Lattice policy' };
@@ -194,16 +227,132 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
     }
   });
 
-  // 5. Anti-amnesia snapshot before compaction
-  pi.on('session_before_compact', (_event, ctx) => {
-    const cwd = ctx?.cwd ?? process.cwd();
-    const res = callLatticeHook('pre_compact', { cwd }, cwd);
-    if (res.additionalContext) {
-      ctx?.ui?.notify?.(res.additionalContext, 'info');
-    }
+  // 5. Anti-amnesia across compaction, tree branching, and session switching
+  pi.on('session_before_compact', (_event, ctx) => snapshotAndReset('compact', ctx));
+  pi.on('session_compact', () => {
+    injectedThisSession = false;
+  });
+  pi.on('session_before_tree', (_event, ctx) => snapshotAndReset('tree-switch', ctx));
+  pi.on('session_switch', () => {
+    injectedThisSession = false;
   });
 
-  // Bonus native Pi TUI slash commands
+  // 6. Native Pi tools (work even in vanilla Pi without pi-mcp-adapter!)
+  if (typeof pi.registerTool === 'function') {
+    pi.registerTool({
+      name: 'lattice_memory',
+      label: 'Lattice Memory',
+      description:
+        '3-layer progressive disclosure memory (search -> timeline -> get), bi-temporal facts (set_fact/facts), pitfall vaccines (save_lesson), and AutoDream compact/export.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['search', 'timeline', 'get', 'set_fact', 'facts', 'save_lesson', 'save_session', 'compact', 'export'],
+          },
+          query: { type: 'string' },
+          id: { type: 'string' },
+          topicKey: { type: 'string' },
+          value: { type: 'string' },
+          summary: { type: 'string' },
+          trigger: { type: 'string' },
+          rule: { type: 'string' },
+          pathGlobs: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['action'],
+      },
+      async execute(_id, params, _signal, _onUpdate, ctx) {
+        const cwd = ctx?.cwd ?? process.cwd();
+        const action = String(params.action ?? 'facts');
+        let cliArgs: string[] = ['--json', 'mem', 'facts'];
+        if (action === 'search') {
+          cliArgs = ['--json', 'mem', 'search', String(params.query ?? '')];
+        } else if (action === 'timeline') {
+          cliArgs = ['--json', 'mem', 'timeline', ...(params.id ? [String(params.id)] : [])];
+        } else if (action === 'get') {
+          cliArgs = ['--json', 'mem', 'get', String(params.id ?? params.topicKey ?? '')];
+        } else if (action === 'set_fact') {
+          cliArgs = ['--json', 'mem', 'set', String(params.topicKey ?? ''), String(params.value ?? '')];
+        } else if (action === 'facts') {
+          cliArgs = ['--json', 'mem', 'facts', ...(params.topicKey ? [String(params.topicKey)] : [])];
+        } else if (action === 'save_session') {
+          cliArgs = [
+            '--json',
+            'mem',
+            'note',
+            String(params.summary ?? ''),
+            ...(params.topicKey ? ['--topic', String(params.topicKey)] : []),
+          ];
+        } else if (action === 'save_lesson') {
+          const globs = Array.isArray(params.pathGlobs) ? (params.pathGlobs as string[]) : [];
+          cliArgs = [
+            '--json',
+            'mem',
+            'lesson',
+            String(params.rule ?? ''),
+            '--trigger',
+            String(params.trigger ?? 'lesson'),
+            ...(globs.length > 0 ? ['--paths', ...globs] : []),
+          ];
+        } else if (action === 'compact') {
+          cliArgs = ['--json', 'mem', 'compact'];
+        } else if (action === 'export') {
+          cliArgs = ['mem', 'export'];
+        }
+        const res = runLatticeCli(cliArgs, cwd);
+        return { content: [{ type: 'text', text: res.output || '(empty)' }], isError: !res.ok };
+      },
+    });
+
+    pi.registerTool({
+      name: 'lattice_ground',
+      label: 'Lattice Ground',
+      description: 'Inspect real repository symbols (map) or targeted file#heading / file:line / file#symbol slices without guessing.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['map', 'slice'] },
+          query: { type: 'string' },
+          ref: { type: 'string' },
+        },
+        required: ['action'],
+      },
+      async execute(_id, params, _signal, _onUpdate, ctx) {
+        const cwd = ctx?.cwd ?? process.cwd();
+        const cliArgs =
+          params.action === 'slice'
+            ? ['slice', String(params.ref ?? '')]
+            : ['map', ...(params.query ? [String(params.query)] : [])];
+        const res = runLatticeCli(cliArgs, cwd);
+        return { content: [{ type: 'text', text: res.output || '(empty)' }], isError: !res.ok };
+      },
+    });
+
+    pi.registerTool({
+      name: 'lattice_gate',
+      label: 'Lattice Gate',
+      description: 'Run Lattice deterministic 7-in-1 gate, grounding check, status, or compact handoff.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['gate', 'ground', 'status', 'handoff'] },
+          taskId: { type: 'string' },
+        },
+        required: ['action'],
+      },
+      async execute(_id, params, _signal, _onUpdate, ctx) {
+        const cwd = ctx?.cwd ?? process.cwd();
+        const act = String(params.action ?? 'gate');
+        const idArgs = params.taskId ? [String(params.taskId)] : [];
+        const cliArgs = act === 'status' ? ['--json', 'status'] : ['--json', act, ...idArgs];
+        const res = runLatticeCli(cliArgs, cwd);
+        return { content: [{ type: 'text', text: res.output || '(empty)' }], isError: !res.ok };
+      },
+    });
+  }
+
+  // 7. Native Pi TUI slash commands
   if (typeof pi.registerCommand === 'function') {
     pi.registerCommand('lattice-status', {
       description: 'Show Lattice repository task, lock, and worktree status',
@@ -229,10 +378,10 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
       },
     });
     pi.registerCommand('lattice-mem', {
-      description: 'Search Lattice FTS5 memory (sessions, vaccines, facts, specs)',
+      description: 'Search Lattice FTS5 memory, export MEMORY.md digest (\`export\`), or list pinned facts',
       handler: (args, ctx) => {
         const q = args.trim();
-        const cliArgs = q ? ['mem', 'search', q] : ['mem', 'facts'];
+        const cliArgs = q === 'export' ? ['mem', 'export'] : q ? ['mem', 'search', q] : ['mem', 'facts'];
         const res = runLatticeCli(cliArgs, ctx?.cwd ?? process.cwd());
         ctx?.ui?.notify?.(res.output || 'No memory matches', res.ok ? 'info' : 'warning');
       },
@@ -252,6 +401,13 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
             : ['mem', 'note', raw];
         const res = runLatticeCli(cliArgs, ctx?.cwd ?? process.cwd());
         ctx?.ui?.notify?.(res.output || 'Saved memory', res.ok ? 'info' : 'error');
+      },
+    });
+    pi.registerCommand('lattice-dream', {
+      description: 'Run zero-token AutoDream memory consolidation (prunes superseded sessions & zombie lessons)',
+      handler: (_args, ctx) => {
+        const res = runLatticeCli(['mem', 'compact'], ctx?.cwd ?? process.cwd());
+        ctx?.ui?.notify?.(res.output || 'Compacted memory', res.ok ? 'info' : 'error');
       },
     });
   }

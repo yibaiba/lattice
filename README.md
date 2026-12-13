@@ -38,7 +38,7 @@ lt uninstall
 - `lt archive <id>` — Merge OpenSpec `ADDED/MODIFIED/REMOVED` delta into `.lattice/specs/<domain>.md`
 - `lt map [query]` / `lt slice <file#heading|file:line|file#symbol>` — Incremental symbol Repo Map & targeted slicing
 - `lt run <cmd...>` / `lt log search|read` — FTS5 log sandbox + multi-language error digest
-- `lt mem set|facts|search|timeline|get|recall|note|lesson|compact|stale` — Bi-temporal facts, 3-layer progressive disclosure (`search → timeline → get`), decay-ranked vaccines, and passive AutoDream consolidation
+- `lt mem set|facts|search|timeline|get|export|recall|note|lesson|compact|stale` — Bi-temporal facts, 3-layer progressive disclosure (`search → timeline → get`), on-demand `MEMORY.md` digest export, decay-ranked vaccines, and passive AutoDream consolidation
 - `lt wt create|list|clean` / `lt lock acquire|renew|release|list` — Worktree management & atomic TTL leases
 - `lt ckpt` / `lt diff` / `lt rollback <id> --apply` — Invisible `git write-tree` shadow checkpoints (100% reversible)
 - `lt status [--all]` / `lt stats [--all]` / `lt doctor` — Single-repo & cross-repo (`~/.lattice/registry.json`) observability

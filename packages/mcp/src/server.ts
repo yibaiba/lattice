@@ -35,6 +35,7 @@ import {
   recallRecentSessions,
   recordVerdict,
   releaseLease,
+  renderMemoryDigestMarkdown,
   renewLease,
   resolveActiveTask,
   resolveRepoPaths,
@@ -362,6 +363,7 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
         'save_lesson',
         'compact',
         'check_stale',
+        'export',
       ]),
       query: z.string().optional(),
       id: z.string().optional(),
@@ -458,6 +460,8 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
               return okJson(compactMemory(db, paths, config));
             case 'check_stale':
               return okJson(checkStaleSpecs(db, paths));
+            case 'export':
+              return okJson({ markdown: renderMemoryDigestMarkdown(db, paths) });
           }
         });
       } catch (err) {
