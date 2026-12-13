@@ -1,0 +1,221 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import type { GateIssue, LatticeConfig, LessonRecord } from '../schema/index.js';
+import { matchVaccines } from '../memory/engine.js';
+import { checkStaleSpecs } from '../specs/stale.js';
+import { matchGlobList, normalizeRelPath, type RepoPaths } from '../util/index.js';
+import { ensureRepoEdgesPopulated, refreshRepoMap } from './repo-map.js';
+
+export interface BlastImpactedFile {
+  file: string;
+  hop: number;
+  viaFile: string;
+  kind: 'import' | 'reexport';
+  importedSymbols: string[];
+  isTest: boolean;
+}
+
+export interface BlastRadiusReport {
+  targetRef: string;
+  targetFile: string;
+  targetSymbol: string | null;
+  exists: boolean;
+  depth: number;
+  impactedFiles: BlastImpactedFile[];
+  impactedSpecs: Array<{ domain: string; relPath: string; stale: boolean }>;
+  vaccines: Array<{ id: string; rule: string; fixPattern: string; pathGlobs: string[] }>;
+  suggestedAllowGlobs: string[];
+  suggestedContextRefs: string[];
+}
+
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+
+function isTestFile(relPath: string): boolean {
+  return TEST_FILE_RE.test(relPath);
+}
+
+function parseTargetRef(
+  repoRoot: string,
+  ref: string,
+): { targetFile: string; targetSymbol: string | null } {
+  const hashIdx = ref.indexOf('#');
+  const rawPath = (hashIdx >= 0 ? ref.slice(0, hashIdx) : ref).trim();
+  const rawSym = hashIdx >= 0 ? ref.slice(hashIdx + 1).trim() : null;
+  const resolved = path.isAbsolute(rawPath) ? path.relative(repoRoot, rawPath) : rawPath;
+  return {
+    targetFile: normalizeRelPath(resolved),
+    targetSymbol: rawSym || null,
+  };
+}
+
+function buildSuggestedAllowGlobs(files: string[]): string[] {
+  if (files.length === 0) return [];
+  if (files.length <= 4) return [...new Set(files)].sort();
+  const dirs = new Set<string>();
+  for (const f of files) {
+    const dir = path.posix.dirname(f);
+    dirs.add(dir === '.' ? f : `${dir}/**`);
+  }
+  return [...dirs].sort().slice(0, 8);
+}
+
+/**
+ * Computes multi-hop downstream symbol/file impact ("Blast Radius") using SQLite `repo_edges`,
+ * cross-referencing impacted Living Specs, Pitfall Vaccines, and auto-suggested Spec scope globs.
+ */
+export function computeBlastRadius(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  targetRef: string,
+  opts: { depth?: number; refresh?: boolean } = {},
+): BlastRadiusReport {
+  const depth = Math.max(1, Math.min(5, opts.depth ?? 2));
+  const { targetFile, targetSymbol } = parseTargetRef(paths.worktreeRoot, targetRef);
+  const abs = path.join(paths.worktreeRoot, targetFile);
+  const exists = fs.existsSync(abs) && fs.statSync(abs).isFile();
+
+  if (opts.refresh !== false) {
+    refreshRepoMap(db, paths.worktreeRoot);
+  }
+  ensureRepoEdgesPopulated(db, paths.worktreeRoot);
+
+  const visited = new Set<string>([targetFile]);
+  const impacted: BlastImpactedFile[] = [];
+  let frontier: Array<{ file: string; filterSymbol: string | null }> = [
+    { file: targetFile, filterSymbol: targetSymbol },
+  ];
+
+  const stmt = db.prepare(
+    'SELECT from_file, symbols_json, kind FROM repo_edges WHERE to_file = ? ORDER BY from_file',
+  );
+
+  for (let hop = 1; hop <= depth && frontier.length > 0; hop++) {
+    const nextFrontier: Array<{ file: string; filterSymbol: string | null }> = [];
+    for (const node of frontier) {
+      const edges = stmt.all(node.file) as Array<{
+        from_file: string;
+        symbols_json: string;
+        kind: 'import' | 'reexport';
+      }>;
+      for (const edge of edges) {
+        const syms = JSON.parse(edge.symbols_json) as string[];
+        if (
+          node.filterSymbol &&
+          !syms.includes('*') &&
+          !syms.includes(node.filterSymbol) &&
+          !syms.includes('default')
+        ) {
+          continue;
+        }
+        if (visited.has(edge.from_file)) continue;
+        visited.add(edge.from_file);
+        impacted.push({
+          file: edge.from_file,
+          hop,
+          viaFile: node.file,
+          kind: edge.kind,
+          importedSymbols: syms,
+          isTest: isTestFile(edge.from_file),
+        });
+        // Preserve symbol filter across barrel re-exports; broaden once inside a consumer module
+        nextFrontier.push({
+          file: edge.from_file,
+          filterSymbol: edge.kind === 'reexport' ? node.filterSymbol : null,
+        });
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  impacted.sort((a, b) => {
+    if (a.hop !== b.hop) return a.hop - b.hop;
+    if (a.isTest !== b.isTest) return a.isTest ? 1 : -1;
+    return a.file.localeCompare(b.file);
+  });
+
+  const allRelatedFiles = [targetFile, ...impacted.map((i) => i.file)];
+
+  // Cross-reference Living Specs whose tracks overlap target or impacted callers
+  const livingSpecs = checkStaleSpecs(db, paths);
+  const impactedSpecs = livingSpecs
+    .filter(
+      (spec) =>
+        spec.tracks.length > 0 && allRelatedFiles.some((f) => matchGlobList(f, spec.tracks)),
+    )
+    .map((s) => ({ domain: s.domain, relPath: s.relPath, stale: s.stale }));
+
+  // Cross-reference Pitfall Vaccines across target and top impacted files
+  const vaccineMap = new Map<string, LessonRecord>();
+  for (const rel of allRelatedFiles.slice(0, 12)) {
+    for (const v of matchVaccines(db, paths, config, { relPath: rel, maxItems: 3 })) {
+      vaccineMap.set(v.id, v);
+    }
+  }
+  const vaccines = [...vaccineMap.values()].slice(0, 6).map((v) => ({
+    id: v.id,
+    rule: v.rule,
+    fixPattern: v.fixPattern,
+    pathGlobs: v.pathGlobs,
+  }));
+
+  const suggestedAllowGlobs = buildSuggestedAllowGlobs(allRelatedFiles);
+  const directCallers = impacted.filter((i) => i.hop === 1).slice(0, 5);
+  const suggestedContextRefs = [
+    targetSymbol ? `${targetFile}#${targetSymbol}` : targetFile,
+    ...directCallers.map((c) => c.file),
+  ];
+
+  return {
+    targetRef,
+    targetFile,
+    targetSymbol,
+    exists,
+    depth,
+    impactedFiles: impacted,
+    impactedSpecs,
+    vaccines,
+    suggestedAllowGlobs,
+    suggestedContextRefs,
+  };
+}
+
+/**
+ * Gate helper: detects direct downstream callers of modified exported source modules
+ * that were not touched in the same diff (helps catch silent contract drift).
+ */
+export function findUnmodifiedDownstreamCallers(
+  db: DatabaseSync,
+  repoRoot: string,
+  touchedFiles: string[],
+): GateIssue[] {
+  const sourceTouched = touchedFiles.filter(
+    (f) => !f.startsWith('.lattice/') && !isTestFile(f) && /\.[cm]?[jt]sx?$|\.py$/i.test(f),
+  );
+  if (sourceTouched.length === 0) return [];
+
+  ensureRepoEdgesPopulated(db, repoRoot);
+  const touchedSet = new Set(touchedFiles.map((f) => normalizeRelPath(f)));
+  const stmt = db.prepare('SELECT from_file, kind FROM repo_edges WHERE to_file = ?');
+
+  const issues: GateIssue[] = [];
+  for (const file of sourceTouched) {
+    const norm = normalizeRelPath(file);
+    const edges = stmt.all(norm) as Array<{ from_file: string; kind: string }>;
+    const untouchedCallers = edges
+      .map((e) => e.from_file)
+      .filter((caller) => !touchedSet.has(caller) && !isTestFile(caller));
+    if (untouchedCallers.length > 0) {
+      issues.push({
+        gate: 'blast-radius',
+        ruleId: 'unmodified-downstream-caller',
+        severity: 'warn',
+        file: norm,
+        message: `Modified '${norm}' is imported by ${untouchedCallers.length} untouched caller(s) (${untouchedCallers.slice(0, 3).join(', ')}). Verify contract compatibility.`,
+      });
+      if (issues.length >= 3) break;
+    }
+  }
+  return issues;
+}

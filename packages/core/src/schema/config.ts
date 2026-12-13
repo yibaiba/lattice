@@ -83,11 +83,24 @@ export const LatticeConfigSchema = z.object({
         ]),
       secretScan: z.boolean().default(true),
       requireCleanTree: z.boolean().default(true),
+      requireTddProofForL2: z.boolean().default(false),
+      warnDownstreamCallers: z.boolean().default(true),
       antiLaziness: AntiLazinessConfigSchema,
     })
     .default({}),
   resources: z.array(ResourceDefSchema).default([]),
   rules: z.array(CustomRuleSchema).default([]),
+  packs: z.array(z.string()).default([]),
+  adaptiveHarness: z
+    .record(
+      z.string(),
+      z.object({
+        extraGroundReminder: z.boolean().optional(),
+        mutateOnGate: z.boolean().optional(),
+        compactInject: z.boolean().optional(),
+      }),
+    )
+    .default({}),
   budget: BudgetConfigSchema,
 });
 export type LatticeConfig = z.infer<typeof LatticeConfigSchema>;

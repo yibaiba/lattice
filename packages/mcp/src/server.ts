@@ -10,6 +10,7 @@ import {
   cleanManagedWorktree,
   compactMemory,
   completeStep,
+  computeBlastRadius,
   createCheckpoint,
   createManagedWorktree,
   createTask,
@@ -495,23 +496,33 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
   // 6. ground
   server.tool(
     'ground',
-    'Inspect real repository structure without guessing: incremental symbol Repo Map or targeted file#heading / file:line / file#symbol slice',
+    'Inspect real repository structure without guessing: incremental symbol Repo Map, targeted file#heading / file:line / file#symbol slice, or multi-hop symbol Blast Radius impact radar',
     {
-      action: z.enum(['map', 'slice']),
+      action: z.enum(['map', 'slice', 'blast']),
       query: z.string().optional(),
       pathPrefix: z.string().optional(),
       ref: z.string().optional(),
+      depth: z.number().int().positive().optional(),
       maxBytes: z.number().int().positive().optional(),
     },
     async (args) => {
       try {
-        return withCtx(({ paths, db }) => {
+        return withCtx(({ paths, config, db }) => {
           if (args.action === 'map') {
             return okJson(
               queryRepoMap(db, paths.worktreeRoot, {
                 query: args.query,
                 pathPrefix: args.pathPrefix,
                 maxBytes: args.maxBytes,
+              }),
+            );
+          }
+          if (args.action === 'blast') {
+            if (!args.ref)
+              throw new Error('ref (file or file#symbol) is required for action=blast');
+            return okJson(
+              computeBlastRadius(db, paths, config, args.ref, {
+                depth: args.depth ?? 2,
               }),
             );
           }

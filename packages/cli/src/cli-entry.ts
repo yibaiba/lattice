@@ -15,6 +15,7 @@ import {
   cleanManagedWorktree,
   compactMemory,
   completeStep,
+  computeBlastRadius,
   createCheckpoint,
   createManagedWorktree,
   createTask,
@@ -604,6 +605,49 @@ export async function runMainCli(argv: string[]): Promise<void> {
       }
     });
 
+  const formatBlastHuman = (rep: ReturnType<typeof computeBlastRadius>): string => {
+    const lines: string[] = [
+      `Blast Radius for ${rep.targetFile}${rep.targetSymbol ? `#${rep.targetSymbol}` : ''} (depth=${rep.depth}, impacted=${rep.impactedFiles.length})`,
+    ];
+    if (rep.impactedFiles.length === 0) {
+      lines.push('  No downstream dependents found.');
+    } else {
+      for (const f of rep.impactedFiles) {
+        lines.push(
+          `  [hop ${f.hop}${f.isTest ? '/test' : ''}] ${f.file} <- ${f.viaFile} (${f.kind}: ${f.importedSymbols.join(', ')})`,
+        );
+      }
+    }
+    if (rep.impactedSpecs.length > 0) {
+      lines.push(
+        `  Specs: ${rep.impactedSpecs.map((s) => `${s.domain}${s.stale ? '(STALE)' : ''}`).join(', ')}`,
+      );
+    }
+    if (rep.vaccines.length > 0) {
+      lines.push(`  Vaccines: ${rep.vaccines.map((v) => v.rule).join(' | ')}`);
+    }
+    if (rep.suggestedAllowGlobs.length > 0) {
+      lines.push(`  Suggested allow: ${rep.suggestedAllowGlobs.join(', ')}`);
+    }
+    return lines.join('\n');
+  };
+
+  specCmd
+    .command('blast <ref>')
+    .description('Compute multi-hop symbol/file Blast Radius + auto-suggest spec allow globs')
+    .option('--depth <n>', 'BFS hop depth (1-5)', '2')
+    .action((ref: string, opts) => {
+      const { paths, config, db } = openCtx(globalCwd());
+      try {
+        const rep = computeBlastRadius(db, paths, config, ref, {
+          depth: Number.parseInt(opts.depth as string, 10),
+        });
+        printOut(rep, globalJson(), formatBlastHuman(rep));
+      } finally {
+        db.close();
+      }
+    });
+
   // --- gate / ground / submit / review / verify / archive ---
   program
     .command('gate [taskId]')
@@ -1094,6 +1138,22 @@ export async function runMainCli(argv: string[]): Promise<void> {
       );
       printOut(res, globalJson(), res.found ? res.content : `ERROR: ${res.error}`);
       if (!res.found) process.exitCode = 1;
+    });
+
+  program
+    .command('blast <ref>')
+    .description('Compute multi-hop symbol/file Blast Radius, impacted specs, and vaccines')
+    .option('--depth <n>', 'BFS hop depth (1-5)', '2')
+    .action((ref: string, opts) => {
+      const { paths, config, db } = openCtx(globalCwd());
+      try {
+        const rep = computeBlastRadius(db, paths, config, ref, {
+          depth: Number.parseInt(opts.depth as string, 10),
+        });
+        printOut(rep, globalJson(), formatBlastHuman(rep));
+      } finally {
+        db.close();
+      }
     });
 
   program

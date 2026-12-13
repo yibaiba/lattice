@@ -308,13 +308,14 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
     pi.registerTool({
       name: 'lattice_ground',
       label: 'Lattice Ground',
-      description: 'Inspect real repository symbols (map) or targeted file#heading / file:line / file#symbol slices without guessing.',
+      description: 'Inspect real repository symbols (map), targeted slices (slice), or multi-hop downstream Blast Radius (blast) without guessing.',
       parameters: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['map', 'slice'] },
+          action: { type: 'string', enum: ['map', 'slice', 'blast'] },
           query: { type: 'string' },
           ref: { type: 'string' },
+          depth: { type: 'number' },
         },
         required: ['action'],
       },
@@ -323,7 +324,14 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
         const cliArgs =
           params.action === 'slice'
             ? ['slice', String(params.ref ?? '')]
-            : ['map', ...(params.query ? [String(params.query)] : [])];
+            : params.action === 'blast'
+              ? [
+                  '--json',
+                  'blast',
+                  String(params.ref ?? ''),
+                  ...(params.depth ? ['--depth', String(params.depth)] : []),
+                ]
+              : ['map', ...(params.query ? [String(params.query)] : [])];
         const res = runLatticeCli(cliArgs, cwd);
         return { content: [{ type: 'text', text: res.output || '(empty)' }], isError: !res.ok };
       },

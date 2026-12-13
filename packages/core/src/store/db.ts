@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const DDL = `
 PRAGMA journal_mode = WAL;
@@ -190,6 +190,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS repo_symbols_fts USING fts5(
   signature
 );
 
+CREATE TABLE IF NOT EXISTS repo_edges (
+  from_file TEXT NOT NULL,
+  to_file TEXT NOT NULL,
+  symbols_json TEXT NOT NULL DEFAULT '[]',
+  kind TEXT NOT NULL DEFAULT 'import',
+  PRIMARY KEY (from_file, to_file)
+);
+CREATE INDEX IF NOT EXISTS idx_repo_edges_to ON repo_edges(to_file);
+
 CREATE TABLE IF NOT EXISTS leases (
   resource TEXT PRIMARY KEY,
   holder TEXT NOT NULL,
@@ -226,6 +235,7 @@ CREATE TABLE IF NOT EXISTS log_runs (
   duration_ms INTEGER NOT NULL,
   total_lines INTEGER NOT NULL,
   error_fingerprint TEXT,
+  tree_sha TEXT,
   digest_json TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -240,6 +250,7 @@ CREATE TABLE IF NOT EXISTS hook_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   event_name TEXT NOT NULL,
   client TEXT NOT NULL,
+  model_family TEXT NOT NULL DEFAULT 'other',
   task_id TEXT,
   decision TEXT NOT NULL,
   rule_id TEXT,
@@ -277,15 +288,20 @@ export function openStateDb(dbPath: string): DatabaseSync {
     }
   }
   db.exec(DDL);
-  // Migrate v1 DBs cleanly if memory_state lacked valid_from
-  try {
-    const cols = db.prepare('PRAGMA table_info(memory_state)').all() as Array<{ name: string }>;
-    if (!cols.some((c) => c.name === 'valid_from')) {
-      db.exec("ALTER TABLE memory_state ADD COLUMN valid_from TEXT NOT NULL DEFAULT ''");
+  // Migrate older DBs cleanly (v1/v2 -> v3 additive columns)
+  const ensureColumn = (table: string, col: string, ddlSpec: string) => {
+    try {
+      const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === col)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddlSpec}`);
+      }
+    } catch {
+      // Ignore if fresh table
     }
-  } catch {
-    // Ignore if fresh table
-  }
+  };
+  ensureColumn('memory_state', 'valid_from', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('log_runs', 'tree_sha', 'TEXT');
+  ensureColumn('hook_events', 'model_family', "TEXT NOT NULL DEFAULT 'other'");
   db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run(
     'schema_version',
     String(SCHEMA_VERSION),

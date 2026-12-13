@@ -6,6 +6,7 @@ import {
   type LatticeConfig,
   type TaskRecord,
 } from '../schema/index.js';
+import { findUnmodifiedDownstreamCallers } from '../context/blast.js';
 import { runCapturedCommand } from '../context/log-sandbox.js';
 import { appendEvent, getTaskById } from '../store/index.js';
 import {
@@ -133,6 +134,11 @@ export function runDeterministicGate(
         line: imp.line,
       });
     }
+  }
+
+  // 7b. Downstream Blast Radius contract-drift advisory
+  if (config.gates.warnDownstreamCallers && touchedFiles.length > 0) {
+    issues.push(...findUnmodifiedDownstreamCallers(db, paths.worktreeRoot, touchedFiles));
   }
 
   // 8. Runnable ACs & repo gate commands (skipped in --quick / --staged pre-commit mode)

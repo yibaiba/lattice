@@ -10,6 +10,12 @@ export interface ExtractedSymbol {
   signature: string;
 }
 
+export interface ExtractedImport {
+  specifier: string;
+  symbols: string[];
+  kind: 'import' | 'reexport';
+}
+
 const SKIP_DIRS = new Set([
   'node_modules',
   '.git',
@@ -38,6 +44,149 @@ const EXT_LANG: Record<string, string> = {
   '.go': 'go',
   '.rs': 'rs',
 };
+
+function parseTsClauseSymbols(clause: string): string[] {
+  const cleaned = clause.replace(/\btype\s+/g, '').trim();
+  if (!cleaned) return ['*'];
+  if (cleaned === '*' || /^\*\s+as\s+/i.test(cleaned)) return ['*'];
+  const symbols: string[] = [];
+  const braceMatch = cleaned.match(/\{([\s\S]*?)\}/);
+  if (braceMatch?.[1]) {
+    for (const part of braceMatch[1].split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      // "foo as bar" -> original exported name is "foo"
+      const orig = trimmed.split(/\s+as\s+/i)[0]?.trim();
+      if (orig) symbols.push(orig);
+    }
+  }
+  const beforeBrace = cleaned
+    .replace(/\{[\s\S]*?\}/, '')
+    .replace(/,/g, '')
+    .trim();
+  if (beforeBrace && !beforeBrace.startsWith('*')) {
+    symbols.push('default');
+  }
+  return symbols.length > 0 ? [...new Set(symbols)] : ['*'];
+}
+
+export function extractDetailedImports(content: string, lang: string): ExtractedImport[] {
+  const results: ExtractedImport[] = [];
+  if (lang === 'ts' || lang === 'js') {
+    const fromRe = /(?:^|\n)\s*(import|export)\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g;
+    let m: RegExpExecArray | null;
+    while ((m = fromRe.exec(content)) !== null) {
+      const kw = m[1] === 'export' ? 'reexport' : 'import';
+      const clause = m[2] ?? '';
+      const specifier = m[3] ?? '';
+      if (!specifier) continue;
+      results.push({
+        specifier,
+        symbols: parseTsClauseSymbols(clause),
+        kind: kw,
+      });
+    }
+    const bareRe = /(?:^|\n)\s*import\s+['"]([^'"]+)['"]/g;
+    while ((m = bareRe.exec(content)) !== null) {
+      if (m[1]) results.push({ specifier: m[1], symbols: ['*'], kind: 'import' });
+    }
+  } else if (lang === 'py') {
+    const fromRe = /(?:^|\n)\s*from\s+(\.{0,3}[\w.]*)\s+import\s+([^\n#]+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = fromRe.exec(content)) !== null) {
+      const mod = (m[1] ?? '').trim();
+      const rawSyms = (m[2] ?? '').replace(/[()]/g, '');
+      const syms = rawSyms
+        .split(',')
+        .map(
+          (s) =>
+            s
+              .trim()
+              .split(/\s+as\s+/i)[0]
+              ?.trim() ?? '',
+        )
+        .filter(Boolean);
+      if (mod) {
+        results.push({ specifier: mod, symbols: syms.length > 0 ? syms : ['*'], kind: 'import' });
+      }
+    }
+    const impRe = /(?:^|\n)\s*import\s+([\w.]+)/g;
+    while ((m = impRe.exec(content)) !== null) {
+      if (m[1]) results.push({ specifier: m[1], symbols: ['*'], kind: 'import' });
+    }
+  }
+
+  // Merge duplicate edges to the same specifier
+  const merged = new Map<string, ExtractedImport>();
+  for (const item of results) {
+    const prev = merged.get(item.specifier);
+    if (!prev) {
+      merged.set(item.specifier, { ...item, symbols: [...item.symbols] });
+    } else {
+      prev.symbols = [...new Set([...prev.symbols, ...item.symbols])];
+      if (item.kind === 'reexport') prev.kind = 'reexport';
+    }
+  }
+  return [...merged.values()];
+}
+
+export function resolveImportTargetFile(
+  repoRoot: string,
+  fromRelPath: string,
+  specifier: string,
+  lang: string,
+): string | null {
+  if (lang === 'ts' || lang === 'js') {
+    if (!specifier.startsWith('.')) return null;
+    const dir = path.posix.dirname(normalizeRelPath(fromRelPath));
+    const joined = normalizeRelPath(path.posix.join(dir, specifier));
+    const stripped = joined.replace(/\.(?:[cm]?js|jsx|[cm]?ts|tsx)$/i, '');
+    const candidates = [
+      joined,
+      `${stripped}.ts`,
+      `${stripped}.tsx`,
+      `${stripped}.mts`,
+      `${stripped}.js`,
+      `${stripped}.jsx`,
+      `${stripped}.mjs`,
+      `${stripped}/index.ts`,
+      `${stripped}/index.tsx`,
+      `${stripped}/index.js`,
+    ];
+    for (const rel of candidates) {
+      if (rel.startsWith('..')) continue;
+      const abs = path.join(repoRoot, rel);
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        return normalizeRelPath(rel);
+      }
+    }
+    return null;
+  }
+
+  if (lang === 'py') {
+    const dir = path.posix.dirname(normalizeRelPath(fromRelPath));
+    const dotPrefix = specifier.match(/^(\.+)(.*)$/);
+    let baseDir = '';
+    let modPart = specifier;
+    if (dotPrefix) {
+      const dots = dotPrefix[1]!.length;
+      modPart = dotPrefix[2] ?? '';
+      let cur = dir;
+      for (let i = 1; i < dots; i++) cur = path.posix.dirname(cur);
+      baseDir = cur === '.' ? '' : cur;
+    }
+    const relMod = modPart.replace(/\./g, '/');
+    const joined = normalizeRelPath(baseDir ? path.posix.join(baseDir, relMod) : relMod);
+    for (const rel of [`${joined}.py`, `${joined}/__init__.py`]) {
+      if (!rel || rel.startsWith('..')) continue;
+      const abs = path.join(repoRoot, rel);
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        return normalizeRelPath(rel);
+      }
+    }
+  }
+  return null;
+}
 
 export function extractSymbolsFromSource(
   content: string,
@@ -199,6 +348,7 @@ export function indexSingleRepoFile(db: DatabaseSync, repoRoot: string, relPath:
   if (!lang || !fs.existsSync(abs)) {
     db.prepare('DELETE FROM repo_files WHERE rel_path = ?').run(norm);
     db.prepare('DELETE FROM repo_symbols_fts WHERE rel_path = ?').run(norm);
+    db.prepare('DELETE FROM repo_edges WHERE from_file = ? OR to_file = ?').run(norm, norm);
     return false;
   }
 
@@ -215,6 +365,7 @@ export function indexSingleRepoFile(db: DatabaseSync, repoRoot: string, relPath:
   const content = fs.readFileSync(abs, 'utf8');
   const hash = sha256(content);
   const { exports, imports } = extractSymbolsFromSource(content, lang);
+  const detailedImports = extractDetailedImports(content, lang);
 
   db.prepare(
     `INSERT OR REPLACE INTO repo_files(
@@ -238,7 +389,55 @@ export function indexSingleRepoFile(db: DatabaseSync, repoRoot: string, relPath:
   for (const sym of exports) {
     insertSym.run(norm, sym.name, sym.kind, sym.signature);
   }
+
+  db.prepare('DELETE FROM repo_edges WHERE from_file = ?').run(norm);
+  const insertEdge = db.prepare(
+    `INSERT OR REPLACE INTO repo_edges(from_file, to_file, symbols_json, kind)
+     VALUES (?, ?, ?, ?)`,
+  );
+  for (const imp of detailedImports) {
+    const target = resolveImportTargetFile(repoRoot, norm, imp.specifier, lang);
+    if (target && target !== norm) {
+      insertEdge.run(norm, target, JSON.stringify(imp.symbols), imp.kind);
+    }
+  }
   return true;
+}
+
+/**
+ * Ensures `repo_edges` is populated even on databases migrated from SCHEMA_VERSION <= 2.
+ */
+export function ensureRepoEdgesPopulated(db: DatabaseSync, repoRoot: string): void {
+  const edgeCnt = (db.prepare('SELECT COUNT(*) AS cnt FROM repo_edges').get() as { cnt: number })
+    .cnt;
+  if (edgeCnt > 0) return;
+
+  const files = db.prepare('SELECT rel_path, lang FROM repo_files').all() as Array<{
+    rel_path: string;
+    lang: string;
+  }>;
+  if (files.length === 0) return;
+
+  const insertEdge = db.prepare(
+    `INSERT OR REPLACE INTO repo_edges(from_file, to_file, symbols_json, kind)
+     VALUES (?, ?, ?, ?)`,
+  );
+  for (const f of files) {
+    const abs = path.join(repoRoot, f.rel_path);
+    if (!fs.existsSync(abs)) continue;
+    try {
+      const content = fs.readFileSync(abs, 'utf8');
+      const detailed = extractDetailedImports(content, f.lang);
+      for (const imp of detailed) {
+        const target = resolveImportTargetFile(repoRoot, f.rel_path, imp.specifier, f.lang);
+        if (target && target !== f.rel_path) {
+          insertEdge.run(f.rel_path, target, JSON.stringify(imp.symbols), imp.kind);
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
 }
 
 export function refreshRepoMap(
@@ -287,6 +486,10 @@ export function refreshRepoMap(
     if (!discovered.has(row.rel_path)) {
       db.prepare('DELETE FROM repo_files WHERE rel_path = ?').run(row.rel_path);
       db.prepare('DELETE FROM repo_symbols_fts WHERE rel_path = ?').run(row.rel_path);
+      db.prepare('DELETE FROM repo_edges WHERE from_file = ? OR to_file = ?').run(
+        row.rel_path,
+        row.rel_path,
+      );
       removed += 1;
     }
   }

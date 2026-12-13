@@ -148,28 +148,12 @@ export function buildAutoConfig(
   profile: DetectedRepoProfile;
 } {
   const profile = detectRepoProfile(repoRoot);
+  const base = defaultConfig({ syncMode });
   const config = defaultConfig({
-    syncMode,
+    ...base,
     gates: {
+      ...base.gates,
       commands: profile.suggestedCommands,
-      forbiddenPaths: [
-        '**/.env',
-        '**/.env.*',
-        '!**/.env.example',
-        '**/.secrets/**',
-        '**/__arch_probe__*',
-      ],
-      secretScan: true,
-      requireCleanTree: true,
-      antiLaziness: {
-        stubs: 'block',
-        todoInEdit: 'warn',
-        todoInGate: 'block',
-        suppressions: 'block',
-        fakeTests: 'block',
-        emptyCatch: 'warn',
-        excludeGlobs: ['**/fixtures/**', '**/*.fixture.*'],
-      },
     },
   });
   return { config, profile };

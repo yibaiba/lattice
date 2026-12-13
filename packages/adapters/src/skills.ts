@@ -23,7 +23,7 @@ Use this skill whenever designing a feature, refactoring a module, bootstrapping
 
 1. **Explore & Ground First (Zero Guessing)**
    - Inspect existing specs via \`spec(action="list")\` / \`spec(action="show")\` and recall durable project truths via \`memory(action="facts")\` and \`memory(action="search")\`.
-   - Run \`ground(action="map")\` and \`ground(action="slice", ref="file#symbol")\` to verify real file paths, exported symbols, and conventions BEFORE naming any file or API in a spec.
+   - Run \`ground(action="map")\`, \`ground(action="slice", ref="file#symbol")\`, and \`ground(action="blast", ref="file#symbol")\` to verify real paths, exported symbols, and downstream callers (auto-suggests \`allow\` globs & \`context\` slices) BEFORE naming any file or API in a spec.
 2. **Clarify Before Drafting**
    - If scope, edge cases, acceptance criteria, or architectural trade-offs are ambiguous, ask focused questions first instead of silently guessing or writing \`TODO\`/\`TBD\` placeholders.
 3. **Author Grounded Specs (Baseline Living Spec or Change Proposal)**
