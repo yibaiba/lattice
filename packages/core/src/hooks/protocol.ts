@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { CanonicalHookEvent, HookDecision, NormalizedHookInput } from './engine.js';
 
-export type HookClient = 'claude' | 'gemini' | 'codex' | 'cursor' | 'pi';
+export type HookClient = 'claude' | 'gemini' | 'codex' | 'cursor' | 'pi' | 'antigravity';
 
 export interface SerializedHookResponse {
   exitCode: number;
@@ -15,6 +15,8 @@ const EVENT_ALIASES: Record<string, CanonicalHookEvent> = {
   sessionstart: 'session_start',
   before_agent_start: 'session_start',
   beforeagentstart: 'session_start',
+  pre_invocation: 'pre_invocation',
+  preinvocation: 'pre_invocation',
   pre_tool: 'pre_tool',
   pretooluse: 'pre_tool',
   tool_call: 'pre_tool',
@@ -38,6 +40,8 @@ const EVENT_ALIASES: Record<string, CanonicalHookEvent> = {
   agentend: 'stop',
   pre_compact: 'pre_compact',
   precompact: 'pre_compact',
+  precompress: 'pre_compact',
+  pre_compress: 'pre_compact',
   session_before_compact: 'pre_compact',
   sessionbeforecompact: 'pre_compact',
 };
@@ -79,13 +83,20 @@ export function normalizeHookStdin(
   const eventFromPayload = pickStr(parsed.hook_event_name, parsed.hookEventName, parsed.event);
   const event = canonicalizeEventName(eventArg || eventFromPayload || 'pre_tool');
 
+  // Support Antigravity camelCase `toolCall: { id, name, args }` as well as flat payloads
+  const agyToolCall = asObj(parsed.toolCall);
   const toolInput = asObj(
-    parsed.tool_input ?? parsed.toolInput ?? parsed.input ?? parsed.args ?? parsed.parameters,
+    agyToolCall.args ??
+      parsed.tool_input ??
+      parsed.toolInput ??
+      parsed.input ??
+      parsed.args ??
+      parsed.parameters,
   );
   const toolResp = parsed.tool_response ?? parsed.toolResponse ?? parsed.output ?? parsed.result;
   const toolRespObj = asObj(toolResp);
 
-  const toolName = pickStr(parsed.tool_name, parsed.toolName, parsed.tool);
+  const toolName = pickStr(agyToolCall.name, parsed.tool_name, parsed.toolName, parsed.tool);
   const filePath = pickStr(
     toolInput.file_path,
     toolInput.filePath,
@@ -96,7 +107,7 @@ export function normalizeHookStdin(
     parsed.filePath,
   );
 
-  // Extract proposed new text across Write / Edit / MultiEdit / replace / Pi edit payloads
+  // Extract proposed new text across Write / Edit / MultiEdit / replace / Pi / Antigravity payloads
   let content = pickStr(
     toolInput.content,
     toolInput.Content,
@@ -108,8 +119,13 @@ export function normalizeHookStdin(
     toolInput.replacement,
     parsed.new_content,
   );
-  if (!content && Array.isArray(toolInput.edits)) {
-    content = toolInput.edits
+  const editsList = Array.isArray(toolInput.edits)
+    ? toolInput.edits
+    : Array.isArray(toolInput.Edits)
+      ? toolInput.Edits
+      : null;
+  if (!content && editsList) {
+    content = editsList
       .map((e) => {
         const eo = asObj(e);
         return pickStr(eo.new_string, eo.Replacement, eo.newText) ?? '';
@@ -125,16 +141,27 @@ export function normalizeHookStdin(
   } else {
     const outParts = [
       pickStr(toolRespObj.stdout, toolRespObj.output, toolRespObj.text),
-      pickStr(toolRespObj.stderr, toolRespObj.error),
+      pickStr(toolRespObj.stderr, toolRespObj.error, parsed.error),
     ].filter(Boolean);
     if (outParts.length > 0) toolOutput = outParts.join('\n');
   }
 
   const exitCodeRaw =
-    toolRespObj.exitCode ?? toolRespObj.exit_code ?? toolRespObj.status ?? parsed.exit_code;
+    toolRespObj.exitCode ??
+    toolRespObj.exit_code ??
+    toolRespObj.status ??
+    parsed.exit_code ??
+    (typeof parsed.error === 'string' && parsed.error.length > 0 ? 1 : undefined);
   const toolExitCode = typeof exitCodeRaw === 'number' ? exitCodeRaw : undefined;
 
-  const cwd = pickStr(parsed.cwd, parsed.working_directory, parsed.projectDir) ?? fallbackCwd;
+  const wsPaths = Array.isArray(parsed.workspacePaths) ? parsed.workspacePaths : [];
+  const cwd =
+    pickStr(
+      parsed.cwd,
+      parsed.working_directory,
+      parsed.projectDir,
+      typeof wsPaths[0] === 'string' ? wsPaths[0] : undefined,
+    ) ?? fallbackCwd;
   const subagentPrompt = pickStr(toolInput.prompt, toolInput.Prompt, parsed.prompt);
 
   let subagentRole: 'implement' | 'review' | 'debug' | undefined;
@@ -156,7 +183,9 @@ export function normalizeHookStdin(
     toolExitCode,
     subagentPrompt,
     subagentRole,
-    stopHookActive: Boolean(parsed.stop_hook_active ?? parsed.stopHookActive),
+    stopHookActive: Boolean(
+      parsed.stop_hook_active ?? parsed.stopHookActive ?? parsed.continuationActive,
+    ),
     rawInput: toolInput,
   };
 }
@@ -246,7 +275,9 @@ export function serializeHookDecision(
           ? 'BeforeTool'
           : event === 'post_tool'
             ? 'AfterTool'
-            : 'AfterAgent';
+            : event === 'pre_compact'
+              ? 'PreCompress'
+              : 'AfterAgent';
 
     const payload: Record<string, unknown> = {
       decision: decision.decision === 'allow' ? 'allow' : event === 'stop' ? 'block' : 'deny',
@@ -259,6 +290,66 @@ export function serializeHookDecision(
       };
     }
     return { exitCode: 0, stdout: JSON.stringify(payload), stderr: '' };
+  }
+
+  if (client === 'antigravity') {
+    // Strict camelCase protojson contract (no unknown keys allowed!)
+    if (event === 'session_start' || event === 'pre_invocation') {
+      if (decision.additionalContext) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            injectSteps: [
+              {
+                systemMessage: {
+                  systemMessage: decision.additionalContext,
+                },
+              },
+            ],
+          }),
+          stderr: '',
+        };
+      }
+      return { exitCode: 0, stdout: '{}', stderr: '' };
+    }
+    if (event === 'pre_tool') {
+      if (decision.decision === 'deny' || decision.decision === 'block') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            decision: 'deny',
+            reason: decision.reason ?? 'Blocked by Lattice hook',
+          }),
+          stderr: '',
+        };
+      }
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          decision: 'allow',
+          ...(decision.additionalContext ? { reason: decision.additionalContext } : {}),
+        }),
+        stderr: '',
+      };
+    }
+    if (event === 'post_tool') {
+      // Never set overwriteResult (would replace tool output); notices were queued for PreInvocation
+      return { exitCode: 0, stdout: '{}', stderr: '' };
+    }
+    if (event === 'stop') {
+      if (decision.decision === 'block' || decision.decision === 'deny') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            decision: 'continue',
+            reason: decision.reason ?? 'Complete remaining Lattice checks before stopping.',
+          }),
+          stderr: '',
+        };
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ decision: 'allow' }), stderr: '' };
+    }
+    return { exitCode: 0, stdout: '{}', stderr: '' };
   }
 
   if (client === 'cursor') {

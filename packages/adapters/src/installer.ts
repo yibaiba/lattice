@@ -212,6 +212,8 @@ function mergeGeminiSettings(
   hooks.SessionStart = [
     ...stripOld(hooks.SessionStart),
     makeEntry('session-start', 'session_start', 'startup'),
+    makeEntry('session-resume', 'session_start', 'resume'),
+    makeEntry('session-clear', 'session_start', 'clear'),
   ];
   hooks.BeforeTool = [
     ...stripOld(hooks.BeforeTool),
@@ -229,9 +231,65 @@ function mergeGeminiSettings(
       'write_file|edit_file|replace|run_command|run_shell_command',
     ),
   ];
+  hooks.PreCompress = [
+    ...stripOld(hooks.PreCompress),
+    makeEntry('pre-compress', 'pre_compact', '*'),
+  ];
   hooks.AfterAgent = [...stripOld(hooks.AfterAgent), makeEntry('after-agent', 'stop', '*')];
 
   return { ...withMcp, hooks };
+}
+
+function buildAntigravityHooks(bin: string): Record<string, unknown> {
+  return {
+    lattice: {
+      SessionStart: [
+        {
+          type: 'command',
+          command: `${bin} hook session_start --client antigravity`,
+          timeout: 5,
+        },
+      ],
+      PreInvocation: [
+        {
+          type: 'command',
+          command: `${bin} hook pre_invocation --client antigravity`,
+          timeout: 5,
+        },
+      ],
+      PreToolUse: [
+        {
+          matcher: 'write_file|edit_file|run_command',
+          hooks: [
+            {
+              type: 'command',
+              command: `${bin} hook pre_tool --client antigravity`,
+              timeout: 5,
+            },
+          ],
+        },
+      ],
+      PostToolUse: [
+        {
+          matcher: 'write_file|edit_file|run_command',
+          hooks: [
+            {
+              type: 'command',
+              command: `${bin} hook post_tool --client antigravity`,
+              timeout: 5,
+            },
+          ],
+        },
+      ],
+      Stop: [
+        {
+          type: 'command',
+          command: `${bin} hook stop --client antigravity`,
+          timeout: 10,
+        },
+      ],
+    },
+  };
 }
 
 function mergeCursorHooks(existing: Record<string, unknown>, bin: string): Record<string, unknown> {
@@ -382,7 +440,6 @@ export function initProject(opts: InitOptions): InitResult {
   const targetSet = new Set(opts.targets);
   const needsAgentsSkills =
     targetSet.has('gemini') ||
-    targetSet.has('antigravity') ||
     targetSet.has('codex') ||
     targetSet.has('cursor') ||
     targetSet.has('opencode');
@@ -440,7 +497,7 @@ export function initProject(opts: InitOptions): InitResult {
     );
   }
 
-  if (targetSet.has('gemini') || targetSet.has('antigravity')) {
+  if (targetSet.has('gemini')) {
     const geminiPath = path.join(paths.worktreeRoot, '.gemini', 'settings.json');
     const mergedGemini = mergeGeminiSettings(readJsonObj(geminiPath), bin);
     writeFileManaged(
@@ -448,7 +505,46 @@ export function initProject(opts: InitOptions): InitResult {
       JSON.stringify(mergedGemini, null, 2) + '\n',
       actions,
       dryRun,
-      'Gemini CLI / Antigravity MCP & hooks',
+      'Gemini CLI MCP & hooks (with PreCompress)',
+    );
+  }
+
+  if (targetSet.has('antigravity')) {
+    const pluginDir = path.join(paths.worktreeRoot, '.agents', 'plugins', 'lattice');
+    writeFileManaged(
+      path.join(pluginDir, 'plugin.json'),
+      JSON.stringify({ name: 'lattice' }, null, 2) + '\n',
+      actions,
+      dryRun,
+      'Antigravity plugin manifest (.agents/plugins/lattice/plugin.json)',
+    );
+    writeFileManaged(
+      path.join(pluginDir, 'mcp_config.json'),
+      JSON.stringify(mergeMcpJson({}, bin, 'mcpServers'), null, 2) + '\n',
+      actions,
+      dryRun,
+      'Antigravity plugin MCP config (mcp_config.json)',
+    );
+    writeFileManaged(
+      path.join(pluginDir, 'hooks.json'),
+      JSON.stringify(buildAntigravityHooks(bin), null, 2) + '\n',
+      actions,
+      dryRun,
+      'Antigravity native protojson hooks (hooks.json)',
+    );
+    writeFileManaged(
+      path.join(pluginDir, 'skills', 'lattice-dev', 'SKILL.md'),
+      LATTICE_DEV_SKILL_MD,
+      actions,
+      dryRun,
+      'Antigravity plugin skill: lattice-dev',
+    );
+    writeFileManaged(
+      path.join(pluginDir, 'skills', 'lattice-audit', 'SKILL.md'),
+      LATTICE_AUDIT_SKILL_MD,
+      actions,
+      dryRun,
+      'Antigravity plugin skill: lattice-audit',
     );
   }
 
@@ -638,6 +734,12 @@ export function uninstallProject(cwd: string, dryRun = false): PlannedAction[] {
   if (fs.existsSync(piExtPath)) {
     actions.push({ op: 'delete', path: piExtPath, detail: 'Remove managed Pi extension' });
     if (!dryRun) fs.unlinkSync(piExtPath);
+  }
+
+  const agyPluginDir = path.join(paths.worktreeRoot, '.agents', 'plugins', 'lattice');
+  if (fs.existsSync(agyPluginDir)) {
+    actions.push({ op: 'delete', path: agyPluginDir, detail: 'Remove managed Antigravity plugin' });
+    if (!dryRun) fs.rmSync(agyPluginDir, { recursive: true, force: true });
   }
 
   // 3. Remove lattice entries from JSON configs without losing user settings

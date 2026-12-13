@@ -19,7 +19,7 @@ Initialize any repository (non-destructive, auto-detects scripts & workspaces):
 
 ```bash
 cd /path/to/your-repo
-lt init --auto --all --git-hooks -u your-name
+lt init --auto --all --git-hooks -u your-name   # wires Claude, Gemini CLI, Antigravity plugin, Codex, Cursor, OpenCode & Pi
 lt doctor
 ```
 

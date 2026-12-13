@@ -37,6 +37,7 @@ import { evaluateCustomRules } from './rules.js';
 
 export type CanonicalHookEvent =
   | 'session_start'
+  | 'pre_invocation'
   | 'pre_tool'
   | 'post_tool'
   | 'subagent_start'
@@ -46,7 +47,7 @@ export type CanonicalHookEvent =
 
 export interface NormalizedHookInput {
   event: CanonicalHookEvent;
-  client: 'claude' | 'gemini' | 'codex' | 'cursor' | 'pi';
+  client: 'claude' | 'gemini' | 'codex' | 'cursor' | 'pi' | 'antigravity';
   cwd: string;
   sessionId?: string;
   toolName?: string;
@@ -197,6 +198,9 @@ export function evaluateHookEvent(
     case 'session_start':
       result = handleSessionStart(db, paths, config, identity, task, t0);
       break;
+    case 'pre_invocation':
+      result = handlePreInvocation(db, task, t0);
+      break;
     case 'pre_tool':
       result = handlePreTool(db, paths, config, identity, task, input, t0);
       break;
@@ -220,6 +224,22 @@ export function evaluateHookEvent(
   result.latencyMs = Math.round((performance.now() - t0) * 100) / 100;
   recordFlightEvent(db, input, task?.id ?? null, result);
   return result;
+}
+
+function handlePreInvocation(db: DatabaseSync, task: TaskRecord | null, t0: number): HookDecision {
+  // Drain queued post-tool notices (e.g., 1s hallucination probe / doom-loop breaker)
+  // for clients like Antigravity whose PostToolUse cannot append without replacing tool output
+  const queueKey = `pending_notice:${task?.id ?? 'repo'}`;
+  const pending = getCounter(db, queueKey);
+  if (!pending.text) {
+    return { decision: 'allow', latencyMs: performance.now() - t0 };
+  }
+  setCounter(db, queueKey, 0, '');
+  return {
+    decision: 'allow',
+    additionalContext: pending.text,
+    latencyMs: performance.now() - t0,
+  };
 }
 
 function handleSessionStart(
@@ -605,12 +625,19 @@ function handlePostTool(
     }
   }
 
+  const finalNotice =
+    notices.length > 0
+      ? capTextBytes(notices.join('\n'), config.budget.maxVaccineInjectBytes)
+      : undefined;
+
+  // For Antigravity, queue notice for the immediately following PreInvocation step so we never clobber tool results
+  if (input.client === 'antigravity' && finalNotice) {
+    setCounter(db, `pending_notice:${task?.id ?? 'repo'}`, 1, finalNotice);
+  }
+
   return {
     decision: 'allow',
-    additionalContext:
-      notices.length > 0
-        ? capTextBytes(notices.join('\n'), config.budget.maxVaccineInjectBytes)
-        : undefined,
+    additionalContext: finalNotice,
     savedBytes,
     latencyMs: performance.now() - t0,
   };

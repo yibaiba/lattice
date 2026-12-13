@@ -1134,7 +1134,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
   const hookCmd = program.command('hook').description('Hook utilities (dry-run test your rules)');
   hookCmd
     .command('test <event>')
-    .option('-c, --client <client>', 'claude|gemini|codex|cursor|pi', 'claude')
+    .option('-c, --client <client>', 'claude|gemini|codex|cursor|pi|antigravity', 'claude')
     .option('--payload <json>', 'JSON stdin payload', '{}')
     .action((event: string, opts) => {
       const res = runHookFast({
