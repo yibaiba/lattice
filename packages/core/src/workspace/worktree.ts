@@ -1,0 +1,204 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import type { LatticeConfig, Role } from '../schema/index.js';
+import { getTaskById, listAllTasks } from '../store/index.js';
+import {
+  isWorkingTreeClean,
+  matchGlobList,
+  nowIso,
+  runGit,
+  type RepoPaths,
+} from '../util/index.js';
+
+export interface WorktreeRecord {
+  path: string;
+  taskId: string;
+  role: string;
+  branch: string;
+  actor: string;
+  createdAt: string;
+  exists: boolean;
+}
+
+export function createManagedWorktree(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  opts: {
+    taskId: string;
+    role?: Role;
+    actor: string;
+    branch?: string;
+    baseRef?: string;
+  },
+): WorktreeRecord {
+  if (!paths.isGitRepo) {
+    throw new Error('Cannot create git worktree outside a git repository.');
+  }
+  const role = opts.role ?? 'implementer';
+  const task = getTaskById(db, opts.taskId);
+  const safeTask = opts.taskId.replace(/[^a-zA-Z0-9._-]/g, '-');
+  const branch = opts.branch ?? task?.branch ?? `feat/${safeTask}`;
+  const baseRef = opts.baseRef ?? 'HEAD';
+
+  const wtBaseDir = path.isAbsolute(config.worktreeDir)
+    ? config.worktreeDir
+    : path.resolve(paths.mainRepoRoot, config.worktreeDir);
+  fs.mkdirSync(wtBaseDir, { recursive: true });
+
+  const wtPath = path.join(wtBaseDir, `${safeTask}-${role}`);
+  if (fs.existsSync(wtPath)) {
+    throw new Error(`Worktree directory already exists: ${wtPath}`);
+  }
+
+  // Check if branch exists already
+  const branchCheck = runGit(paths.mainRepoRoot, [
+    'show-ref',
+    '--verify',
+    '--quiet',
+    `refs/heads/${branch}`,
+  ]);
+  const args =
+    role === 'reviewer' || role === 'verifier'
+      ? ['worktree', 'add', '--detach', wtPath, branchCheck.ok ? branch : baseRef]
+      : branchCheck.ok
+        ? ['worktree', 'add', wtPath, branch]
+        : ['worktree', 'add', '-b', branch, wtPath, baseRef];
+
+  const res = runGit(paths.mainRepoRoot, args);
+  if (!res.ok) {
+    throw new Error(`git worktree add failed: ${res.stderr || res.stdout}`);
+  }
+
+  const realWtPath = fs.realpathSync(wtPath);
+
+  // Run optional configured worktreeSetup hooks
+  for (const cmd of config.worktreeSetup) {
+    const setupRes = spawnSync(cmd, {
+      cwd: realWtPath,
+      shell: true,
+      encoding: 'utf8',
+      timeout: 60_000,
+      env: {
+        ...process.env,
+        LATTICE_MAIN_REPO: paths.mainRepoRoot,
+        LATTICE_WORKTREE: realWtPath,
+        LATTICE_TASK_ID: opts.taskId,
+        LATTICE_ROLE: role,
+      },
+    });
+    if (setupRes.status !== 0) {
+      throw new Error(
+        `worktreeSetup command failed (${cmd}): ${setupRes.stderr || setupRes.stdout}`,
+      );
+    }
+  }
+
+  const createdAt = nowIso();
+  db.prepare(
+    `INSERT OR REPLACE INTO worktrees(path, task_id, role, branch, actor, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(realWtPath, opts.taskId, role, branch, opts.actor, createdAt);
+
+  if (task && role === 'implementer') {
+    db.prepare('UPDATE tasks SET worktree_path = ?, branch = ? WHERE id = ?').run(
+      realWtPath,
+      branch,
+      task.id,
+    );
+  }
+
+  return {
+    path: realWtPath,
+    taskId: opts.taskId,
+    role,
+    branch,
+    actor: opts.actor,
+    createdAt,
+    exists: true,
+  };
+}
+
+export function listManagedWorktrees(db: DatabaseSync): WorktreeRecord[] {
+  const rows = db.prepare('SELECT * FROM worktrees ORDER BY created_at DESC').all() as Array<
+    Record<string, unknown>
+  >;
+  return rows.map((r) => {
+    const p = String(r.path);
+    return {
+      path: p,
+      taskId: String(r.task_id),
+      role: String(r.role),
+      branch: String(r.branch),
+      actor: String(r.actor),
+      createdAt: String(r.created_at),
+      exists: fs.existsSync(p),
+    };
+  });
+}
+
+export function cleanManagedWorktree(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  target: string,
+  force = false,
+): { removed: string[]; skipped: string[] } {
+  const all = listManagedWorktrees(db);
+  const matches = all.filter(
+    (w) => w.path === target || w.taskId === target || path.basename(w.path) === target,
+  );
+  const removed: string[] = [];
+  const skipped: string[] = [];
+
+  for (const wt of matches) {
+    if (wt.exists && !force) {
+      const clean = isWorkingTreeClean(wt.path);
+      if (!clean.clean) {
+        skipped.push(`${wt.path} (dirty: ${clean.dirtyFiles.slice(0, 3).join(', ')})`);
+        continue;
+      }
+    }
+    if (wt.exists) {
+      const res = runGit(paths.mainRepoRoot, [
+        'worktree',
+        'remove',
+        ...(force ? ['--force'] : []),
+        wt.path,
+      ]);
+      if (!res.ok) {
+        skipped.push(`${wt.path} (${res.stderr || res.stdout})`);
+        continue;
+      }
+    }
+    db.prepare('DELETE FROM worktrees WHERE path = ?').run(wt.path);
+    removed.push(wt.path);
+  }
+
+  runGit(paths.mainRepoRoot, ['worktree', 'prune']);
+  return { removed, skipped };
+}
+
+/**
+ * Checks whether editing `relPath` collides with another active parallel task's `allowGlobs`.
+ */
+export function findFileReservationCollision(
+  db: DatabaseSync,
+  currentTaskId: string | null,
+  relPath: string,
+): { taskId: string; title: string; assignee: string | null } | null {
+  const active = listAllTasks(db).filter(
+    (t) =>
+      t.id !== currentTaskId &&
+      (t.status === 'claimed' || t.status === 'in_progress' || t.status === 'rework') &&
+      t.allowGlobs.length > 0,
+  );
+
+  for (const other of active) {
+    if (matchGlobList(relPath, other.allowGlobs)) {
+      return { taskId: other.id, title: other.title, assignee: other.assignee };
+    }
+  }
+  return null;
+}

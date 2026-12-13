@@ -1,0 +1,16 @@
+{
+  "name": "@lattice/adapters",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@lattice/core": "workspace:*",
+    "yaml": "^2.7.1"
+  }
+}

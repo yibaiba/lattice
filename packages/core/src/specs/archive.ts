@@ -1,0 +1,220 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { LivingSpecFrontmatterSchema } from '../schema/index.js';
+import type { RepoPaths } from '../util/git.js';
+import { getHeadSha } from '../util/git.js';
+import { parseFrontmatter, stringifyFrontmatter } from '../util/yaml.js';
+import { getChangeFilePath, readChangeDocument } from './change.js';
+
+export interface DeltaBlock {
+  reqId: string;
+  heading: string;
+  content: string;
+}
+
+export interface ParsedDelta {
+  added: DeltaBlock[];
+  modified: DeltaBlock[];
+  removed: string[];
+}
+
+function parseReqBlocks(sectionText: string): DeltaBlock[] {
+  const blocks: DeltaBlock[] = [];
+  const lines = sectionText.split(/\r?\n/);
+  let current: { reqId: string; heading: string; lines: string[] } | null = null;
+
+  const flush = () => {
+    if (!current) return;
+    blocks.push({
+      reqId: current.reqId,
+      heading: current.heading,
+      content: current.lines.join('\n').trim(),
+    });
+    current = null;
+  };
+
+  for (const line of lines) {
+    const m = line.match(/^#{3,4}\s+((?:REQ-[A-Za-z0-9_-]+)|[^\n:]+)(?::(.*))?$/);
+    if (m) {
+      flush();
+      const rawId = (m[1] ?? '').trim();
+      const titleSuffix = m[2] ? `:${m[2]}` : '';
+      current = {
+        reqId: rawId,
+        heading: `### ${rawId}${titleSuffix}`,
+        lines: [],
+      };
+      continue;
+    }
+    if (current) {
+      current.lines.push(line);
+    }
+  }
+  flush();
+  return blocks;
+}
+
+export function parseDeltaFromBody(body: string): ParsedDelta {
+  const lines = body.split(/\r?\n/);
+  let inDelta = false;
+  let currentBucket: 'added' | 'modified' | 'removed' | null = null;
+  const buckets: Record<'added' | 'modified' | 'removed', string[]> = {
+    added: [],
+    modified: [],
+    removed: [],
+  };
+
+  for (const line of lines) {
+    if (/^##\s+Delta\s*$/i.test(line)) {
+      inDelta = true;
+      currentBucket = null;
+      continue;
+    }
+    if (inDelta && /^##\s+/.test(line)) {
+      break;
+    }
+    if (!inDelta) continue;
+
+    if (/^###\s+ADDED\s*$/i.test(line)) {
+      currentBucket = 'added';
+      continue;
+    }
+    if (/^###\s+MODIFIED\s*$/i.test(line)) {
+      currentBucket = 'modified';
+      continue;
+    }
+    if (/^###\s+REMOVED\s*$/i.test(line)) {
+      currentBucket = 'removed';
+      continue;
+    }
+    if (currentBucket) {
+      buckets[currentBucket].push(line);
+    }
+  }
+
+  const addedText = buckets.added.join('\n').trim();
+  const modifiedText = buckets.modified.join('\n').trim();
+  const removedText = buckets.removed.join('\n').trim();
+
+  const added = parseReqBlocks(addedText);
+  const modified = parseReqBlocks(modifiedText);
+
+  const removedIds = new Set<string>();
+  for (const b of parseReqBlocks(removedText)) {
+    removedIds.add(b.reqId);
+  }
+  for (const line of removedText.split(/\r?\n/)) {
+    const m = line.match(/^-\s+`?(REQ-[A-Za-z0-9_-]+)`?/);
+    if (m?.[1]) removedIds.add(m[1]);
+  }
+
+  return { added, modified, removed: [...removedIds] };
+}
+
+export interface ArchiveSpecResult {
+  mergedSpecPath: string | null;
+  removedChangePath: string | null;
+  addedCount: number;
+  modifiedCount: number;
+  removedCount: number;
+}
+
+/**
+ * Merges a change's OpenSpec delta (ADDED / MODIFIED / REMOVED) into `.lattice/specs/<domain>.md`
+ * and removes the active change file without touching the git staging index.
+ */
+export function mergeAndArchiveChangeSpec(
+  paths: RepoPaths,
+  taskId: string,
+  fallbackDomain?: string | null,
+): ArchiveSpecResult {
+  const changePath = getChangeFilePath(paths, taskId);
+  const doc = readChangeDocument(changePath);
+  if (!doc) {
+    return {
+      mergedSpecPath: null,
+      removedChangePath: null,
+      addedCount: 0,
+      modifiedCount: 0,
+      removedCount: 0,
+    };
+  }
+
+  const delta = parseDeltaFromBody(doc.body);
+  const domain = doc.frontmatter.domain ?? fallbackDomain ?? null;
+  let mergedSpecPath: string | null = null;
+
+  const hasDelta = delta.added.length > 0 || delta.modified.length > 0 || delta.removed.length > 0;
+
+  if (domain && hasDelta) {
+    const safeDomain = domain.replace(/[^a-zA-Z0-9._-]/g, '-');
+    mergedSpecPath = path.join(paths.specsDir, `${safeDomain}.md`);
+    const headSha = getHeadSha(paths.worktreeRoot);
+
+    let fmData: Record<string, unknown> = {
+      domain: safeDomain,
+      tracks: doc.frontmatter.allow,
+      verifiedAtSha: headSha,
+      staleThresholdCommits: 10,
+    };
+    let existingBody = `# ${safeDomain} Specification\n\n## Requirements\n`;
+
+    if (fs.existsSync(mergedSpecPath)) {
+      const parsed = parseFrontmatter<Record<string, unknown>>(
+        fs.readFileSync(mergedSpecPath, 'utf8'),
+      );
+      const validFm = LivingSpecFrontmatterSchema.safeParse({
+        domain: safeDomain,
+        ...parsed.data,
+      });
+      const existingTracks = validFm.success ? validFm.data.tracks : [];
+      const mergedTracks = [...new Set([...existingTracks, ...doc.frontmatter.allow])];
+      fmData = {
+        domain: safeDomain,
+        tracks: mergedTracks,
+        verifiedAtSha: headSha,
+        staleThresholdCommits: validFm.success ? validFm.data.staleThresholdCommits : 10,
+      };
+      existingBody = parsed.body;
+    }
+
+    const reqSectionMatch = existingBody.match(/^([\s\S]*?^##\s+Requirements\s*$)([\s\S]*)$/im);
+    const prefix = reqSectionMatch?.[1]
+      ? reqSectionMatch[1].trimEnd()
+      : `${existingBody.trimEnd()}\n\n## Requirements`;
+    const existingReqText = reqSectionMatch?.[2] ?? '';
+
+    const reqMap = new Map<string, DeltaBlock>();
+    for (const block of parseReqBlocks(existingReqText)) {
+      reqMap.set(block.reqId, block);
+    }
+    for (const id of delta.removed) {
+      reqMap.delete(id);
+    }
+    for (const mod of delta.modified) {
+      reqMap.set(mod.reqId, mod);
+    }
+    for (const add of delta.added) {
+      reqMap.set(add.reqId, add);
+    }
+
+    const renderedReqs = [...reqMap.values()].map((b) => `${b.heading}\n${b.content}`).join('\n\n');
+
+    const newBody = renderedReqs ? `${prefix}\n\n${renderedReqs}\n` : `${prefix}\n\n*(none)*\n`;
+    const serialized = stringifyFrontmatter(fmData, newBody);
+    fs.mkdirSync(path.dirname(mergedSpecPath), { recursive: true });
+    fs.writeFileSync(mergedSpecPath, serialized, 'utf8');
+  }
+
+  if (fs.existsSync(changePath)) {
+    fs.unlinkSync(changePath);
+  }
+
+  return {
+    mergedSpecPath,
+    removedChangePath: changePath,
+    addedCount: delta.added.length,
+    modifiedCount: delta.modified.length,
+    removedCount: delta.removed.length,
+  };
+}

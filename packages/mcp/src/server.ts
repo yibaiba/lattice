@@ -1,0 +1,642 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import {
+  acquireLease,
+  archiveTask,
+  buildHandoffPacket,
+  checkStaleSpecs,
+  claimTask,
+  cleanManagedWorktree,
+  compactMemory,
+  completeStep,
+  createCheckpoint,
+  createManagedWorktree,
+  createTask,
+  diffSinceCheckpoint,
+  ensureSynced,
+  finishSessionHandoff,
+  getReadyTasks,
+  getRepoStatus,
+  getTaskById,
+  listAllTasks,
+  listCheckpoints,
+  listLeases,
+  listManagedWorktrees,
+  loadConfig,
+  loadLocalIdentity,
+  openStateDb,
+  queryRepoMap,
+  readLogLines,
+  recallRecentSessions,
+  recordVerdict,
+  releaseLease,
+  renewLease,
+  resolveActiveTask,
+  resolveRepoPaths,
+  rollbackToCheckpoint,
+  runCapturedCommand,
+  runDeterministicGate,
+  saveLesson,
+  saveSessionMemory,
+  searchLogRun,
+  searchMemory,
+  sliceReference,
+  submitTask,
+  transitionTask,
+  verifyTaskGrounding,
+} from '@lattice/core';
+
+function okJson(data: unknown) {
+  return {
+    content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+  };
+}
+
+function errText(err: unknown) {
+  return {
+    isError: true,
+    content: [{ type: 'text' as const, text: err instanceof Error ? err.message : String(err) }],
+  };
+}
+
+/**
+ * Creates the Lattice MCP Server with exactly 10 high-signal orthogonal tools and 3 read-only resources.
+ */
+export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
+  const server = new McpServer({
+    name: 'lattice',
+    version: '0.1.0',
+  });
+
+  const withCtx = <T>(
+    fn: (ctx: {
+      paths: ReturnType<typeof resolveRepoPaths>;
+      config: ReturnType<typeof loadConfig>;
+      identity: ReturnType<typeof loadLocalIdentity>;
+      db: ReturnType<typeof openStateDb>;
+    }) => T,
+  ) => {
+    const paths = resolveRepoPaths(cwd);
+    const config = loadConfig(paths);
+    const identity = loadLocalIdentity(paths);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
+      return fn({ paths, config, identity, db });
+    } finally {
+      db.close();
+    }
+  };
+
+  // 1. task
+  server.tool(
+    'task',
+    'Manage Lattice tasks (L0/L1/L2): create, list, ready, get, claim, step, transition, submit, archive',
+    {
+      action: z.enum([
+        'create',
+        'list',
+        'ready',
+        'get',
+        'claim',
+        'step',
+        'transition',
+        'submit',
+        'archive',
+      ]),
+      taskId: z.string().optional(),
+      title: z.string().optional(),
+      rigor: z.enum(['L0', 'L1', 'L2']).optional(),
+      domain: z.string().optional(),
+      allow: z.array(z.string()).optional(),
+      deny: z.array(z.string()).optional(),
+      strictBoundary: z.boolean().optional(),
+      dependsOn: z.array(z.string()).optional(),
+      steps: z.array(z.object({ id: z.string().optional(), title: z.string() })).optional(),
+      acs: z
+        .array(
+          z.object({
+            id: z.string(),
+            text: z.string(),
+            kind: z.enum(['functional', 'security', 'invariant']).default('functional'),
+            verify: z.string().optional(),
+          }),
+        )
+        .optional(),
+      stepId: z.string().optional(),
+      status: z.string().optional(),
+      directPush: z.boolean().optional(),
+      actor: z.string().optional(),
+      role: z
+        .enum(['architect', 'implementer', 'reviewer', 'verifier', 'merger', 'admin'])
+        .optional(),
+      force: z.boolean().optional(),
+    },
+    async (args) => {
+      try {
+        return withCtx(({ paths, config, identity, db }) => {
+          const actor = args.actor ?? identity.actor;
+          switch (args.action) {
+            case 'create': {
+              if (!args.title) throw new Error('title is required for action=create');
+              return okJson(
+                createTask(db, paths, config, {
+                  id: args.taskId,
+                  title: args.title,
+                  rigor: args.rigor,
+                  domain: args.domain,
+                  allow: args.allow,
+                  deny: args.deny,
+                  strictBoundary: args.strictBoundary,
+                  dependsOn: args.dependsOn,
+                  steps: args.steps,
+                  acs: args.acs,
+                  actor,
+                  role: args.role,
+                }),
+              );
+            }
+            case 'list':
+              return okJson(listAllTasks(db));
+            case 'ready':
+              return okJson(getReadyTasks(db));
+            case 'get': {
+              const id = args.taskId ?? resolveActiveTask(db, paths, actor)?.id;
+              if (!id) throw new Error('taskId is required when no active task exists');
+              return okJson(getTaskById(db, id));
+            }
+            case 'claim': {
+              if (!args.taskId) throw new Error('taskId is required');
+              return okJson(
+                claimTask(db, paths, config, {
+                  taskId: args.taskId,
+                  actor,
+                  modelFamily: identity.modelFamily,
+                  force: args.force,
+                }),
+              );
+            }
+            case 'step': {
+              if (!args.taskId || !args.stepId) throw new Error('taskId and stepId are required');
+              return okJson(completeStep(db, paths, config, args.taskId, args.stepId, actor));
+            }
+            case 'transition': {
+              if (!args.taskId || !args.status) throw new Error('taskId and status are required');
+              return okJson(
+                transitionTask(
+                  db,
+                  paths,
+                  config,
+                  args.taskId,
+                  args.status as never,
+                  actor,
+                  args.role ?? 'architect',
+                ),
+              );
+            }
+            case 'submit': {
+              if (!args.taskId) throw new Error('taskId is required');
+              return okJson(
+                submitTask(db, paths, config, {
+                  taskId: args.taskId,
+                  actor,
+                  directPush: args.directPush,
+                }),
+              );
+            }
+            case 'archive': {
+              if (!args.taskId) throw new Error('taskId is required');
+              return okJson(archiveTask(db, paths, config, args.taskId, actor, args.force));
+            }
+          }
+        });
+      } catch (err) {
+        return errText(err);
+      }
+    },
+  );
+
+  // 2. gate
+  server.tool(
+    'gate',
+    'Run deterministic zero-token gates (boundary, anti-laziness, anti-fake-test, secrets, import probe, ACs) or pre-code grounding check',
+    {
+      action: z.enum(['run', 'ground']),
+      taskId: z.string().optional(),
+      baseRef: z.string().optional(),
+      quick: z.boolean().optional(),
+      stagedOnly: z.boolean().optional(),
+      manualEvidence: z.record(z.string()).optional(),
+    },
+    async (args) => {
+      try {
+        return withCtx(({ paths, config, identity, db }) => {
+          const taskId = args.taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
+          if (args.action === 'ground') {
+            if (!taskId) throw new Error('taskId is required for grounding check');
+            const task = getTaskById(db, taskId);
+            if (!task) throw new Error(`Task not found: ${taskId}`);
+            return okJson(verifyTaskGrounding(paths.worktreeRoot, task));
+          }
+          return okJson(
+            runDeterministicGate(db, paths, config, {
+              taskId,
+              baseRef: args.baseRef,
+              quick: args.quick,
+              stagedOnly: args.stagedOnly,
+              actor: identity.actor,
+              manualEvidence: args.manualEvidence,
+            }),
+          );
+        });
+      } catch (err) {
+        return errText(err);
+      }
+    },
+  );
+
+  // 3. verdict
+  server.tool(
+    'verdict',
+    'Record independent review or verify verdict with RBAC separation and 3-round escalation circuit breaker',
+    {
+      action: z.enum(['review', 'verify']),
+      taskId: z.string(),
+      decision: z.enum(['approve', 'reject']),
+      actor: z.string().optional(),
+      role: z.enum(['reviewer', 'verifier', 'admin']).optional(),
+      modelFamily: z.enum(['claude', 'openai', 'gemini', 'other']).optional(),
+      summary: z.string().optional(),
+      findings: z
+        .array(
+          z.object({
+            severity: z.enum(['blocker', 'major', 'minor', 'nit']),
+            message: z.string(),
+            acId: z.string().optional(),
+            rule: z.string().optional(),
+            file: z.string().optional(),
+            line: z.number().int().positive().optional(),
+          }),
+        )
+        .optional(),
+    },
+    async (args) => {
+      try {
+        return withCtx(({ paths, config, identity, db }) =>
+          okJson(
+            recordVerdict(db, paths, config, {
+              taskId: args.taskId,
+              kind: args.action,
+              decision: args.decision,
+              actor: args.actor ?? identity.actor,
+              role: args.role ?? (args.action === 'review' ? 'reviewer' : 'verifier'),
+              modelFamily: args.modelFamily ?? identity.modelFamily,
+              summary: args.summary,
+              findings: args.findings,
+            }),
+          ),
+        );
+      } catch (err) {
+        return errText(err);
+      }
+    },
+  );
+
+  // 4. handoff
+  server.tool(
+    'handoff',
+    'Generate a <300-token cold-start handoff brief or finish a session with an automatic breakpoint',
+    {
+      action: z.enum(['get', 'finish']),
+      taskId: z.string().optional(),
+      summary: z.string().optional(),
+      decisions: z.array(z.string()).optional(),
+      openLoops: z.array(z.string()).optional(),
+      nextStep: z.string().optional(),
+    },
+    async (args) => {
+      try {
+        return withCtx(({ paths, config, identity, db }) => {
+          const taskId = args.taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
+          if (args.action === 'get') {
+            if (!taskId) throw new Error('taskId is required for handoff(get)');
+            return okJson(buildHandoffPacket(db, paths, taskId));
+          }
+          if (!args.summary) throw new Error('summary is required for handoff(finish)');
+          return okJson(
+            finishSessionHandoff(db, paths, config, {
+              actor: identity.actor,
+              taskId,
+              summary: args.summary,
+              decisions: args.decisions,
+              openLoops: args.openLoops,
+              nextStep: args.nextStep,
+            }),
+          );
+        });
+      } catch (err) {
+        return errText(err);
+      }
+    },
+  );
+
+  // 5. memory
+  server.tool(
+    'memory',
+    'Unified memory engine: recall recent breakpoints, FTS5 search, save session/lesson vaccines, compact (AutoDream), or check stale living specs',
+    {
+      action: z.enum(['recall', 'search', 'save_session', 'save_lesson', 'compact', 'check_stale']),
+      query: z.string().optional(),
+      taskId: z.string().optional(),
+      topicKey: z.string().optional(),
+      summary: z.string().optional(),
+      decisions: z.array(z.string()).optional(),
+      openLoops: z.array(z.string()).optional(),
+      nextStep: z.string().optional(),
+      pathGlobs: z.array(z.string()).optional(),
+      errorFingerprint: z.string().optional(),
+      trigger: z.string().optional(),
+      rule: z.string().optional(),
+      fixPattern: z.string().optional(),
+      scope: z.enum(['repo', 'global']).optional(),
+      limit: z.number().int().positive().optional(),
+    },
+    async (args) => {
+      try {
+        return withCtx(({ paths, config, identity, db }) => {
+          switch (args.action) {
+            case 'recall':
+              return okJson(
+                recallRecentSessions(db, {
+                  actor: identity.actor,
+                  taskId: args.taskId,
+                  limit: args.limit ?? 2,
+                }),
+              );
+            case 'search':
+              if (!args.query) throw new Error('query is required');
+              return okJson(searchMemory(db, paths, args.query, args.limit ?? 10));
+            case 'save_session':
+              if (!args.summary) throw new Error('summary is required');
+              return okJson(
+                saveSessionMemory(db, paths, config, {
+                  actor: identity.actor,
+                  taskId: args.taskId,
+                  topicKey: args.topicKey,
+                  summary: args.summary,
+                  decisions: args.decisions,
+                  openLoops: args.openLoops,
+                  nextStep: args.nextStep,
+                }),
+              );
+            case 'save_lesson':
+              if (!args.trigger || !args.rule) throw new Error('trigger and rule are required');
+              return okJson(
+                saveLesson(db, paths, config, {
+                  actor: identity.actor,
+                  topicKey: args.topicKey,
+                  pathGlobs: args.pathGlobs,
+                  errorFingerprint: args.errorFingerprint,
+                  trigger: args.trigger,
+                  rule: args.rule,
+                  fixPattern: args.fixPattern,
+                  scope: args.scope,
+                }),
+              );
+            case 'compact':
+              return okJson(compactMemory(db, paths, config));
+            case 'check_stale':
+              return okJson(checkStaleSpecs(db, paths));
+          }
+        });
+      } catch (err) {
+        return errText(err);
+      }
+    },
+  );
+
+  // 6. ground
+  server.tool(
+    'ground',
+    'Inspect real repository structure without guessing: incremental symbol Repo Map or targeted file#heading / file:line / file#symbol slice',
+    {
+      action: z.enum(['map', 'slice']),
+      query: z.string().optional(),
+      pathPrefix: z.string().optional(),
+      ref: z.string().optional(),
+      maxBytes: z.number().int().positive().optional(),
+    },
+    async (args) => {
+      try {
+        return withCtx(({ paths, db }) => {
+          if (args.action === 'map') {
+            return okJson(
+              queryRepoMap(db, paths.worktreeRoot, {
+                query: args.query,
+                pathPrefix: args.pathPrefix,
+                maxBytes: args.maxBytes,
+              }),
+            );
+          }
+          if (!args.ref) throw new Error('ref is required for action=slice');
+          return okJson(sliceReference(paths.worktreeRoot, args.ref, args.maxBytes ?? 4096));
+        });
+      } catch (err) {
+        return errText(err);
+      }
+    },
+  );
+
+  // 7. exec
+  server.tool(
+    'exec',
+    'Run commands into SQLite FTS5 log sandbox (returns compact multi-language error digest) and query stored logs without context bloat',
+    {
+      action: z.enum(['run', 'log_search', 'log_read']),
+      command: z.string().optional(),
+      timeoutSec: z.number().int().positive().optional(),
+      taskId: z.string().optional(),
+      runId: z.string().optional(),
+      query: z.string().optional(),
+      fromLine: z.number().int().positive().optional(),
+      toLine: z.number().int().positive().optional(),
+    },
+    async (args) => {
+      try {
+        return withCtx(({ paths, db }) => {
+          if (args.action === 'run') {
+            if (!args.command) throw new Error('command is required');
+            return okJson(
+              runCapturedCommand(db, {
+                cwd: paths.worktreeRoot,
+                command: args.command,
+                timeoutSec: args.timeoutSec,
+                taskId: args.taskId,
+              }),
+            );
+          }
+          if (!args.runId) throw new Error('runId is required');
+          if (args.action === 'log_search') {
+            if (!args.query) throw new Error('query is required');
+            return okJson(searchLogRun(db, args.runId, args.query));
+          }
+          return okJson(readLogLines(db, args.runId, args.fromLine ?? 1, args.toLine ?? 60));
+        });
+      } catch (err) {
+        return errText(err);
+      }
+    },
+  );
+
+  // 8. wt
+  server.tool(
+    'wt',
+    'Manage isolated Git worktrees per task/role',
+    {
+      action: z.enum(['create', 'list', 'clean']),
+      taskId: z.string().optional(),
+      role: z.enum(['implementer', 'reviewer', 'verifier']).optional(),
+      branch: z.string().optional(),
+      target: z.string().optional(),
+      force: z.boolean().optional(),
+    },
+    async (args) => {
+      try {
+        return withCtx(({ paths, config, identity, db }) => {
+          if (args.action === 'list') return okJson(listManagedWorktrees(db));
+          if (args.action === 'create') {
+            if (!args.taskId) throw new Error('taskId is required');
+            return okJson(
+              createManagedWorktree(db, paths, config, {
+                taskId: args.taskId,
+                role: args.role,
+                actor: identity.actor,
+                branch: args.branch,
+              }),
+            );
+          }
+          const target = args.target ?? args.taskId;
+          if (!target) throw new Error('target or taskId is required');
+          return okJson(cleanManagedWorktree(db, paths, target, args.force));
+        });
+      } catch (err) {
+        return errText(err);
+      }
+    },
+  );
+
+  // 9. lock
+  server.tool(
+    'lock',
+    'Acquire, renew, release, or list atomic TTL resource lease locks (replaces manual flock)',
+    {
+      action: z.enum(['acquire', 'renew', 'release', 'list']),
+      resource: z.string().optional(),
+      ttlSec: z.number().int().positive().optional(),
+      reason: z.string().optional(),
+      force: z.boolean().optional(),
+    },
+    async (args) => {
+      try {
+        return withCtx(({ identity, db }) => {
+          if (args.action === 'list') return okJson(listLeases(db));
+          if (!args.resource) throw new Error('resource is required');
+          if (args.action === 'acquire') {
+            return okJson(
+              acquireLease(db, {
+                resource: args.resource,
+                holder: identity.actor,
+                ttlSec: args.ttlSec,
+                reason: args.reason,
+              }),
+            );
+          }
+          if (args.action === 'renew') {
+            return okJson(renewLease(db, args.resource, identity.actor, args.ttlSec));
+          }
+          return okJson(releaseLease(db, args.resource, identity.actor, args.force));
+        });
+      } catch (err) {
+        return errText(err);
+      }
+    },
+  );
+
+  // 10. checkpoint
+  server.tool(
+    'checkpoint',
+    'Invisible Git shadow checkpoints: save, list, diff since checkpoint, or safely rollback (always reversible)',
+    {
+      action: z.enum(['save', 'list', 'diff', 'rollback']),
+      taskId: z.string().optional(),
+      label: z.string().optional(),
+      checkpointId: z.string().optional(),
+      apply: z.boolean().optional(),
+    },
+    async (args) => {
+      try {
+        return withCtx(({ paths, db }) => {
+          if (args.action === 'save') {
+            return okJson(createCheckpoint(db, paths, { taskId: args.taskId, label: args.label }));
+          }
+          if (args.action === 'list') {
+            return okJson(listCheckpoints(db, args.taskId));
+          }
+          if (args.action === 'diff') {
+            return okJson(diffSinceCheckpoint(db, paths, args.checkpointId));
+          }
+          if (!args.checkpointId) throw new Error('checkpointId is required for rollback');
+          return okJson(rollbackToCheckpoint(db, paths, args.checkpointId, Boolean(args.apply)));
+        });
+      } catch (err) {
+        return errText(err);
+      }
+    },
+  );
+
+  // 3 Read-Only MCP Resources
+  server.resource('lattice-status', 'lattice://status', async (uri) =>
+    withCtx(({ paths, db }) => ({
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: 'application/json',
+          text: JSON.stringify(getRepoStatus(db, paths), null, 2),
+        },
+      ],
+    })),
+  );
+
+  server.resource('lattice-ready', 'lattice://ready', async (uri) =>
+    withCtx(({ db }) => ({
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: 'application/json',
+          text: JSON.stringify(getReadyTasks(db), null, 2),
+        },
+      ],
+    })),
+  );
+
+  server.resource('lattice-config', 'lattice://config', async (uri) =>
+    withCtx(({ config }) => ({
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: 'application/json',
+          text: JSON.stringify(config, null, 2),
+        },
+      ],
+    })),
+  );
+
+  return server;
+}
+
+export async function startLatticeMcpStdio(cwd: string = process.cwd()): Promise<void> {
+  const server = createLatticeMcpServer(cwd);
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}

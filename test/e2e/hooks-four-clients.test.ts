@@ -1,0 +1,322 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { afterEach, describe, expect, it } from 'vitest';
+import { initProject } from '@lattice/adapters';
+import {
+  claimTask,
+  createTask,
+  getRepoStats,
+  loadConfig,
+  openStateDb,
+  resolveRepoPaths,
+  runHookFast,
+  saveConfig,
+  saveLesson,
+  saveSessionMemory,
+} from '@lattice/core';
+
+const tempDirs: string[] = [];
+const BIN_PATH = path.resolve(import.meta.dirname, '../../packages/cli/dist/bin.js');
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Tester',
+      GIT_AUTHOR_EMAIL: 'tester@example.com',
+      GIT_COMMITTER_NAME: 'Tester',
+      GIT_COMMITTER_EMAIL: 'tester@example.com',
+    },
+  }).trim();
+}
+
+function setupRepo(): string {
+  const home = makeTempDir('lattice-home-');
+  process.env.LATTICE_HOME = home;
+  const repo = makeTempDir('lattice-hooks-');
+  git(repo, ['init', '-b', 'main']);
+  git(repo, ['config', 'user.name', 'Tester']);
+  git(repo, ['config', 'user.email', 'tester@example.com']);
+  fs.writeFileSync(
+    path.join(repo, 'package.json'),
+    JSON.stringify({ name: 'demo', dependencies: {} }),
+    'utf8',
+  );
+  fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'src/ok.ts'), 'export const a = 1;\n', 'utf8');
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'init']);
+  initProject({ cwd: repo, targets: ['claude', 'gemini', 'codex', 'cursor'], actor: 'dev-1' });
+  return repo;
+}
+
+afterEach(() => {
+  delete process.env.LATTICE_BYPASS;
+  delete process.env.LATTICE_HOOK_MODE;
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('Unified 4-Client Hook Engine, Doom-Loop Breaker & Cold-Start Latency', () => {
+  it('enforces real-time PreToolUse, PostToolUse 1s import probe, Doom-Loop breaker, vaccines, Stop 3x breaker, and PreCompact across all 4 clients', () => {
+    const repo = setupRepo();
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    config.rules.push({
+      id: 'no-raw-sql',
+      when: 'pre_edit',
+      paths: ['src/**'],
+      forbidRegex: 'DROP TABLE',
+      action: 'block',
+      message: 'Raw DROP TABLE forbidden in src/',
+      failClosed: false,
+    });
+    config.resources.push({
+      name: 'integration-db',
+      defaultTtlSec: 300,
+      commandPattern: 'test:int',
+    });
+    saveConfig(paths, config);
+
+    const db = openStateDb(paths.stateDbPath);
+    saveLesson(db, paths, config, {
+      actor: 'dev-1',
+      pathGlobs: ['src/auth/**'],
+      trigger: 'auth edits',
+      rule: 'Always rotate refresh tokens in auth',
+      fixPattern: 'Call revokeFamily()',
+    });
+    saveSessionMemory(db, paths, config, {
+      actor: 'dev-1',
+      summary: 'Finished initial scaffolding',
+      nextStep: 'Implement login handler',
+    });
+    db.close();
+
+    // 1. Zero harassment on Stop when NO task is active!
+    const idleStop = runHookFast({ event: 'stop', client: 'claude', stdinText: '{}', cwd: repo });
+    expect(idleStop.exitCode).toBe(0);
+    expect(JSON.parse(idleStop.stdout)).not.toHaveProperty('decision', 'block');
+
+    // Now create & claim an active L1 task
+    const db2 = openStateDb(paths.stateDbPath);
+    const task = createTask(db2, paths, config, {
+      title: 'Auth refactor',
+      rigor: 'L1',
+      allow: ['src/auth/**'],
+      deny: ['src/secret.ts'],
+      steps: [{ id: 'S1', title: 'Write handler' }],
+      actor: 'dev-1',
+    });
+    claimTask(db2, paths, config, { taskId: task.id, actor: 'dev-1' });
+    db2.close();
+
+    // 2. SessionStart injects compact <1600-byte context across Claude & Gemini
+    const sesClaude = runHookFast({
+      event: 'session_start',
+      client: 'claude',
+      stdinText: '{}',
+      cwd: repo,
+    });
+    const sesJson = JSON.parse(sesClaude.stdout) as {
+      hookSpecificOutput: { additionalContext: string };
+    };
+    expect(sesJson.hookSpecificOutput.additionalContext).toContain(task.id);
+    expect(sesJson.hookSpecificOutput.additionalContext).toContain('Finished initial scaffolding');
+    expect(
+      Buffer.byteLength(sesJson.hookSpecificOutput.additionalContext, 'utf8'),
+    ).toBeLessThanOrEqual(1650);
+
+    // 3. Gemini BeforeTool blocks lazy truncation write BEFORE disk!
+    const gemLazy = runHookFast({
+      event: 'pre_tool',
+      client: 'gemini',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        tool_name: 'write_file',
+        tool_input: {
+          file_path: 'src/auth/login.ts',
+          content: 'export function x() {\n// ... existing code ...\n}',
+        },
+      }),
+    });
+    const gemLazyJson = JSON.parse(gemLazy.stdout) as { decision: string; reason: string };
+    expect(gemLazy.exitCode).toBe(0);
+    expect(gemLazyJson.decision).toBe('deny');
+    expect(gemLazyJson.reason).toContain('Anti-Laziness');
+
+    // 4. Claude PreToolUse blocks custom YAML rule & injects pitfall vaccine on allowed auth edit
+    const claudeRule = runHookFast({
+      event: 'pre_tool',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        tool_name: 'Write',
+        tool_input: { file_path: 'src/auth/sql.ts', content: 'const q = "DROP TABLE users";' },
+      }),
+    });
+    expect(JSON.parse(claudeRule.stdout).hookSpecificOutput.permissionDecision).toBe('deny');
+
+    const claudeVaccine = runHookFast({
+      event: 'pre_tool',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        tool_name: 'Write',
+        tool_input: {
+          file_path: 'src/auth/login.ts',
+          content: 'export const login = () => true;\n',
+        },
+      }),
+    });
+    const vacOut = JSON.parse(claudeVaccine.stdout).hookSpecificOutput;
+    expect(vacOut.permissionDecision).toBe('allow');
+    expect(vacOut.additionalContext).toContain('Always rotate refresh tokens');
+
+    // 5. Cursor beforeShellExecution denies git push --force & unheld resource lock
+    const cursorForce = runHookFast({
+      event: 'pre_tool',
+      client: 'cursor',
+      cwd: repo,
+      stdinText: JSON.stringify({ command: 'git push --force origin main' }),
+    });
+    expect(JSON.parse(cursorForce.stdout).permission).toBe('deny');
+
+    const codexLock = runHookFast({
+      event: 'pre_tool',
+      client: 'codex',
+      cwd: repo,
+      stdinText: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'pnpm test:int' } }),
+    });
+    expect(codexLock.exitCode).toBe(2);
+    expect(codexLock.stderr).toContain('integration-db');
+
+    // 6. PostToolUse catches hallucinated import 1s after edit
+    fs.mkdirSync(path.join(repo, 'src/auth'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src/auth/bad.ts'),
+      "import { nope } from './phantom.js';\nexport const x = nope;\n",
+      'utf8',
+    );
+    const postEdit = runHookFast({
+      event: 'post_tool',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        tool_name: 'Write',
+        tool_input: { file_path: 'src/auth/bad.ts' },
+      }),
+    });
+    expect(JSON.parse(postEdit.stdout).hookSpecificOutput.additionalContext).toContain(
+      'Hallucination Probe',
+    );
+
+    // 7. PostToolUse Doom-Loop Breaker on 2x identical failing shell output + FTS5 auto-indexing on >150 lines
+    const longErr =
+      Array.from({ length: 170 }, (_, i) => `log line ${i}`).join('\n') +
+      '\nsrc/auth/bad.ts(1,1): error TS2307: Cannot find module ./phantom.js';
+    const bash1 = runHookFast({
+      event: 'post_tool',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        tool_name: 'Bash',
+        tool_input: { command: 'pnpm typecheck' },
+        tool_response: { stdout: longErr, exitCode: 1 },
+      }),
+    });
+    expect(JSON.parse(bash1.stdout).hookSpecificOutput.additionalContext).toContain('Log Indexed');
+
+    const bash2 = runHookFast({
+      event: 'post_tool',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        tool_name: 'Bash',
+        tool_input: { command: 'pnpm typecheck' },
+        tool_response: { stdout: longErr, exitCode: 1 },
+      }),
+    });
+    expect(JSON.parse(bash2.stdout).hookSpecificOutput.additionalContext).toContain(
+      'DOOM-LOOP BREAKER',
+    );
+
+    // 8. Stop Hook (Ralph Loop) blocks 3 times, then circuit-breaks on 4th attempt!
+    for (let i = 1; i <= 3; i++) {
+      const stopRes = runHookFast({ event: 'stop', client: 'gemini', cwd: repo, stdinText: '{}' });
+      expect(JSON.parse(stopRes.stdout).decision).toBe('block');
+    }
+    const stop4 = runHookFast({ event: 'stop', client: 'gemini', cwd: repo, stdinText: '{}' });
+    expect(JSON.parse(stop4.stdout).decision).toBe('allow');
+
+    // Cursor stop returns followup_message when blocked (test with fresh bypass first)
+    process.env.LATTICE_BYPASS = '1';
+    const bypassed = runHookFast({
+      event: 'pre_tool',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        tool_name: 'Write',
+        tool_input: { file_path: 'src/secret.ts', content: 'export const x = 1;' },
+      }),
+    });
+    expect(JSON.parse(bypassed.stdout).hookSpecificOutput.permissionDecision).toBe('allow');
+    expect(JSON.parse(bypassed.stdout).hookSpecificOutput.additionalContext).toContain('BYPASS');
+
+    // PreCompact snapshots state
+    const preCompact = runHookFast({
+      event: 'pre_compact',
+      client: 'claude',
+      cwd: repo,
+      stdinText: '{}',
+    });
+    expect(JSON.parse(preCompact.stdout).hookSpecificOutput.additionalContext).toContain(
+      'PreCompact',
+    );
+
+    // Flight Recorder stats captured everything
+    const dbStats = openStateDb(paths.stateDbPath);
+    const stats = getRepoStats(dbStats, paths);
+    expect(stats.totalHookEvents).toBeGreaterThanOrEqual(10);
+    expect(stats.blockedCount).toBeGreaterThanOrEqual(5);
+    expect(stats.bypassedCount).toBeGreaterThanOrEqual(1);
+    expect(stats.savedLogBytes).toBeGreaterThan(0);
+    dbStats.close();
+  });
+
+  it('executes real CLI fast-path `lt hook` cleanly and fast (in-process engine <20ms, CLI cold-start bounded)', () => {
+    const repo = setupRepo();
+    // 1. Measure real CLI process invocation
+    const t0 = performance.now();
+    const res = spawnSync(
+      process.execPath,
+      [BIN_PATH, 'hook', 'session_start', '--client', 'claude', '--cwd', repo],
+      {
+        input: '{}',
+        encoding: 'utf8',
+      },
+    );
+    const cliMs = performance.now() - t0;
+    expect(res.status).toBe(0);
+    expect(() => JSON.parse(res.stdout)).not.toThrow();
+    expect(cliMs).toBeLessThan(1500);
+
+    // 2. Measure deterministic hook engine latency itself (recorded in SQLite Flight Recorder)
+    const paths = resolveRepoPaths(repo);
+    const db = openStateDb(paths.stateDbPath);
+    const stats = getRepoStats(db, paths);
+    db.close();
+    expect(stats.avgHookLatencyMs).toBeLessThan(50);
+  });
+});

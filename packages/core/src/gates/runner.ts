@@ -1,0 +1,250 @@
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  type AcCheckResult,
+  type GateIssue,
+  type GateReport,
+  type LatticeConfig,
+  type TaskRecord,
+} from '../schema/index.js';
+import { runCapturedCommand } from '../context/log-sandbox.js';
+import { appendEvent, getTaskById } from '../store/index.js';
+import {
+  getAddedDiffLines,
+  getDiffFiles,
+  getHeadSha,
+  isWorkingTreeClean,
+  nowIso,
+  shortId,
+  type RepoPaths,
+} from '../util/index.js';
+import { createCheckpoint } from '../workspace/checkpoint.js';
+import { scanLinesForLaziness } from './anti-laziness.js';
+import { checkFileBoundaries, checkSpecTamper, scanAddedLinesForSecrets } from './boundary.js';
+import { verifyTaskGrounding } from './ground.js';
+import { probeFileImports } from './import-probe.js';
+
+export interface RunGateOptions {
+  taskId?: string;
+  baseRef?: string;
+  stagedOnly?: boolean;
+  quick?: boolean;
+  actor: string;
+  manualEvidence?: Record<string, string>;
+}
+
+/**
+ * 7-in-1 Zero-Token Deterministic Gate Runner:
+ * 1. Spec integrity (anti-tamper hash lock)
+ * 2. Pre-code grounding (context refs exist)
+ * 3. File boundaries & working tree hygiene
+ * 4. Secret leak scanner
+ * 5. Anti-laziness & anti-fake-test diff scanner (+ auditable escapes)
+ * 6. Fast import hallucination probe on touched code files
+ * 7. AC verify commands & configured repo gate commands (captured into FTS5 log sandbox)
+ *
+ * Results are bound to HEAD SHA and automatically create a green shadow checkpoint on pass.
+ */
+export function runDeterministicGate(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  opts: RunGateOptions,
+): GateReport {
+  const startMs = Date.now();
+  const task: TaskRecord | null = opts.taskId ? getTaskById(db, opts.taskId) : null;
+  const baseRef = opts.baseRef ?? task?.baseSha ?? 'HEAD';
+  const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
+  const stagedOnly = Boolean(opts.stagedOnly);
+
+  const issues: GateIssue[] = [];
+  const acResults: AcCheckResult[] = [];
+
+  // 1. Spec tamper lock
+  issues.push(...checkSpecTamper(paths, task));
+
+  // 2. Grounding check
+  if (task) {
+    const ground = verifyTaskGrounding(paths.worktreeRoot, task);
+    issues.push(...ground.issues);
+  }
+
+  // 3. Collect diff files & added lines
+  const touchedFiles = paths.isGitRepo ? getDiffFiles(paths.worktreeRoot, baseRef, stagedOnly) : [];
+  const { added, deletedFiles } = paths.isGitRepo
+    ? getAddedDiffLines(paths.worktreeRoot, baseRef, stagedOnly)
+    : { added: [], deletedFiles: [] };
+
+  // Working tree cleanliness check (only on full gate, not staged pre-commit)
+  if (!stagedOnly && !opts.quick && config.gates.requireCleanTree && paths.isGitRepo) {
+    const clean = isWorkingTreeClean(paths.worktreeRoot);
+    const nonLatticeDirty = clean.dirtyFiles.filter((f) => !f.startsWith('.lattice/'));
+    if (nonLatticeDirty.length > 0) {
+      issues.push({
+        gate: 'hygiene',
+        ruleId: 'dirty-working-tree',
+        severity: 'block',
+        message: `Uncommitted changes detected (${nonLatticeDirty.slice(0, 5).join(', ')}). Commit before final gate.`,
+      });
+    }
+  }
+
+  // Flag deleted test files as suspicious unless explicitly allowed
+  for (const deleted of deletedFiles) {
+    if (
+      /(?:test|spec)\.[cm]?[jt]sx?$/i.test(deleted) &&
+      !task?.allowRules.includes('allow-delete-test')
+    ) {
+      issues.push({
+        gate: 'anti-fake-test',
+        ruleId: 'deleted-test-file',
+        severity: 'block',
+        message: `Test file deleted: ${deleted} (add allowRules: [allow-delete-test] if intentional)`,
+        file: deleted,
+      });
+    }
+  }
+
+  // 4. File boundaries & forbidden paths
+  issues.push(...checkFileBoundaries(touchedFiles, config, task));
+
+  // 5. Secrets scan
+  if (config.gates.secretScan) {
+    issues.push(...scanAddedLinesForSecrets(added));
+  }
+
+  // 6. Anti-laziness & anti-fake-test scan
+  const lazy = scanLinesForLaziness(added, config, {
+    mode: 'gate',
+    taskAllowRules: task?.allowRules ?? [],
+  });
+  issues.push(...lazy.issues);
+
+  // 7. Sub-second import probe across touched source files
+  for (const file of touchedFiles) {
+    if (file.startsWith('.lattice/')) continue;
+    const importIssues = probeFileImports(paths.worktreeRoot, file);
+    for (const imp of importIssues) {
+      issues.push({
+        gate: 'import-probe',
+        ruleId: imp.kind,
+        severity: 'block',
+        message: imp.message,
+        file: imp.file,
+        line: imp.line,
+      });
+    }
+  }
+
+  // 8. Runnable ACs & repo gate commands (skipped in --quick / --staged pre-commit mode)
+  if (!opts.quick && !stagedOnly) {
+    if (task) {
+      for (const ac of task.acs) {
+        if (ac.verify) {
+          const digest = runCapturedCommand(db, {
+            cwd: paths.worktreeRoot,
+            command: ac.verify,
+            timeoutSec: 120,
+            taskId: task.id,
+          });
+          const countDrop =
+            typeof ac.baselinePassCount === 'number' &&
+            digest.passCount !== null &&
+            digest.passCount < ac.baselinePassCount;
+
+          const passed = digest.exitCode === 0 && !countDrop;
+          acResults.push({
+            acId: ac.id,
+            passed,
+            mode: 'command',
+            exitCode: digest.exitCode,
+            logRunId: digest.runId,
+          });
+
+          if (!passed) {
+            issues.push({
+              gate: 'ac',
+              ruleId: countDrop ? 'ac-pass-count-dropped' : 'ac-verify-failed',
+              severity: 'block',
+              message: countDrop
+                ? `AC ${ac.id} pass count dropped (${digest.passCount} < baseline ${ac.baselinePassCount})`
+                : `AC ${ac.id} verify command failed (exit ${digest.exitCode}, log: ${digest.runId})`,
+              logRunId: digest.runId,
+            });
+          }
+        } else {
+          const ev = opts.manualEvidence?.[ac.id];
+          const passed = Boolean(ev && ev.trim().length > 0);
+          acResults.push({
+            acId: ac.id,
+            passed,
+            mode: 'manual',
+            evidence: ev,
+          });
+          if (!passed) {
+            issues.push({
+              gate: 'ac',
+              ruleId: 'ac-evidence-missing',
+              severity: 'block',
+              message: `Manual AC ${ac.id} ("${ac.text}") missing verification evidence`,
+            });
+          }
+        }
+      }
+    }
+
+    const rigor = task?.rigor ?? config.defaultRigor;
+    for (const cmdDef of config.gates.commands) {
+      if (!cmdDef.requiredFor.includes(rigor)) continue;
+      const digest = runCapturedCommand(db, {
+        cwd: paths.worktreeRoot,
+        command: cmdDef.cmd,
+        timeoutSec: cmdDef.timeoutSec,
+        taskId: task?.id,
+      });
+      if (digest.exitCode !== 0) {
+        issues.push({
+          gate: 'command',
+          ruleId: `cmd-${cmdDef.name}`,
+          severity: 'block',
+          message: `Gate command '${cmdDef.name}' failed (exit ${digest.exitCode}, log: ${digest.runId})`,
+          logRunId: digest.runId,
+        });
+      }
+    }
+  }
+
+  const passed = !issues.some((i) => i.severity === 'block');
+  const report: GateReport = {
+    id: shortId('gate'),
+    taskId: task?.id,
+    headSha,
+    baseRef,
+    passed,
+    issues,
+    acResults,
+    escapes: lazy.escapes,
+    touchedFiles,
+    durationMs: Date.now() - startMs,
+    createdAt: nowIso(),
+  };
+
+  if (!stagedOnly && !opts.quick) {
+    appendEvent(db, paths.streamPath, config.syncMode, {
+      type: 'task.gated',
+      taskId: task?.id,
+      actor: opts.actor,
+      role: 'implementer',
+      payload: { report },
+    });
+
+    if (passed && paths.isGitRepo) {
+      try {
+        createCheckpoint(db, paths, { taskId: task?.id, label: `green-gate:${report.id}` });
+      } catch {
+        // Non-fatal if repo is unborn
+      }
+    }
+  }
+
+  return report;
+}

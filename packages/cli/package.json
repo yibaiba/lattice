@@ -1,0 +1,22 @@
+{
+  "name": "@lattice/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "lattice": "./dist/bin.js",
+    "lt": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@lattice/adapters": "workspace:*",
+    "@lattice/core": "workspace:*",
+    "@lattice/mcp": "workspace:*",
+    "commander": "^13.1.0"
+  }
+}

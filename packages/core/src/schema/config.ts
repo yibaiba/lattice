@@ -1,0 +1,118 @@
+import { z } from 'zod';
+
+export const SyncModeSchema = z.enum(['git', 'local']).default('git');
+export type SyncMode = z.infer<typeof SyncModeSchema>;
+
+export const RigorSchema = z.enum(['L0', 'L1', 'L2']);
+export type Rigor = z.infer<typeof RigorSchema>;
+
+export const SeverityActionSchema = z.enum(['block', 'warn', 'off']);
+export type SeverityAction = z.infer<typeof SeverityActionSchema>;
+
+export const GateCommandSchema = z.object({
+  name: z.string().min(1),
+  cmd: z.string().min(1),
+  timeoutSec: z.number().int().positive().default(120),
+  requiredFor: z.array(RigorSchema).default(['L1', 'L2']),
+});
+export type GateCommand = z.infer<typeof GateCommandSchema>;
+
+export const CustomRuleSchema = z.object({
+  id: z.string().min(1),
+  when: z.enum(['pre_edit', 'post_edit', 'pre_bash']),
+  paths: z.array(z.string()).optional(),
+  excludePaths: z.array(z.string()).optional(),
+  forbidRegex: z.string().optional(),
+  commandRegex: z.string().optional(),
+  requireLock: z.string().optional(),
+  action: z.enum(['block', 'warn', 'remind']).default('block'),
+  message: z.string().min(1),
+  failClosed: z.boolean().default(false),
+});
+export type CustomRule = z.infer<typeof CustomRuleSchema>;
+
+export const ResourceDefSchema = z.object({
+  name: z.string().min(1),
+  defaultTtlSec: z.number().int().positive().default(600),
+  commandPattern: z.string().optional(),
+});
+export type ResourceDef = z.infer<typeof ResourceDefSchema>;
+
+export const AntiLazinessConfigSchema = z
+  .object({
+    stubs: SeverityActionSchema.default('block'),
+    todoInEdit: SeverityActionSchema.default('warn'),
+    todoInGate: SeverityActionSchema.default('block'),
+    suppressions: SeverityActionSchema.default('block'),
+    fakeTests: SeverityActionSchema.default('block'),
+    emptyCatch: SeverityActionSchema.default('warn'),
+    excludeGlobs: z.array(z.string()).default(['**/fixtures/**', '**/*.fixture.*']),
+  })
+  .default({});
+
+export const BudgetConfigSchema = z
+  .object({
+    maxToolCallsPerTask: z.number().int().positive().default(200),
+    maxConsecutiveSameError: z.number().int().positive().default(2),
+    maxStopRetries: z.number().int().positive().default(3),
+    maxSessionInjectBytes: z.number().int().positive().default(1600),
+    maxVaccineInjectBytes: z.number().int().positive().default(800),
+  })
+  .default({});
+
+export const LatticeConfigSchema = z.object({
+  version: z.number().int().positive().default(1),
+  syncMode: SyncModeSchema,
+  defaultRigor: RigorSchema.default('L1'),
+  maxRejectRounds: z.number().int().positive().default(3),
+  requireDistinctReviewer: z.boolean().default(true),
+  requireDistinctModelFamily: z.boolean().default(false),
+  worktreeDir: z.string().default('.lattice/.local/worktrees'),
+  worktreeSetup: z.array(z.string()).default([]),
+  gates: z
+    .object({
+      commands: z.array(GateCommandSchema).default([]),
+      forbiddenPaths: z
+        .array(z.string())
+        .default([
+          '**/.env',
+          '**/.env.*',
+          '!**/.env.example',
+          '**/.secrets/**',
+          '**/__arch_probe__*',
+        ]),
+      secretScan: z.boolean().default(true),
+      requireCleanTree: z.boolean().default(true),
+      antiLaziness: AntiLazinessConfigSchema,
+    })
+    .default({}),
+  resources: z.array(ResourceDefSchema).default([]),
+  rules: z.array(CustomRuleSchema).default([]),
+  budget: BudgetConfigSchema,
+});
+export type LatticeConfig = z.infer<typeof LatticeConfigSchema>;
+
+export const ClientTypeSchema = z.enum([
+  'claude',
+  'gemini',
+  'codex',
+  'cursor',
+  'opencode',
+  'antigravity',
+  'cli',
+]);
+export type ClientType = z.infer<typeof ClientTypeSchema>;
+
+export const ModelFamilySchema = z.enum(['claude', 'openai', 'gemini', 'other']);
+export type ModelFamily = z.infer<typeof ModelFamilySchema>;
+
+export const LocalIdentitySchema = z.object({
+  actor: z.string().min(1).default('dev'),
+  client: ClientTypeSchema.default('cli'),
+  modelFamily: ModelFamilySchema.default('other'),
+});
+export type LocalIdentity = z.infer<typeof LocalIdentitySchema>;
+
+export function defaultConfig(overrides: Partial<LatticeConfig> = {}): LatticeConfig {
+  return LatticeConfigSchema.parse(overrides);
+}

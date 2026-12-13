@@ -1,0 +1,24 @@
+{
+  "name": "@lattice/core",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./hook-fast": {
+      "types": "./dist/hooks/fast.d.ts",
+      "default": "./dist/hooks/fast.js"
+    }
+  },
+  "dependencies": {
+    "picomatch": "^4.0.2",
+    "yaml": "^2.7.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/picomatch": "^4.0.0"
+  }
+}

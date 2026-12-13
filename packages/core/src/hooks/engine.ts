@@ -1,0 +1,800 @@
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import type { LatticeConfig, LocalIdentity, TaskRecord } from '../schema/index.js';
+import { indexSingleRepoFile } from '../context/repo-map.js';
+import { storeLogOutput } from '../context/log-sandbox.js';
+import {
+  checkFileBoundaries,
+  scanContentForLaziness,
+  scanLinesForLaziness,
+} from '../gates/index.js';
+import { probeFileImports } from '../gates/import-probe.js';
+import { matchVaccines, recallRecentSessions, saveSessionMemory } from '../memory/index.js';
+import { checkStaleSpecs, getRoleContextRefs } from '../specs/index.js';
+import { ensureSynced } from '../store/index.js';
+import {
+  getAddedDiffLines,
+  getCurrentBranch,
+  getHeadSha,
+  isWorkingTreeClean,
+  normalizeErrorFingerprint,
+  normalizeRelPath,
+  nowIso,
+  type RepoPaths,
+} from '../util/index.js';
+import { getNextStep, resolveActiveTask } from '../workflow/index.js';
+import { listCheckpoints } from '../workspace/checkpoint.js';
+import { getActiveLease } from '../workspace/lock.js';
+import { findFileReservationCollision } from '../workspace/worktree.js';
+import { evaluateCustomRules } from './rules.js';
+
+export type CanonicalHookEvent =
+  | 'session_start'
+  | 'pre_tool'
+  | 'post_tool'
+  | 'subagent_start'
+  | 'subagent_stop'
+  | 'stop'
+  | 'pre_compact';
+
+export interface NormalizedHookInput {
+  event: CanonicalHookEvent;
+  client: 'claude' | 'gemini' | 'codex' | 'cursor';
+  cwd: string;
+  sessionId?: string;
+  toolName?: string;
+  filePath?: string;
+  content?: string;
+  command?: string;
+  toolOutput?: string;
+  toolExitCode?: number;
+  subagentPrompt?: string;
+  subagentRole?: 'implement' | 'review' | 'debug';
+  stopHookActive?: boolean;
+  rawInput?: Record<string, unknown>;
+}
+
+export interface HookDecision {
+  decision: 'allow' | 'deny' | 'block';
+  reason?: string;
+  additionalContext?: string;
+  updatedInput?: Record<string, unknown>;
+  ruleId?: string;
+  bypassed?: boolean;
+  savedBytes?: number;
+  latencyMs: number;
+}
+
+const WRITE_TOOL_RE =
+  /^(?:write|edit|multiedit|write_file|edit_file|replace|replace_file_content|multi_replace_file_content|notebookedit)$/i;
+const SHELL_TOOL_RE = /^(?:bash|shell|run_command|run_shell_command|terminal|execute)$/i;
+const SUBAGENT_TOOL_RE = /^(?:agent|task|invoke_subagent|subagent)$/i;
+
+const DANGEROUS_SHELL_PATTERNS: Array<{ re: RegExp; ruleId: string; reason: string }> = [
+  {
+    re: /\bgit\s+push\b[^\n]*(?:--force\b|-f\b|--force-with-lease\b)/i,
+    ruleId: 'no-force-push',
+    reason: 'Blocked destructive git force push',
+  },
+  {
+    re: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(?:\/|~|\$HOME|\.\.)(?:\s|$)/,
+    ruleId: 'no-destructive-rm',
+    reason: 'Blocked catastrophic rm -rf target',
+  },
+  {
+    re: /\bgit\s+reset\s+--hard\b/i,
+    ruleId: 'no-hard-reset',
+    reason: 'Blocked git reset --hard (use `lt rollback` for reversible shadow rollback)',
+  },
+];
+
+function capTextBytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  return Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8') + '\n...[capped]';
+}
+
+function toRepoRelative(repoRoot: string, rawFile?: string): string | undefined {
+  if (!rawFile) return undefined;
+  const resolved = path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile);
+  const rel = path.relative(repoRoot, resolved);
+  if (rel.startsWith('..')) return normalizeRelPath(rawFile);
+  return normalizeRelPath(rel);
+}
+
+function getCounter(db: DatabaseSync, key: string): { count: number; text: string } {
+  const row = db
+    .prepare('SELECT value_int, value_text FROM runtime_counters WHERE scope_key = ?')
+    .get(key) as { value_int: number; value_text: string } | undefined;
+  return row
+    ? { count: Number(row.value_int), text: String(row.value_text) }
+    : { count: 0, text: '' };
+}
+
+function setCounter(db: DatabaseSync, key: string, count: number, text = ''): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO runtime_counters(scope_key, value_int, value_text, updated_at)
+     VALUES (?, ?, ?, ?)`,
+  ).run(key, count, text, nowIso());
+}
+
+function recordFlightEvent(
+  db: DatabaseSync,
+  input: NormalizedHookInput,
+  taskId: string | null,
+  decision: HookDecision,
+): void {
+  try {
+    db.prepare(
+      `INSERT INTO hook_events(
+        event_name, client, task_id, decision, rule_id, bypassed, latency_ms, saved_bytes, detail, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.event,
+      input.client,
+      taskId,
+      decision.decision,
+      decision.ruleId ?? null,
+      decision.bypassed ? 1 : 0,
+      decision.latencyMs,
+      decision.savedBytes ?? 0,
+      (decision.reason ?? decision.additionalContext ?? '').slice(0, 300),
+      nowIso(),
+    );
+  } catch {
+    // Flight recorder failure must never break hooks
+  }
+}
+
+function applyBypassIfNeeded(decision: HookDecision, isFailClosed = false): HookDecision {
+  if (decision.decision === 'allow') return decision;
+  const bypassEnv = process.env.LATTICE_BYPASS === '1';
+  const hookMode = (process.env.LATTICE_HOOK_MODE ?? 'enforce').toLowerCase();
+
+  if (hookMode === 'off' || (bypassEnv && !isFailClosed)) {
+    return {
+      ...decision,
+      decision: 'allow',
+      bypassed: true,
+      additionalContext: `[Lattice BYPASS recorded for ${decision.ruleId ?? 'rule'}] ${decision.reason ?? ''}`,
+    };
+  }
+  if (hookMode === 'warn' && !isFailClosed) {
+    return {
+      ...decision,
+      decision: 'allow',
+      bypassed: true,
+      additionalContext: `[Lattice WARN ${decision.ruleId ?? 'rule'}] ${decision.reason ?? ''}`,
+    };
+  }
+  return decision;
+}
+
+export function evaluateHookEvent(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  identity: LocalIdentity,
+  input: NormalizedHookInput,
+): HookDecision {
+  const t0 = performance.now();
+
+  // Ultra-fast (<0.2ms when unchanged) cross-machine stream sync
+  if (config.syncMode === 'git') {
+    ensureSynced(db, paths.streamPath);
+  }
+
+  const task: TaskRecord | null = resolveActiveTask(db, paths, identity.actor);
+  let result: HookDecision;
+
+  switch (input.event) {
+    case 'session_start':
+      result = handleSessionStart(db, paths, config, identity, task, t0);
+      break;
+    case 'pre_tool':
+      result = handlePreTool(db, paths, config, identity, task, input, t0);
+      break;
+    case 'post_tool':
+      result = handlePostTool(db, paths, config, task, input, t0);
+      break;
+    case 'subagent_start':
+      result = handleSubagentStart(db, paths, config, task, input, t0);
+      break;
+    case 'subagent_stop':
+      result = handleSubagentStop(paths, config, task, t0);
+      break;
+    case 'stop':
+      result = handleStop(db, paths, config, identity, task, input, t0);
+      break;
+    case 'pre_compact':
+      result = handlePreCompact(db, paths, config, identity, task, t0);
+      break;
+  }
+
+  result.latencyMs = Math.round((performance.now() - t0) * 100) / 100;
+  recordFlightEvent(db, input, task?.id ?? null, result);
+  return result;
+}
+
+function handleSessionStart(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  identity: LocalIdentity,
+  task: TaskRecord | null,
+  t0: number,
+): HookDecision {
+  const branch = paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : '';
+  const lines: string[] = ['[Lattice Session Context]'];
+
+  if (task) {
+    const nextStep = getNextStep(task);
+    lines.push(`Task: ${task.id} (${task.rigor}, ${task.status}) - ${task.title}`);
+    if (nextStep) {
+      lines.push(`ActiveStep: ${nextStep.id} - ${nextStep.title}`);
+    }
+    if (task.allowGlobs.length > 0) {
+      lines.push(`Allow: ${task.allowGlobs.join(', ')}`);
+    }
+    if (task.denyGlobs.length > 0) {
+      lines.push(`Deny: ${task.denyGlobs.join(', ')}`);
+    }
+    const implRefs = getRoleContextRefs(task.context, 'implement');
+    if (implRefs.length > 0) {
+      lines.push(`ReadSlices: ${implRefs.slice(0, 5).join(', ')} (use lt slice / ground)`);
+    }
+  } else {
+    lines.push(
+      `Repo: ${path.basename(paths.mainRepoRoot)} | Branch: ${branch || 'n/a'} | No active task`,
+    );
+  }
+
+  // Recall latest 1 relevant non-superseded session breakpoint
+  const sessions = recallRecentSessions(db, {
+    actor: identity.actor,
+    branch,
+    taskId: task?.id,
+    limit: 1,
+  });
+  const latest = sessions[0];
+  if (latest) {
+    lines.push(`LastSession: ${latest.summary}`);
+    if (latest.openLoops.length > 0) {
+      lines.push(`OpenLoops: ${latest.openLoops.slice(0, 3).join('; ')}`);
+    }
+    if (latest.nextStep) {
+      lines.push(`Next: ${latest.nextStep}`);
+    }
+  }
+
+  // Surface stale living specs warning
+  const stale = checkStaleSpecs(db, paths).filter((s) => s.stale);
+  if (stale.length > 0) {
+    lines.push(
+      `StaleSpecs: ${stale
+        .slice(0, 3)
+        .map((s) => `${s.domain}(+${s.commitsSinceVerified})`)
+        .join(', ')}`,
+    );
+  }
+
+  const contextText = capTextBytes(lines.join('\n'), config.budget.maxSessionInjectBytes);
+  return {
+    decision: 'allow',
+    additionalContext: contextText,
+    latencyMs: performance.now() - t0,
+  };
+}
+
+function handlePreTool(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  identity: LocalIdentity,
+  task: TaskRecord | null,
+  input: NormalizedHookInput,
+  t0: number,
+): HookDecision {
+  const tool = input.toolName ?? '';
+
+  // Track tool call budget if task is active
+  if (task) {
+    const budgetKey = `budget:${task.id}`;
+    const cur = getCounter(db, budgetKey);
+    const nextCount = cur.count + 1;
+    setCounter(db, budgetKey, nextCount);
+    if (nextCount > config.budget.maxToolCallsPerTask) {
+      return applyBypassIfNeeded({
+        decision: 'deny',
+        ruleId: 'budget-exceeded',
+        reason: `Task ${task.id} exceeded tool call budget (${nextCount}/${config.budget.maxToolCallsPerTask}). Run 'lt handoff ${task.id}' or escalate.`,
+        latencyMs: performance.now() - t0,
+      });
+    }
+  }
+
+  // Subagent dispatch context injection (upgraded Trellis inject-subagent-context)
+  if (SUBAGENT_TOOL_RE.test(tool)) {
+    return handleSubagentStart(db, paths, config, task, input, t0);
+  }
+
+  // Write / Edit real-time guardrails
+  if (WRITE_TOOL_RE.test(tool) || input.filePath) {
+    const relPath = toRepoRelative(paths.worktreeRoot, input.filePath);
+    if (!relPath) {
+      return { decision: 'allow', latencyMs: performance.now() - t0 };
+    }
+
+    // 1. Protect active task change spec from tampering by non-architect implementer
+    if (
+      task?.specPath &&
+      relPath === normalizeRelPath(task.specPath) &&
+      process.env.LATTICE_ROLE !== 'architect'
+    ) {
+      return applyBypassIfNeeded({
+        decision: 'deny',
+        ruleId: 'spec-tamper-pre-edit',
+        reason: `Blocked editing locked change spec '${relPath}' during active task ${task.id}. Only architect may modify spec after claim.`,
+        latencyMs: performance.now() - t0,
+      });
+    }
+
+    // 2. Boundary check (forbidden repo paths + task deny/strict-allow)
+    const boundaryIssues = checkFileBoundaries([relPath], config, task);
+    const blockingBoundary = boundaryIssues.find((i) => i.severity === 'block');
+    if (blockingBoundary) {
+      return applyBypassIfNeeded({
+        decision: 'deny',
+        ruleId: blockingBoundary.ruleId,
+        reason: blockingBoundary.message,
+        latencyMs: performance.now() - t0,
+      });
+    }
+
+    // 3. Parallel task file reservation collision check
+    const collision = findFileReservationCollision(db, task?.id ?? null, relPath);
+    const advisories: string[] = [];
+    if (collision) {
+      advisories.push(
+        `[File Collision Warning] '${relPath}' overlaps active task ${collision.taskId} (${collision.title}, assignee: ${collision.assignee ?? 'unknown'})`,
+      );
+    }
+
+    // 4. Real-time Anti-Laziness & Anti-Fake-Test pre-write block
+    if (input.content) {
+      const lazy = scanContentForLaziness(relPath, input.content, config, {
+        mode: 'pre_edit',
+        taskAllowRules: task?.allowRules ?? [],
+      });
+      const lazyBlock = lazy.issues.find((i) => i.severity === 'block');
+      if (lazyBlock) {
+        return applyBypassIfNeeded({
+          decision: 'deny',
+          ruleId: lazyBlock.ruleId,
+          reason: `[Anti-Laziness] ${lazyBlock.message}. Write the complete implementation without placeholders or test skips.`,
+          latencyMs: performance.now() - t0,
+        });
+      }
+      for (const w of lazy.issues.filter((i) => i.severity === 'warn').slice(0, 2)) {
+        advisories.push(`[Anti-Laziness Warn] ${w.message}`);
+      }
+    }
+
+    // 5. Declarative custom YAML pre_edit rules
+    const ruleHits = evaluateCustomRules(db, config, {
+      when: 'pre_edit',
+      relPath,
+      content: input.content,
+      actor: identity.actor,
+    });
+    const blockingRule = ruleHits.find((r) => r.action === 'block');
+    if (blockingRule) {
+      return applyBypassIfNeeded(
+        {
+          decision: 'deny',
+          ruleId: blockingRule.ruleId,
+          reason: `[Rule ${blockingRule.ruleId}] ${blockingRule.message}`,
+          latencyMs: performance.now() - t0,
+        },
+        blockingRule.failClosed,
+      );
+    }
+    for (const r of ruleHits.filter((h) => h.action !== 'block')) {
+      advisories.push(`[Rule ${r.ruleId}] ${r.message}`);
+    }
+
+    // 6. Just-in-time Pitfall Vaccines matching this file path
+    const vaccines = matchVaccines(db, paths, config, { relPath, maxItems: 2 });
+    for (const v of vaccines) {
+      advisories.push(`[Pitfall Vaccine] ${v.rule}${v.fixPattern ? ` -> ${v.fixPattern}` : ''}`);
+    }
+
+    return {
+      decision: 'allow',
+      additionalContext:
+        advisories.length > 0
+          ? capTextBytes(advisories.join('\n'), config.budget.maxVaccineInjectBytes)
+          : undefined,
+      latencyMs: performance.now() - t0,
+    };
+  }
+
+  // Shell / Bash real-time guardrails
+  if (SHELL_TOOL_RE.test(tool) || input.command) {
+    const cmd = input.command ?? '';
+    for (const pat of DANGEROUS_SHELL_PATTERNS) {
+      if (pat.re.test(cmd)) {
+        return applyBypassIfNeeded(
+          {
+            decision: 'deny',
+            ruleId: pat.ruleId,
+            reason: pat.reason,
+            latencyMs: performance.now() - t0,
+          },
+          true,
+        );
+      }
+    }
+
+    // Check configured shared resource lock requirements
+    for (const resDef of config.resources) {
+      if (!resDef.commandPattern) continue;
+      try {
+        if (new RegExp(resDef.commandPattern, 'i').test(cmd)) {
+          const lease = getActiveLease(db, resDef.name);
+          if (!lease) {
+            return applyBypassIfNeeded({
+              decision: 'deny',
+              ruleId: 'resource-lock-required',
+              reason: `Command matches protected resource '${resDef.name}'. Acquire lease first: lt lock acquire ${resDef.name}`,
+              latencyMs: performance.now() - t0,
+            });
+          }
+          if (lease.holder !== identity.actor) {
+            return applyBypassIfNeeded({
+              decision: 'deny',
+              ruleId: 'resource-lock-conflict',
+              reason: `Protected resource '${resDef.name}' is currently locked by '${lease.holder}' until ${lease.expiresAt}.`,
+              latencyMs: performance.now() - t0,
+            });
+          }
+        }
+      } catch {
+        // Ignore invalid regex in user config
+      }
+    }
+
+    // Custom YAML pre_bash rules
+    const ruleHits = evaluateCustomRules(db, config, {
+      when: 'pre_bash',
+      command: cmd,
+      actor: identity.actor,
+    });
+    const blockingRule = ruleHits.find((r) => r.action === 'block');
+    if (blockingRule) {
+      return applyBypassIfNeeded(
+        {
+          decision: 'deny',
+          ruleId: blockingRule.ruleId,
+          reason: `[Rule ${blockingRule.ruleId}] ${blockingRule.message}`,
+          latencyMs: performance.now() - t0,
+        },
+        blockingRule.failClosed,
+      );
+    }
+    const notices = ruleHits.map((r) => `[Rule ${r.ruleId}] ${r.message}`);
+    return {
+      decision: 'allow',
+      additionalContext: notices.length > 0 ? notices.join('\n') : undefined,
+      latencyMs: performance.now() - t0,
+    };
+  }
+
+  return { decision: 'allow', latencyMs: performance.now() - t0 };
+}
+
+function handlePostTool(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  task: TaskRecord | null,
+  input: NormalizedHookInput,
+  t0: number,
+): HookDecision {
+  const tool = input.toolName ?? '';
+  const notices: string[] = [];
+  let savedBytes = 0;
+
+  // Post-Edit: <5ms sub-second anti-hallucination import probe + incremental symbol refresh
+  if (WRITE_TOOL_RE.test(tool) || input.filePath) {
+    const relPath = toRepoRelative(paths.worktreeRoot, input.filePath);
+    if (relPath) {
+      const importIssues = probeFileImports(paths.worktreeRoot, relPath);
+      if (importIssues.length > 0) {
+        for (const imp of importIssues.slice(0, 4)) {
+          notices.push(`[Hallucination Probe] ${imp.message}`);
+        }
+      }
+      try {
+        indexSingleRepoFile(db, paths.worktreeRoot, relPath);
+      } catch {
+        // Non-fatal
+      }
+      // Mark cached gate stale on edit
+      if (task) {
+        db.prepare('UPDATE tasks SET last_gate_passed = 0 WHERE id = ?').run(task.id);
+      }
+      const postRules = evaluateCustomRules(db, config, {
+        when: 'post_edit',
+        relPath,
+        content: input.content,
+        actor: 'hook',
+      });
+      for (const r of postRules) {
+        notices.push(`[Rule ${r.ruleId}] ${r.message}`);
+      }
+    }
+  }
+
+  // Post-Shell: oversized log FTS5 capture + Doom-Loop Error Fingerprint Detector
+  if ((SHELL_TOOL_RE.test(tool) || input.command) && input.toolOutput !== undefined) {
+    const out = input.toolOutput;
+    const outLines = out.split(/\r?\n/);
+    const failed =
+      (typeof input.toolExitCode === 'number' && input.toolExitCode !== 0) ||
+      /\b(?:FAIL|Error:|TS\d{4}:|AssertionError|Exit code [1-9])/i.test(out);
+
+    if (outLines.length > 150) {
+      const digest = storeLogOutput(db, {
+        command: input.command ?? 'shell',
+        output: out,
+        exitCode: input.toolExitCode ?? (failed ? 1 : 0),
+        durationMs: 0,
+        taskId: task?.id,
+      });
+      const rawSize = Buffer.byteLength(out, 'utf8');
+      savedBytes = Math.max(0, rawSize - 600);
+      notices.push(
+        `[Log Indexed] Output (${outLines.length} lines) stored as ${digest.runId}. Query via 'lt log search ${digest.runId} <q>' instead of re-running.`,
+      );
+    }
+
+    if (failed) {
+      const fp = normalizeErrorFingerprint(out);
+      const streakKey = `err_streak:${task?.id ?? 'repo'}`;
+      const prev = getCounter(db, streakKey);
+      const nextCount = prev.text === fp ? prev.count + 1 : 1;
+      setCounter(db, streakKey, nextCount, fp);
+
+      // Surface matching vaccines for this exact error fingerprint
+      const vaccines = matchVaccines(db, paths, config, { errorFingerprint: fp, maxItems: 2 });
+      for (const v of vaccines) {
+        notices.push(`[Error Vaccine ${fp}] ${v.rule}${v.fixPattern ? ` -> ${v.fixPattern}` : ''}`);
+      }
+
+      // Auto-triggered Break-Loop interrupt when hitting identical error repeatedly
+      if (nextCount >= config.budget.maxConsecutiveSameError) {
+        const lastGreen = listCheckpoints(db, task?.id, 1)[0];
+        notices.push(
+          `[DOOM-LOOP BREAKER] Same error fingerprint (${fp}) hit ${nextCount}x consecutively! STOP blind edits. Switch to root-cause diagnosis: inspect real signatures via 'lt map'/'lt slice'${lastGreen ? ` or compare against last checkpoint '${lastGreen.id}' via 'lt diff'` : ''}.`,
+        );
+      }
+    } else {
+      // Clear error streak on success
+      setCounter(db, `err_streak:${task?.id ?? 'repo'}`, 0, '');
+    }
+  }
+
+  return {
+    decision: 'allow',
+    additionalContext:
+      notices.length > 0
+        ? capTextBytes(notices.join('\n'), config.budget.maxVaccineInjectBytes)
+        : undefined,
+    savedBytes,
+    latencyMs: performance.now() - t0,
+  };
+}
+
+function handleSubagentStart(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  task: TaskRecord | null,
+  input: NormalizedHookInput,
+  t0: number,
+): HookDecision {
+  if (!task) {
+    return { decision: 'allow', latencyMs: performance.now() - t0 };
+  }
+  const role = input.subagentRole ?? 'implement';
+  const refs = getRoleContextRefs(task.context, role);
+  const nextStep = getNextStep(task);
+
+  const lines = [
+    `[Lattice Subagent Brief (${role})] Task ${task.id} (${task.rigor}): ${task.title}`,
+    nextStep ? `Step: ${nextStep.id} - ${nextStep.title}` : '',
+    task.allowGlobs.length > 0 ? `Allow: ${task.allowGlobs.join(', ')}` : '',
+    task.denyGlobs.length > 0 ? `Deny: ${task.denyGlobs.join(', ')}` : '',
+    refs.length > 0 ? `ContextSlices: ${refs.slice(0, 6).join(', ')}` : '',
+  ].filter(Boolean);
+
+  // Inject matching vaccines for task's primary allowed path
+  const firstAllow = task.allowGlobs[0]?.replace(/\*+$/, 'index.ts');
+  if (firstAllow) {
+    const vaccines = matchVaccines(db, paths, config, { relPath: firstAllow, maxItems: 2 });
+    for (const v of vaccines) {
+      lines.push(`Vaccine: ${v.rule}`);
+    }
+  }
+
+  const injected = capTextBytes(lines.join('\n'), config.budget.maxSessionInjectBytes);
+  let updatedInput: Record<string, unknown> | undefined;
+  if (input.rawInput && typeof input.rawInput.prompt === 'string') {
+    updatedInput = {
+      ...input.rawInput,
+      prompt: `${injected}\n\n${input.rawInput.prompt}`,
+    };
+  }
+
+  return {
+    decision: 'allow',
+    additionalContext: injected,
+    updatedInput,
+    latencyMs: performance.now() - t0,
+  };
+}
+
+function handleSubagentStop(
+  paths: RepoPaths,
+  config: LatticeConfig,
+  task: TaskRecord | null,
+  t0: number,
+): HookDecision {
+  if (!task || !paths.isGitRepo) {
+    return { decision: 'allow', latencyMs: performance.now() - t0 };
+  }
+  const { added } = getAddedDiffLines(paths.worktreeRoot, task.baseSha ?? 'HEAD');
+  const lazy = scanLinesForLaziness(added, config, {
+    mode: 'pre_edit',
+    taskAllowRules: task.allowRules,
+  });
+  const block = lazy.issues.find((i) => i.severity === 'block');
+  if (block) {
+    return applyBypassIfNeeded({
+      decision: 'block',
+      ruleId: block.ruleId,
+      reason: `[Subagent Quality Gate] Fix before returning: ${block.message} (${block.file ?? ''}:${block.line ?? ''})`,
+      latencyMs: performance.now() - t0,
+    });
+  }
+  return { decision: 'allow', latencyMs: performance.now() - t0 };
+}
+
+function handleStop(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  identity: LocalIdentity,
+  task: TaskRecord | null,
+  input: NormalizedHookInput,
+  t0: number,
+): HookDecision {
+  // Zero-harassment principle: if no task is actively claimed/in_progress, allow immediately!
+  if (!task || task.rigor === 'L0') {
+    return { decision: 'allow', latencyMs: performance.now() - t0 };
+  }
+  if (task.status !== 'in_progress' && task.status !== 'rework' && task.status !== 'claimed') {
+    return { decision: 'allow', latencyMs: performance.now() - t0 };
+  }
+
+  const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
+  const gaps: string[] = [];
+
+  // 1. Check unfinished micro-steps
+  const nextStep = getNextStep(task);
+  if (nextStep) {
+    gaps.push(`Unfinished micro-step ${nextStep.id}: "${nextStep.title}"`);
+  }
+
+  // 2. Check diff for lazy stubs/skips/fake tests
+  if (paths.isGitRepo) {
+    const { added } = getAddedDiffLines(paths.worktreeRoot, task.baseSha ?? 'HEAD');
+    const lazy = scanLinesForLaziness(added, config, {
+      mode: 'gate',
+      taskAllowRules: task.allowRules,
+    });
+    for (const issue of lazy.issues.filter((i) => i.severity === 'block').slice(0, 3)) {
+      gaps.push(`${issue.ruleId} at ${issue.file ?? ''}:${issue.line ?? ''}: ${issue.message}`);
+    }
+
+    // 3. Check if code changed without passing deterministic gate on current HEAD
+    const clean = isWorkingTreeClean(paths.worktreeRoot);
+    const dirtyCode = clean.dirtyFiles.filter((f) => !f.startsWith('.lattice/'));
+    if (dirtyCode.length > 0 || !task.lastGatePassed || task.lastGateSha !== headSha) {
+      gaps.push(`Deterministic gate not yet passed for current changes (run 'lt gate ${task.id}')`);
+    }
+  }
+
+  if (gaps.length === 0) {
+    // Reset retry counter and auto-record clean session breakpoint
+    setCounter(db, `stop_retry:${task.id}`, 0, headSha);
+    saveSessionMemory(db, paths, config, {
+      actor: identity.actor,
+      taskId: task.id,
+      topicKey: `task:${task.id}`,
+      summary: `Completed checks on ${task.id} (${task.title}) at ${headSha.slice(0, 8)}`,
+      nextStep:
+        task.rigor === 'L2'
+          ? `Submit for review: lt submit ${task.id}`
+          : `Archive: lt archive ${task.id}`,
+    });
+    return { decision: 'allow', latencyMs: performance.now() - t0 };
+  }
+
+  // Built-in Stop-Loop Circuit Breaker (maxStopRetries, default 3)
+  const retryKey = `stop_retry:${task.id}`;
+  const prev = getCounter(db, retryKey);
+  const retries = prev.count + 1;
+  setCounter(db, retryKey, retries, headSha);
+
+  if (retries > config.budget.maxStopRetries) {
+    // Circuit breaker tripped: save breakpoint with open loops and allow graceful exit to human
+    saveSessionMemory(db, paths, config, {
+      actor: identity.actor,
+      taskId: task.id,
+      topicKey: `task:${task.id}`,
+      summary: `Stop-loop circuit breaker triggered after ${config.budget.maxStopRetries} auto-blocks on ${task.id}`,
+      openLoops: gaps,
+      nextStep: `Resolve remaining blockers and run 'lt gate ${task.id}'`,
+    });
+    return {
+      decision: 'allow',
+      ruleId: 'stop-circuit-breaker',
+      additionalContext: `[Lattice Circuit Breaker] Allowed stop after ${config.budget.maxStopRetries} retries to prevent infinite loop. Remaining gaps saved to session memory.`,
+      latencyMs: performance.now() - t0,
+    };
+  }
+
+  // Respect client-provided stop_hook_active only after circuit breaker; otherwise enforce completion
+  void input.stopHookActive;
+
+  return applyBypassIfNeeded({
+    decision: 'block',
+    ruleId: 'stop-quality-gate',
+    reason: `[Lattice Stop Gate ${retries}/${config.budget.maxStopRetries}] Cannot finish task ${task.id} yet:\n- ${gaps.join('\n- ')}`,
+    latencyMs: performance.now() - t0,
+  });
+}
+
+function handlePreCompact(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  identity: LocalIdentity,
+  task: TaskRecord | null,
+  t0: number,
+): HookDecision {
+  const dirty = paths.isGitRepo
+    ? isWorkingTreeClean(paths.worktreeRoot).dirtyFiles.filter((f) => !f.startsWith('.lattice/'))
+    : [];
+  const nextStep = task ? getNextStep(task) : null;
+
+  const summary = task
+    ? `PreCompact snapshot on ${task.id} (${task.status})${nextStep ? `, active step ${nextStep.id}` : ''}`
+    : `PreCompact snapshot on branch ${paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : 'n/a'}`;
+
+  saveSessionMemory(db, paths, config, {
+    actor: identity.actor,
+    taskId: task?.id,
+    topicKey: task ? `task:${task.id}` : undefined,
+    summary,
+    openLoops: dirty.length > 0 ? [`Uncommitted files: ${dirty.slice(0, 6).join(', ')}`] : [],
+    nextStep: nextStep ? `Continue ${nextStep.id}: ${nextStep.title}` : '',
+  });
+
+  return {
+    decision: 'allow',
+    additionalContext: `[Lattice PreCompact] State snapshotted. Preserve: ${summary}${nextStep ? ` | Next: ${nextStep.id} ${nextStep.title}` : ''}`,
+    latencyMs: performance.now() - t0,
+  };
+}

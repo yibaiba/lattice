@@ -1,0 +1,543 @@
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  type AcceptanceCriterion,
+  type LatticeConfig,
+  type ModelFamily,
+  type Rigor,
+  type Role,
+  type RoleContextManifest,
+  type TaskRecord,
+  type TaskStatus,
+  type TaskStep,
+  type VerdictFinding,
+  type VerdictRecord,
+} from '../schema/index.js';
+import { mergeAndArchiveChangeSpec, writeChangeDocument } from '../specs/index.js';
+import { appendEvent, getTaskById, listAllTasks } from '../store/index.js';
+import {
+  getCurrentBranch,
+  getHeadSha,
+  globsMightOverlap,
+  normalizeRelPath,
+  nowIso,
+  shortId,
+  type RepoPaths,
+} from '../util/index.js';
+
+const COMPLETED_STATUSES = new Set<TaskStatus>(['done', 'merged', 'archived']);
+const ACTIVE_STATUSES = new Set<TaskStatus>(['claimed', 'in_progress', 'rework', 'gated']);
+
+export interface CreateTaskParams {
+  id?: string;
+  title: string;
+  rigor?: Rigor;
+  domain?: string;
+  dependsOn?: string[];
+  allow?: string[];
+  deny?: string[];
+  strictBoundary?: boolean;
+  allowRules?: string[];
+  context?: Partial<RoleContextManifest>;
+  steps?: Array<{ id?: string; title: string }>;
+  acs?: AcceptanceCriterion[];
+  goal?: string;
+  nonGoals?: string[];
+  deltaMarkdown?: string;
+  actor: string;
+  role?: Role;
+}
+
+export function createTask(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  params: CreateTaskParams,
+): TaskRecord {
+  const id = params.id ?? shortId('lt');
+  const rigor = params.rigor ?? config.defaultRigor;
+  const steps: TaskStep[] = (params.steps ?? []).map((s, idx) => ({
+    id: s.id ?? `S${idx + 1}`,
+    title: s.title,
+    done: false,
+  }));
+  const acs = params.acs ?? [];
+  const allowGlobs = params.allow ?? [];
+  const denyGlobs = params.deny ?? [];
+  const context: RoleContextManifest = {
+    common: params.context?.common ?? [],
+    implement: params.context?.implement ?? [],
+    review: params.context?.review ?? [],
+    debug: params.context?.debug ?? [],
+  };
+
+  let specPath: string | null = null;
+  let specHash: string | null = null;
+  if (rigor !== 'L0') {
+    const doc = writeChangeDocument(paths, {
+      id,
+      title: params.title,
+      rigor,
+      domain: params.domain,
+      dependsOn: params.dependsOn,
+      allow: allowGlobs,
+      deny: denyGlobs,
+      strictBoundary: params.strictBoundary,
+      allowRules: params.allowRules,
+      context,
+      steps,
+      acs,
+      goal: params.goal,
+      nonGoals: params.nonGoals,
+      deltaMarkdown: params.deltaMarkdown,
+    });
+    specPath = normalizeRelPath(path.relative(paths.worktreeRoot, doc.filePath));
+    specHash = doc.hash;
+  }
+
+  const initialStatus: TaskStatus = rigor === 'L2' ? 'draft' : 'open';
+  const baseSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : null;
+
+  appendEvent(db, paths.streamPath, config.syncMode, {
+    type: 'task.created',
+    taskId: id,
+    actor: params.actor,
+    role: params.role ?? (rigor === 'L2' ? 'architect' : 'implementer'),
+    payload: {
+      id,
+      title: params.title,
+      rigor,
+      status: initialStatus,
+      domain: params.domain ?? null,
+      baseSha,
+      specPath,
+      specHash,
+      allowGlobs,
+      denyGlobs,
+      strictBoundary: params.strictBoundary ?? false,
+      allowRules: params.allowRules ?? [],
+      dependsOn: params.dependsOn ?? [],
+      steps,
+      acs,
+      context,
+    },
+  });
+
+  const task = getTaskById(db, id);
+  if (!task) throw new Error(`Failed to create task ${id}`);
+  return task;
+}
+
+export function getReadyTasks(db: DatabaseSync): TaskRecord[] {
+  const all = listAllTasks(db);
+  const byId = new Map(all.map((t) => [t.id, t]));
+  return all.filter((t) => {
+    if (t.status !== 'open' && t.status !== 'ready') return false;
+    return t.dependsOn.every((depId) => {
+      const dep = byId.get(depId);
+      return dep ? COMPLETED_STATUSES.has(dep.status) : false;
+    });
+  });
+}
+
+export interface ClaimTaskParams {
+  taskId: string;
+  actor: string;
+  modelFamily?: ModelFamily;
+  branch?: string;
+  worktreePath?: string;
+  force?: boolean;
+}
+
+export function claimTask(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  params: ClaimTaskParams,
+): {
+  task: TaskRecord;
+  fileCollisions: Array<{ taskId: string; title: string; assignee: string | null }>;
+} {
+  const task = getTaskById(db, params.taskId);
+  if (!task) throw new Error(`Task not found: ${params.taskId}`);
+
+  if (
+    task.assignee &&
+    task.assignee !== params.actor &&
+    ACTIVE_STATUSES.has(task.status) &&
+    !params.force
+  ) {
+    throw new Error(
+      `Task ${task.id} is already claimed by ${task.assignee} (status: ${task.status}). Use --force to take over.`,
+    );
+  }
+
+  if (task.status === 'escalated' && !params.force) {
+    throw new Error(
+      `Task ${task.id} is escalated after ${task.rejectCount} rejections. Architect/human review required.`,
+    );
+  }
+
+  if (task.rigor === 'L2' && task.status === 'draft' && !params.force) {
+    throw new Error(
+      `L2 task ${task.id} is still in 'draft'. Transition to 'ready' (or run ground check) before claiming.`,
+    );
+  }
+
+  // Check unsatisfied dependencies
+  const all = listAllTasks(db);
+  const byId = new Map(all.map((t) => [t.id, t]));
+  const blocking = task.dependsOn.filter((depId) => {
+    const dep = byId.get(depId);
+    return !dep || !COMPLETED_STATUSES.has(dep.status);
+  });
+  if (blocking.length > 0 && !params.force) {
+    throw new Error(
+      `Task ${task.id} is blocked by incomplete dependencies: ${blocking.join(', ')}`,
+    );
+  }
+
+  // Detect overlapping file-scope reservations with other active tasks
+  const fileCollisions: Array<{ taskId: string; title: string; assignee: string | null }> = [];
+  if (task.allowGlobs.length > 0) {
+    for (const other of all) {
+      if (other.id === task.id) continue;
+      if (!ACTIVE_STATUSES.has(other.status)) continue;
+      if (globsMightOverlap(task.allowGlobs, other.allowGlobs)) {
+        fileCollisions.push({ taskId: other.id, title: other.title, assignee: other.assignee });
+      }
+    }
+  }
+
+  const branch =
+    params.branch ?? (paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : undefined);
+  const baseSha = task.baseSha ?? (paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : undefined);
+
+  appendEvent(db, paths.streamPath, config.syncMode, {
+    type: 'task.claimed',
+    taskId: task.id,
+    actor: params.actor,
+    role: 'implementer',
+    payload: {
+      status: 'in_progress',
+      modelFamily: params.modelFamily ?? 'other',
+      branch,
+      worktreePath: params.worktreePath ?? paths.worktreeRoot,
+      baseSha,
+      specHash: task.specHash,
+    },
+  });
+
+  const updated = getTaskById(db, task.id);
+  if (!updated) throw new Error(`Task disappeared after claim: ${task.id}`);
+  return { task: updated, fileCollisions };
+}
+
+export function completeStep(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  taskId: string,
+  stepId: string,
+  actor: string,
+): TaskRecord {
+  const task = getTaskById(db, taskId);
+  if (!task) throw new Error(`Task not found: ${taskId}`);
+  const step = task.steps.find((s) => s.id === stepId);
+  if (!step) throw new Error(`Step ${stepId} not found on task ${taskId}`);
+
+  // Enforce sequential micro-step progression: earlier incomplete steps must be done first
+  const idx = task.steps.findIndex((s) => s.id === stepId);
+  const priorIncomplete = task.steps.slice(0, idx).find((s) => !s.done);
+  if (priorIncomplete) {
+    throw new Error(
+      `Cannot complete ${stepId} before prior step ${priorIncomplete.id} ("${priorIncomplete.title}").`,
+    );
+  }
+
+  const commitSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : undefined;
+  appendEvent(db, paths.streamPath, config.syncMode, {
+    type: 'task.step_done',
+    taskId,
+    actor,
+    role: 'implementer',
+    payload: { stepId, commitSha },
+  });
+
+  return getTaskById(db, taskId)!;
+}
+
+export function getNextStep(task: TaskRecord): TaskStep | null {
+  return task.steps.find((s) => !s.done) ?? null;
+}
+
+export function transitionTask(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  taskId: string,
+  targetStatus: TaskStatus,
+  actor: string,
+  role: Role,
+): TaskRecord {
+  const task = getTaskById(db, taskId);
+  if (!task) throw new Error(`Task not found: ${taskId}`);
+
+  if (targetStatus === 'ready' && task.rigor === 'L2' && role !== 'architect' && role !== 'admin') {
+    throw new Error(`Only architect or admin can mark L2 task ${taskId} as 'ready'.`);
+  }
+  if (
+    targetStatus === 'merged' &&
+    task.rigor === 'L2' &&
+    task.status !== 'merge_ready' &&
+    role !== 'admin'
+  ) {
+    throw new Error(
+      `L2 task ${taskId} must reach 'merge_ready' (review + verify approved) before 'merged'. Current: ${task.status}`,
+    );
+  }
+
+  const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : undefined;
+  appendEvent(db, paths.streamPath, config.syncMode, {
+    type: 'task.transitioned',
+    taskId,
+    actor,
+    role,
+    payload: { status: targetStatus, headSha },
+  });
+  return getTaskById(db, taskId)!;
+}
+
+export function submitTask(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  params: { taskId: string; actor: string; directPush?: boolean },
+): TaskRecord {
+  const task = getTaskById(db, params.taskId);
+  if (!task) throw new Error(`Task not found: ${params.taskId}`);
+
+  const incompleteStep = getNextStep(task);
+  if (incompleteStep) {
+    throw new Error(
+      `Cannot submit ${task.id}: micro-step ${incompleteStep.id} ("${incompleteStep.title}") is not complete.`,
+    );
+  }
+
+  const currentSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
+  if (task.rigor !== 'L0') {
+    if (!task.lastGatePassed || !task.lastGateSha) {
+      throw new Error(
+        `Cannot submit ${task.id}: deterministic gate has not passed yet. Run 'lt gate ${task.id}'.`,
+      );
+    }
+    if (task.lastGateSha !== currentSha) {
+      throw new Error(
+        `Cannot submit ${task.id}: HEAD (${currentSha.slice(0, 8)}) changed after last passing gate (${task.lastGateSha.slice(0, 8)}). Re-run 'lt gate ${task.id}'.`,
+      );
+    }
+  }
+
+  let nextStatus: TaskStatus;
+  if (task.rigor === 'L0' || task.rigor === 'L1') {
+    nextStatus = params.directPush ? 'audit_pending' : 'done';
+  } else {
+    nextStatus = params.directPush ? 'audit_pending' : 'reviewing';
+  }
+
+  appendEvent(db, paths.streamPath, config.syncMode, {
+    type: 'task.submitted',
+    taskId: task.id,
+    actor: params.actor,
+    role: 'implementer',
+    payload: {
+      status: nextStatus,
+      headSha: currentSha,
+      directPush: Boolean(params.directPush),
+    },
+  });
+
+  return getTaskById(db, task.id)!;
+}
+
+export interface RecordVerdictParams {
+  taskId: string;
+  kind: 'review' | 'verify';
+  decision: 'approve' | 'reject';
+  actor: string;
+  role: Role;
+  modelFamily?: ModelFamily;
+  summary?: string;
+  findings?: VerdictFinding[];
+}
+
+export function recordVerdict(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  params: RecordVerdictParams,
+): { task: TaskRecord; verdict: VerdictRecord; escalated: boolean } {
+  const task = getTaskById(db, params.taskId);
+  if (!task) throw new Error(`Task not found: ${params.taskId}`);
+
+  // Strict RBAC role separation
+  if (params.kind === 'review' && params.role !== 'reviewer' && params.role !== 'admin') {
+    throw new Error(
+      `RBAC denied: role '${params.role}' cannot submit a review verdict (requires 'reviewer').`,
+    );
+  }
+  if (params.kind === 'verify' && params.role !== 'verifier' && params.role !== 'admin') {
+    throw new Error(
+      `RBAC denied: role '${params.role}' cannot submit a verify verdict (requires 'verifier').`,
+    );
+  }
+
+  // Distinct actor & optional cross-model family adversarial check
+  if (task.rigor === 'L2' || config.requireDistinctReviewer) {
+    if (task.lastImplementer && task.lastImplementer === params.actor && params.role !== 'admin') {
+      throw new Error(
+        `Separation of duties violation: implementer '${params.actor}' cannot ${params.kind} their own task ${task.id}.`,
+      );
+    }
+  }
+  if (
+    config.requireDistinctModelFamily &&
+    task.lastImplementerModel &&
+    params.modelFamily &&
+    task.lastImplementerModel !== 'other' &&
+    params.modelFamily !== 'other' &&
+    task.lastImplementerModel === params.modelFamily &&
+    params.role !== 'admin'
+  ) {
+    throw new Error(
+      `Cross-model verification policy: task implemented by '${task.lastImplementerModel}' must be ${params.kind}ed by a distinct model family.`,
+    );
+  }
+
+  // Verify requires review approved first (except direct_push async audit or admin)
+  if (params.kind === 'verify' && task.rigor === 'L2' && !task.directPush) {
+    if (task.status !== 'verifying' && params.role !== 'admin') {
+      throw new Error(
+        `Cannot verify ${task.id} while status is '${task.status}'. Review must approve first.`,
+      );
+    }
+  }
+
+  const findings = params.findings ?? [];
+  if (params.decision === 'reject' && findings.length === 0) {
+    throw new Error(
+      'Reject verdict must include at least one structured finding with severity and reason.',
+    );
+  }
+
+  const headSha = task.headSha ?? (paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT');
+  const nextRejectCount = params.decision === 'reject' ? task.rejectCount + 1 : task.rejectCount;
+  const escalated = params.decision === 'reject' && nextRejectCount >= config.maxRejectRounds;
+
+  let nextStatus: TaskStatus;
+  if (params.decision === 'reject') {
+    nextStatus = escalated ? 'escalated' : 'rework';
+  } else if (params.kind === 'review') {
+    nextStatus = task.rigor === 'L2' ? 'verifying' : 'done';
+  } else {
+    nextStatus = task.rigor === 'L2' ? 'merge_ready' : 'done';
+  }
+
+  const verdict: VerdictRecord = {
+    id: shortId('vrd'),
+    taskId: task.id,
+    kind: params.kind,
+    decision: params.decision,
+    actor: params.actor,
+    role: params.role,
+    modelFamily: params.modelFamily ?? 'other',
+    headSha,
+    round: task.rejectCount + 1,
+    summary: params.summary ?? '',
+    findings,
+    createdAt: nowIso(),
+  };
+
+  appendEvent(db, paths.streamPath, config.syncMode, {
+    type: 'task.verdict',
+    taskId: task.id,
+    actor: params.actor,
+    role: params.role,
+    payload: { verdict, nextStatus },
+  });
+
+  return { task: getTaskById(db, task.id)!, verdict, escalated };
+}
+
+export function archiveTask(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  taskId: string,
+  actor: string,
+  force = false,
+) {
+  const task = getTaskById(db, taskId);
+  if (!task) throw new Error(`Task not found: ${taskId}`);
+  if (
+    !force &&
+    task.status !== 'done' &&
+    task.status !== 'merged' &&
+    task.status !== 'merge_ready'
+  ) {
+    throw new Error(
+      `Cannot archive ${taskId} in status '${task.status}'. Finish/merge first or pass --force.`,
+    );
+  }
+
+  const specMerge = mergeAndArchiveChangeSpec(paths, task.id, task.domain);
+  appendEvent(db, paths.streamPath, config.syncMode, {
+    type: 'task.archived',
+    taskId: task.id,
+    actor,
+    role: 'merger',
+    payload: {
+      mergedSpecPath: specMerge.mergedSpecPath,
+      added: specMerge.addedCount,
+      modified: specMerge.modifiedCount,
+      removed: specMerge.removedCount,
+    },
+  });
+
+  return { task: getTaskById(db, task.id)!, specMerge };
+}
+
+/**
+ * Deterministic active-task resolution for hooks & CLI commands.
+ * Priority: LATTICE_TASK_ID -> current worktree path -> current non-main branch -> actor's active task.
+ * Returns null cleanly when no task is active (zero-harassment on casual main chats).
+ */
+export function resolveActiveTask(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  actor: string,
+): TaskRecord | null {
+  const envId = process.env.LATTICE_TASK_ID?.trim();
+  if (envId) {
+    return getTaskById(db, envId);
+  }
+
+  const all = listAllTasks(db).filter((t) => ACTIVE_STATUSES.has(t.status));
+  if (all.length === 0) return null;
+
+  const byWorktree = all.find(
+    (t) => t.worktreePath && path.resolve(t.worktreePath) === path.resolve(paths.worktreeRoot),
+  );
+  if (byWorktree) return byWorktree;
+
+  if (paths.isGitRepo) {
+    const branch = getCurrentBranch(paths.worktreeRoot);
+    if (branch !== 'main' && branch !== 'master' && branch !== 'unborn') {
+      const byBranch = all.find((t) => t.branch === branch);
+      if (byBranch) return byBranch;
+    }
+  }
+
+  const byActor = all.find((t) => t.assignee === actor);
+  return byActor ?? null;
+}

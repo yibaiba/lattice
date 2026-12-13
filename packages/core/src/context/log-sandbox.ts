@@ -1,0 +1,274 @@
+import { spawnSync } from 'node:child_process';
+import type { DatabaseSync } from 'node:sqlite';
+import { normalizeErrorFingerprint, nowIso, shortId } from '../util/index.js';
+
+export interface ErrorDiagnostic {
+  file?: string;
+  line?: number;
+  code?: string;
+  message: string;
+}
+
+export interface LogDigest {
+  runId: string;
+  command: string;
+  exitCode: number;
+  durationMs: number;
+  totalLines: number;
+  errorFingerprint: string | null;
+  diagnostics: ErrorDiagnostic[];
+  tail: string[];
+  passCount: number | null;
+  failCount: number | null;
+}
+
+/**
+ * Language-aware smart error parser for tsc, Vitest/Jest, ESLint, Playwright, Go, Rust, Python.
+ * Turns thousands of log lines into a concise deduplicated fault table.
+ */
+export function parseMultiLangDiagnostics(rawOutput: string): {
+  diagnostics: ErrorDiagnostic[];
+  passCount: number | null;
+  failCount: number | null;
+} {
+  const lines = rawOutput.split(/\r?\n/);
+  const seen = new Set<string>();
+  const diagnostics: ErrorDiagnostic[] = [];
+  let passCount: number | null = null;
+  let failCount: number | null = null;
+
+  const add = (d: ErrorDiagnostic) => {
+    const key = `${d.file ?? ''}:${d.line ?? ''}:${d.code ?? ''}:${d.message}`;
+    if (seen.has(key) || diagnostics.length >= 15) return;
+    seen.add(key);
+    diagnostics.push(d);
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = (lines[i] ?? '').trim();
+    if (!line) continue;
+
+    // Test summary counts (Vitest / Jest / Pytest / Go)
+    const vitestTests = line.match(/Tests\s+(?:(\d+)\s+failed\s*\|\s*)?(\d+)\s+passed/i);
+    if (vitestTests) {
+      if (vitestTests[1]) failCount = Number.parseInt(vitestTests[1], 10);
+      if (vitestTests[2]) passCount = Number.parseInt(vitestTests[2], 10);
+    }
+    const pytestSum = line.match(/(\d+)\s+passed(?:.*?(\d+)\s+failed)?/i);
+    if (pytestSum && /==/.test(line)) {
+      if (pytestSum[1]) passCount = Number.parseInt(pytestSum[1], 10);
+      if (pytestSum[2]) failCount = Number.parseInt(pytestSum[2], 10);
+    }
+
+    // TypeScript tsc: src/foo.ts(12,5): error TS2345: ...
+    const tscParen = line.match(/^([^\s(]+)\((\d+),\d+\):\s+error\s+(TS\d+):\s+(.+)$/);
+    if (tscParen) {
+      add({
+        file: tscParen[1],
+        line: Number.parseInt(tscParen[2]!, 10),
+        code: tscParen[3],
+        message: tscParen[4]!,
+      });
+      continue;
+    }
+
+    // TypeScript / Go / Rust / ESLint colon format: src/foo.ts:12:5 - error TS2345: ...
+    const colonErr = line.match(
+      /^([^\s:]+):(\d+)(?::\d+)?\s*(?:-|\s)\s*(?:error\s+)?(TS\d+|E\d+)?[:\s]+(.+)$/i,
+    );
+    if (colonErr && /\b(error|failed|undefined|cannot|expected)\b/i.test(line)) {
+      add({
+        file: colonErr[1],
+        line: Number.parseInt(colonErr[2]!, 10),
+        code: colonErr[3] || undefined,
+        message: colonErr[4]!,
+      });
+      continue;
+    }
+
+    // Vitest / Jest FAIL line
+    const failLine = line.match(/^(?:FAIL|×|✕)\s+(.+)$/);
+    if (failLine) {
+      add({ message: failLine[1]! });
+      continue;
+    }
+
+    // Python Traceback file line
+    const pyFile = line.match(/^File "([^"]+)", line (\d+)/);
+    if (pyFile) {
+      const next = (lines[i + 2] ?? lines[i + 1] ?? '').trim();
+      add({
+        file: pyFile[1],
+        line: Number.parseInt(pyFile[2]!, 10),
+        message: next || line,
+      });
+      continue;
+    }
+
+    // Rust error[E0308]: ...
+    const rustErr = line.match(/^error\[(E\d+)\]:\s+(.+)$/);
+    if (rustErr) {
+      add({ code: rustErr[1], message: rustErr[2]! });
+      continue;
+    }
+
+    // Generic assertion / uncaught error
+    if (/^(?:AssertionError|TypeError|ReferenceError|SyntaxError|Error):/.test(line)) {
+      add({ message: line.slice(0, 200) });
+    }
+  }
+
+  return { diagnostics, passCount, failCount };
+}
+
+export function storeLogOutput(
+  db: DatabaseSync,
+  opts: {
+    command: string;
+    output: string;
+    exitCode: number;
+    durationMs: number;
+    taskId?: string;
+  },
+): LogDigest {
+  const runId = shortId('run');
+  const lines = opts.output.split(/\r?\n/);
+  const { diagnostics, passCount, failCount } = parseMultiLangDiagnostics(opts.output);
+  const errorFingerprint = opts.exitCode !== 0 ? normalizeErrorFingerprint(opts.output) : null;
+
+  const tail = lines
+    .filter((l) => l.trim().length > 0)
+    .slice(-10)
+    .map((l) => l.slice(0, 240));
+
+  const digest: LogDigest = {
+    runId,
+    command: opts.command,
+    exitCode: opts.exitCode,
+    durationMs: opts.durationMs,
+    totalLines: lines.length,
+    errorFingerprint,
+    diagnostics,
+    tail,
+    passCount,
+    failCount,
+  };
+
+  db.prepare(
+    `INSERT INTO log_runs(
+      id, task_id, command, exit_code, duration_ms, total_lines, error_fingerprint, digest_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    runId,
+    opts.taskId ?? null,
+    opts.command,
+    opts.exitCode,
+    opts.durationMs,
+    lines.length,
+    errorFingerprint,
+    JSON.stringify(digest),
+    nowIso(),
+  );
+
+  const insertLine = db.prepare(
+    'INSERT INTO log_lines_fts(run_id, line_no, text) VALUES (?, ?, ?)',
+  );
+  // Cap FTS indexing at 10,000 lines to keep storage bounded
+  const cap = Math.min(lines.length, 10_000);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (let i = 0; i < cap; i++) {
+      insertLine.run(runId, i + 1, lines[i] ?? '');
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+
+  return digest;
+}
+
+export function runCapturedCommand(
+  db: DatabaseSync,
+  opts: {
+    cwd: string;
+    command: string;
+    timeoutSec?: number;
+    taskId?: string;
+    envExtra?: Record<string, string>;
+  },
+): LogDigest {
+  const start = Date.now();
+  const res = spawnSync(opts.command, {
+    cwd: opts.cwd,
+    shell: true,
+    encoding: 'utf8',
+    timeout: (opts.timeoutSec ?? 120) * 1000,
+    maxBuffer: 25 * 1024 * 1024,
+    env: opts.envExtra ? { ...process.env, ...opts.envExtra } : process.env,
+  });
+  const durationMs = Date.now() - start;
+  const combined = `${res.stdout ?? ''}${res.stderr ? `\n${res.stderr}` : ''}${
+    res.error ? `\n[Process Error] ${res.error.message}` : ''
+  }`;
+  const exitCode = res.status ?? (res.signal ? 124 : 1);
+
+  return storeLogOutput(db, {
+    command: opts.command,
+    output: combined,
+    exitCode,
+    durationMs,
+    taskId: opts.taskId,
+  });
+}
+
+export function searchLogRun(
+  db: DatabaseSync,
+  runId: string,
+  query: string,
+  limit = 25,
+): Array<{ lineNo: number; text: string }> {
+  const tokens = query
+    .replace(/["'*():^-]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return [];
+  const fts = tokens.map((t) => `"${t}"`).join(' AND ');
+  try {
+    const rows = db
+      .prepare(
+        `SELECT line_no, text FROM log_lines_fts
+         WHERE run_id = ? AND text MATCH ?
+         LIMIT ?`,
+      )
+      .all(runId, fts, limit) as Array<{ line_no: number; text: string }>;
+    return rows.map((r) => ({ lineNo: Number(r.line_no), text: String(r.text) }));
+  } catch {
+    const like = `%${query}%`;
+    const rows = db
+      .prepare('SELECT line_no, text FROM log_lines_fts WHERE run_id = ? AND text LIKE ? LIMIT ?')
+      .all(runId, like, limit) as Array<{ line_no: number; text: string }>;
+    return rows.map((r) => ({ lineNo: Number(r.line_no), text: String(r.text) }));
+  }
+}
+
+export function readLogLines(
+  db: DatabaseSync,
+  runId: string,
+  fromLine = 1,
+  toLine = 60,
+): Array<{ lineNo: number; text: string }> {
+  const rows = db
+    .prepare(
+      `SELECT line_no, text FROM log_lines_fts
+       WHERE run_id = ? AND CAST(line_no AS INTEGER) >= ? AND CAST(line_no AS INTEGER) <= ?
+       ORDER BY CAST(line_no AS INTEGER) ASC`,
+    )
+    .all(runId, fromLine, toLine) as Array<{ line_no: number; text: string }>;
+  return rows.map((r) => ({ lineNo: Number(r.line_no), text: String(r.text) }));
+}

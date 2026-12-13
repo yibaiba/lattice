@@ -1,0 +1,1129 @@
+import { Command } from 'commander';
+import {
+  initProject,
+  uninstallProject,
+  upgradeProject,
+  type AdapterTarget,
+} from '@lattice/adapters';
+import {
+  acquireLease,
+  archiveTask,
+  buildHandoffPacket,
+  checkStaleSpecs,
+  claimTask,
+  cleanManagedWorktree,
+  compactMemory,
+  completeStep,
+  createCheckpoint,
+  createManagedWorktree,
+  createTask,
+  diffSinceCheckpoint,
+  ensureSynced,
+  finishSessionHandoff,
+  getAllRegisteredRepoStats,
+  getAllRegisteredRepoStatuses,
+  getReadyTasks,
+  getRepoStats,
+  getRepoStatus,
+  getTaskById,
+  listAllTasks,
+  listCheckpoints,
+  listLeases,
+  listManagedWorktrees,
+  loadConfig,
+  loadLocalIdentity,
+  markSpecVerified,
+  openStateDb,
+  queryRepoMap,
+  readLogLines,
+  recallRecentSessions,
+  recordVerdict,
+  releaseLease,
+  renewLease,
+  resolveActiveTask,
+  resolveRepoPaths,
+  rollbackToCheckpoint,
+  runCapturedCommand,
+  runDeterministicGate,
+  runHookFast,
+  runRepoDoctor,
+  saveLesson,
+  saveSessionMemory,
+  searchLogRun,
+  searchMemory,
+  sliceReference,
+  submitTask,
+  transitionTask,
+  verifyTaskGrounding,
+  type HookClient,
+  type ModelFamily,
+  type Rigor,
+  type Role,
+  type TaskStatus,
+} from '@lattice/core';
+import { startLatticeMcpStdio } from '@lattice/mcp';
+
+function printOut(data: unknown, asJson: boolean, humanText?: string): void {
+  if (asJson) {
+    process.stdout.write(JSON.stringify(data, null, 2) + '\n');
+  } else if (humanText !== undefined) {
+    process.stdout.write(humanText + '\n');
+  } else {
+    process.stdout.write(JSON.stringify(data, null, 2) + '\n');
+  }
+}
+
+function openCtx(cwd?: string) {
+  const paths = resolveRepoPaths(cwd ?? process.cwd());
+  const config = loadConfig(paths);
+  const identity = loadLocalIdentity(paths);
+  const db = openStateDb(paths.stateDbPath);
+  if (config.syncMode === 'git') {
+    ensureSynced(db, paths.streamPath);
+  }
+  return { paths, config, identity, db };
+}
+
+function collectTargets(opts: Record<string, unknown>): AdapterTarget[] {
+  if (opts.all) return ['claude', 'gemini', 'codex', 'cursor', 'opencode', 'antigravity'];
+  const list: AdapterTarget[] = [];
+  for (const t of ['claude', 'gemini', 'codex', 'cursor', 'opencode', 'antigravity'] as const) {
+    if (opts[t]) list.push(t);
+  }
+  return list.length > 0 ? list : ['claude', 'gemini', 'codex', 'cursor'];
+}
+
+export async function runMainCli(argv: string[]): Promise<void> {
+  const program = new Command();
+  program
+    .name('lattice')
+    .description('Next-gen zero-bloat AI coding harness (CLI + MCP + Unified Hooks + Memory)')
+    .version('0.1.0')
+    .option('--cwd <dir>', 'Working directory override')
+    .option('--json', 'Output machine-readable JSON', false);
+
+  const globalJson = () => Boolean(program.opts().json);
+  const globalCwd = () => (program.opts().cwd as string | undefined) ?? process.cwd();
+
+  // --- init / upgrade / uninstall ---
+  program
+    .command('init')
+    .description('Initialize Lattice in the current repository (non-destructive)')
+    .option('--auto', 'Auto-detect ecosystem, workspace packages, and gate commands', false)
+    .option('--dry-run', 'Preview planned changes without writing files', false)
+    .option('--git-hooks', 'Install optional 1-line Git pre-commit safety gate', false)
+    .option('--sync-mode <mode>', 'Sync mode: git | local', 'git')
+    .option('-u, --user <actor>', 'Local developer/agent identity name')
+    .option('--model <family>', 'Default model family: claude|openai|gemini|other')
+    .option('--bin <command>', 'Binary command written into hooks/MCP configs', 'lattice')
+    .option('--claude', 'Configure Claude Code')
+    .option('--gemini', 'Configure Gemini CLI')
+    .option('--antigravity', 'Configure Antigravity')
+    .option('--codex', 'Configure Codex CLI')
+    .option('--cursor', 'Configure Cursor')
+    .option('--opencode', 'Configure OpenCode')
+    .option('--all', 'Configure all supported clients')
+    .action((opts) => {
+      const res = initProject({
+        cwd: globalCwd(),
+        targets: collectTargets(opts),
+        auto: Boolean(opts.auto),
+        dryRun: Boolean(opts.dryRun),
+        gitHooks: Boolean(opts.gitHooks),
+        syncMode: opts.syncMode === 'local' ? 'local' : 'git',
+        actor: opts.user as string | undefined,
+        modelFamily: opts.model as ModelFamily | undefined,
+        commandBin: opts.bin as string | undefined,
+      });
+      printOut(
+        res,
+        globalJson(),
+        `${res.dryRun ? '[DRY RUN] ' : ''}Initialized Lattice at ${res.repoRoot} (${res.actions.length} actions, ${res.indexedFiles} files indexed)\n` +
+          res.actions
+            .map((a) => `  ${a.op.toUpperCase().padEnd(6)} ${a.detail}: ${a.path}`)
+            .join('\n'),
+      );
+    });
+
+  program
+    .command('upgrade')
+    .description('Upgrade managed Lattice skills & hooks while preserving lattice.yaml and specs')
+    .option('--dry-run', 'Preview upgrade changes', false)
+    .option('--claude', 'Claude Code')
+    .option('--gemini', 'Gemini CLI')
+    .option('--antigravity', 'Antigravity')
+    .option('--codex', 'Codex CLI')
+    .option('--cursor', 'Cursor')
+    .option('--opencode', 'OpenCode')
+    .option('--all', 'All clients')
+    .action((opts) => {
+      const res = upgradeProject({
+        cwd: globalCwd(),
+        targets: collectTargets(opts),
+        dryRun: Boolean(opts.dryRun),
+      });
+      printOut(
+        res,
+        globalJson(),
+        `Upgraded Lattice at ${res.repoRoot} (${res.actions.length} actions)`,
+      );
+    });
+
+  program
+    .command('uninstall')
+    .description('Cleanly remove Lattice skills, MCP entries, hooks, and AGENTS.md block')
+    .option('--dry-run', 'Preview uninstall actions', false)
+    .action((opts) => {
+      const actions = uninstallProject(globalCwd(), Boolean(opts.dryRun));
+      printOut(
+        actions,
+        globalJson(),
+        actions.map((a) => `  ${a.op.toUpperCase().padEnd(6)} ${a.detail}: ${a.path}`).join('\n') ||
+          'Nothing to uninstall.',
+      );
+    });
+
+  // --- task ---
+  const taskCmd = program
+    .command('task')
+    .description('Manage tasks (L0/L1/L2), DAG readiness, and micro-steps');
+
+  taskCmd
+    .command('create <title>')
+    .option('--id <id>', 'Custom task ID')
+    .option('--rigor <level>', 'Rigor level: L0|L1|L2')
+    .option('--domain <name>', 'Living spec domain name')
+    .option('--allow <glob...>', 'Allowed path globs')
+    .option('--deny <glob...>', 'Forbidden path globs')
+    .option('--strict', 'Enforce allow globs as hard blocks', false)
+    .option('--depends-on <id...>', 'Dependency task IDs')
+    .option('--step <title...>', 'Atomic micro-steps')
+    .option('--ac <spec...>', 'Acceptance criteria in "ID:text[::verifyCmd]" format')
+    .option('--actor <actor>', 'Creator actor')
+    .action((title: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const acs = ((opts.ac as string[] | undefined) ?? []).map((raw, idx) => {
+          const [left, verify] = raw.split('::');
+          const colonIdx = (left ?? '').indexOf(':');
+          const id = colonIdx > 0 ? left!.slice(0, colonIdx).trim() : `AC-${idx + 1}`;
+          const text = colonIdx > 0 ? left!.slice(colonIdx + 1).trim() : (left ?? raw).trim();
+          return { id, text, kind: 'functional' as const, verify: verify?.trim() || undefined };
+        });
+        const steps = ((opts.step as string[] | undefined) ?? []).map((s, idx) => ({
+          id: `S${idx + 1}`,
+          title: s,
+        }));
+        const task = createTask(db, paths, config, {
+          id: opts.id as string | undefined,
+          title,
+          rigor: opts.rigor as Rigor | undefined,
+          domain: opts.domain as string | undefined,
+          allow: opts.allow as string[] | undefined,
+          deny: opts.deny as string[] | undefined,
+          strictBoundary: Boolean(opts.strict),
+          dependsOn: opts.dependsOn as string[] | undefined,
+          steps,
+          acs,
+          actor: (opts.actor as string | undefined) ?? identity.actor,
+        });
+        printOut(
+          task,
+          globalJson(),
+          `Created ${task.id} (${task.rigor}, ${task.status}): ${task.title}`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  taskCmd.command('list').action(() => {
+    const { db } = openCtx(globalCwd());
+    try {
+      const tasks = listAllTasks(db);
+      printOut(
+        tasks,
+        globalJson(),
+        tasks.length === 0
+          ? 'No tasks.'
+          : tasks
+              .map(
+                (t) =>
+                  `${t.id} [${t.rigor}/${t.status}] ${t.title}${t.assignee ? ` (@${t.assignee})` : ''}`,
+              )
+              .join('\n'),
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  taskCmd.command('ready').action(() => {
+    const { db } = openCtx(globalCwd());
+    try {
+      const ready = getReadyTasks(db);
+      printOut(
+        ready,
+        globalJson(),
+        ready.length === 0
+          ? 'No ready tasks.'
+          : ready.map((t) => `${t.id} [${t.rigor}/${t.status}] ${t.title}`).join('\n'),
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  taskCmd.command('show [taskId]').action((taskId?: string) => {
+    const { paths, identity, db } = openCtx(globalCwd());
+    try {
+      const id = taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
+      if (!id) throw new Error('No taskId specified and no active task found.');
+      const task = getTaskById(db, id);
+      if (!task) throw new Error(`Task not found: ${id}`);
+      printOut(task, globalJson());
+    } finally {
+      db.close();
+    }
+  });
+
+  taskCmd
+    .command('claim <taskId>')
+    .option('--actor <actor>', 'Claiming actor')
+    .option('--model <family>', 'Model family')
+    .option('--force', 'Override existing claim/draft check', false)
+    .action((taskId: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const res = claimTask(db, paths, config, {
+          taskId,
+          actor: (opts.actor as string | undefined) ?? identity.actor,
+          modelFamily: (opts.model as ModelFamily | undefined) ?? identity.modelFamily,
+          force: Boolean(opts.force),
+        });
+        printOut(
+          res,
+          globalJson(),
+          `Claimed ${res.task.id} as ${res.task.assignee}${
+            res.fileCollisions.length > 0
+              ? `\n⚠️ File scope overlaps: ${res.fileCollisions.map((c) => c.taskId).join(', ')}`
+              : ''
+          }`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  taskCmd
+    .command('step <taskId> <stepId>')
+    .option('--actor <actor>', 'Actor')
+    .action((taskId: string, stepId: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const task = completeStep(
+          db,
+          paths,
+          config,
+          taskId,
+          stepId,
+          (opts.actor as string | undefined) ?? identity.actor,
+        );
+        printOut(task, globalJson(), `Completed step ${stepId} on ${task.id}`);
+      } finally {
+        db.close();
+      }
+    });
+
+  taskCmd
+    .command('transition <taskId> <status>')
+    .option('--role <role>', 'Role', 'architect')
+    .option('--actor <actor>', 'Actor')
+    .action((taskId: string, status: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const task = transitionTask(
+          db,
+          paths,
+          config,
+          taskId,
+          status as TaskStatus,
+          (opts.actor as string | undefined) ?? identity.actor,
+          opts.role as Role,
+        );
+        printOut(task, globalJson(), `Transitioned ${task.id} -> ${task.status}`);
+      } finally {
+        db.close();
+      }
+    });
+
+  // --- gate / ground / submit / review / verify / archive ---
+  program
+    .command('gate [taskId]')
+    .description('Run 7-in-1 deterministic zero-token gate')
+    .option('--base <ref>', 'Base git ref')
+    .option('--staged', 'Check staged files only (for pre-commit hook)', false)
+    .option(
+      '--quick',
+      'Skip long shell commands, run fast diff/secret/laziness/import checks',
+      false,
+    )
+    .action((taskId: string | undefined, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const id = taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
+        const report = runDeterministicGate(db, paths, config, {
+          taskId: id,
+          baseRef: opts.base as string | undefined,
+          stagedOnly: Boolean(opts.staged),
+          quick: Boolean(opts.quick),
+          actor: identity.actor,
+        });
+        printOut(
+          report,
+          globalJson(),
+          `${report.passed ? 'PASS' : 'FAIL'} gate ${report.id} (${report.durationMs}ms, ${report.issues.length} issue(s), ${report.escapes.length} escape(s))` +
+            (report.issues.length > 0
+              ? '\n' +
+                report.issues
+                  .map(
+                    (i) =>
+                      `  [${i.severity}] ${i.ruleId}: ${i.message}${i.file ? ` (${i.file}${i.line ? `:${i.line}` : ''})` : ''}`,
+                  )
+                  .join('\n')
+              : ''),
+        );
+        if (!report.passed) process.exitCode = 1;
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('ground <taskId>')
+    .description('Verify that all files, headings, and symbols referenced by a task spec exist')
+    .action((taskId: string) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const task = getTaskById(db, taskId);
+        if (!task) throw new Error(`Task not found: ${taskId}`);
+        const res = verifyTaskGrounding(paths.worktreeRoot, task);
+        printOut(
+          res,
+          globalJson(),
+          `${res.passed ? 'GROUNDED' : 'HALLUCINATED REFS'} (${res.checkedRefs} refs checked)` +
+            (res.issues.length > 0
+              ? '\n' + res.issues.map((i) => `  - ${i.message}`).join('\n')
+              : ''),
+        );
+        if (!res.passed) process.exitCode = 1;
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('submit <taskId>')
+    .description('Submit a gated task for review or completion')
+    .option(
+      '--direct-push',
+      'Mark as audit_pending for cross-machine post-push review/verify',
+      false,
+    )
+    .option('--actor <actor>', 'Actor')
+    .action((taskId: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const task = submitTask(db, paths, config, {
+          taskId,
+          actor: (opts.actor as string | undefined) ?? identity.actor,
+          directPush: Boolean(opts.directPush),
+        });
+        printOut(task, globalJson(), `Submitted ${task.id} -> ${task.status}`);
+      } finally {
+        db.close();
+      }
+    });
+
+  for (const kind of ['review', 'verify'] as const) {
+    program
+      .command(`${kind} <taskId>`)
+      .description(`Record independent ${kind} verdict`)
+      .requiredOption('--decision <decision>', 'approve | reject')
+      .option('--actor <actor>', 'Auditor actor')
+      .option('--role <role>', 'Role', kind === 'review' ? 'reviewer' : 'verifier')
+      .option('--model <family>', 'Model family')
+      .option('--summary <text>', 'Verdict summary', '')
+      .option('--finding <msg...>', 'Finding in "severity:message" format (required on reject)')
+      .action((taskId: string, opts) => {
+        const { paths, config, identity, db } = openCtx(globalCwd());
+        try {
+          const findings = ((opts.finding as string[] | undefined) ?? []).map((raw) => {
+            const idx = raw.indexOf(':');
+            const sev = idx > 0 ? raw.slice(0, idx).trim() : 'major';
+            const message = idx > 0 ? raw.slice(idx + 1).trim() : raw.trim();
+            return {
+              severity: (['blocker', 'major', 'minor', 'nit'].includes(sev) ? sev : 'major') as
+                'blocker' | 'major' | 'minor' | 'nit',
+              message,
+            };
+          });
+          const res = recordVerdict(db, paths, config, {
+            taskId,
+            kind,
+            decision: opts.decision as 'approve' | 'reject',
+            actor: (opts.actor as string | undefined) ?? identity.actor,
+            role: opts.role as Role,
+            modelFamily: (opts.model as ModelFamily | undefined) ?? identity.modelFamily,
+            summary: opts.summary as string,
+            findings,
+          });
+          printOut(
+            res,
+            globalJson(),
+            `Recorded ${kind} (${res.verdict.decision}) on ${res.task.id} -> ${res.task.status}${
+              res.escalated ? ' [ESCALATED]' : ''
+            }`,
+          );
+        } finally {
+          db.close();
+        }
+      });
+  }
+
+  program
+    .command('archive <taskId>')
+    .description('Merge OpenSpec delta into .lattice/specs/<domain>.md and archive task')
+    .option('--force', 'Archive regardless of status', false)
+    .action((taskId: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const res = archiveTask(db, paths, config, taskId, identity.actor, Boolean(opts.force));
+        printOut(
+          res,
+          globalJson(),
+          `Archived ${res.task.id}${
+            res.specMerge.mergedSpecPath
+              ? ` (merged +${res.specMerge.addedCount}/~${res.specMerge.modifiedCount}/-${res.specMerge.removedCount} into ${res.specMerge.mergedSpecPath})`
+              : ''
+          }`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  // --- handoff / finish ---
+  program
+    .command('handoff [taskId]')
+    .description('Generate compact <300-token cross-agent/cross-machine handoff packet')
+    .action((taskId?: string) => {
+      const { paths, identity, db } = openCtx(globalCwd());
+      try {
+        const id = taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
+        if (!id) throw new Error('No taskId specified and no active task found.');
+        const packet = buildHandoffPacket(db, paths, id);
+        printOut(packet, globalJson(), packet.compactText);
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('finish <summary>')
+    .description('One-command session wrap-up: save breakpoint and emit handoff')
+    .option('--task <taskId>', 'Task ID')
+    .option('--next <text>', 'Next step for next session')
+    .option('--open-loop <item...>', 'Remaining open loops')
+    .action((summary: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const taskId =
+          (opts.task as string | undefined) ?? resolveActiveTask(db, paths, identity.actor)?.id;
+        const res = finishSessionHandoff(db, paths, config, {
+          actor: identity.actor,
+          taskId,
+          summary,
+          nextStep: opts.next as string | undefined,
+          openLoops: opts.openLoop as string[] | undefined,
+        });
+        printOut(
+          res,
+          globalJson(),
+          `Saved session ${res.session.id}${res.handoff ? `\n\n${res.handoff.compactText}` : ''}`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  // --- memory ---
+  const memCmd = program
+    .command('mem')
+    .description(
+      'Unified memory engine (sessions, pitfall vaccines, AutoDream compact, stale specs)',
+    );
+
+  memCmd
+    .command('search <query>')
+    .option('--limit <n>', 'Max hits', '10')
+    .action((query: string, opts) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const hits = searchMemory(db, paths, query, Number.parseInt(opts.limit as string, 10));
+        printOut(
+          hits,
+          globalJson(),
+          hits.length === 0
+            ? 'No memory matches.'
+            : hits.map((h) => `[${h.source}] ${h.title}: ${h.snippet}`).join('\n'),
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  memCmd.command('recall').action(() => {
+    const { identity, db } = openCtx(globalCwd());
+    try {
+      const sessions = recallRecentSessions(db, { actor: identity.actor, limit: 3 });
+      printOut(
+        sessions,
+        globalJson(),
+        sessions.length === 0
+          ? 'No recorded sessions.'
+          : sessions
+              .map(
+                (s) =>
+                  `${s.id} (${s.branch}): ${s.summary}${s.nextStep ? ` -> ${s.nextStep}` : ''}`,
+              )
+              .join('\n'),
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  memCmd
+    .command('note <summary>')
+    .option('--topic <key>', 'Topic key (supersedes prior note with same key)')
+    .option('--task <taskId>', 'Task ID')
+    .option('--next <text>', 'Next step')
+    .action((summary: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const ses = saveSessionMemory(db, paths, config, {
+          actor: identity.actor,
+          taskId: opts.task as string | undefined,
+          topicKey: opts.topic as string | undefined,
+          summary,
+          nextStep: opts.next as string | undefined,
+        });
+        printOut(ses, globalJson(), `Recorded session memory ${ses.id}`);
+      } finally {
+        db.close();
+      }
+    });
+
+  memCmd
+    .command('lesson <rule>')
+    .requiredOption('--trigger <text>', 'When this pitfall occurs')
+    .option('--paths <glob...>', 'Path globs that trigger this vaccine')
+    .option('--fingerprint <fp>', 'Error fingerprint that triggers this vaccine')
+    .option('--fix <pattern>', 'Fix pattern')
+    .option('--topic <key>', 'Topic key (supersedes older lesson)')
+    .option('--global', 'Save to ~/.lattice/lessons.jsonl for all repos', false)
+    .action((rule: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const l = saveLesson(db, paths, config, {
+          actor: identity.actor,
+          topicKey: opts.topic as string | undefined,
+          pathGlobs: opts.paths as string[] | undefined,
+          errorFingerprint: opts.fingerprint as string | undefined,
+          trigger: opts.trigger as string,
+          rule,
+          fixPattern: opts.fix as string | undefined,
+          scope: opts.global ? 'global' : 'repo',
+        });
+        printOut(l, globalJson(), `Recorded ${l.scope} pitfall vaccine ${l.id}`);
+      } finally {
+        db.close();
+      }
+    });
+
+  memCmd
+    .command('compact')
+    .description('Zero-token AutoDream memory consolidation')
+    .action(() => {
+      const { paths, config, db } = openCtx(globalCwd());
+      try {
+        const rep = compactMemory(db, paths, config);
+        printOut(
+          rep,
+          globalJson(),
+          `Compacted memory: pruned ${rep.supersededSessionsPruned} superseded sessions, archived ${rep.zombieLessonsArchived} zombie lessons, stream ${rep.streamEventsBefore} -> ${rep.streamEventsAfter} events.`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  memCmd
+    .command('stale')
+    .option('--verify <domain>', 'Mark living spec verified at current HEAD')
+    .action((opts) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        if (opts.verify) {
+          const sha = markSpecVerified(paths, opts.verify as string);
+          if (!sha) throw new Error(`Living spec not found: ${opts.verify}`);
+          printOut(
+            { domain: opts.verify, verifiedAtSha: sha },
+            globalJson(),
+            `Marked ${opts.verify} verified at ${sha.slice(0, 8)}`,
+          );
+          return;
+        }
+        const stale = checkStaleSpecs(db, paths);
+        printOut(
+          stale,
+          globalJson(),
+          stale.length === 0
+            ? 'No living specs.'
+            : stale
+                .map(
+                  (s) =>
+                    `${s.stale ? 'STALE' : 'FRESH'} ${s.domain} (+${s.commitsSinceVerified}/${s.threshold} commits)`,
+                )
+                .join('\n'),
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  // --- map / slice / run / log ---
+  program
+    .command('map [query]')
+    .description('Query incremental symbol Repo Map (<500 tokens)')
+    .option('--prefix <path>', 'Filter by path prefix')
+    .option('--max-bytes <n>', 'Output byte cap', '2000')
+    .action((query: string | undefined, opts) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const res = queryRepoMap(db, paths.worktreeRoot, {
+          query,
+          pathPrefix: opts.prefix as string | undefined,
+          maxBytes: Number.parseInt(opts.maxBytes as string, 10),
+        });
+        printOut(res, globalJson(), res.text || '(empty repo map)');
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('slice <ref>')
+    .description('Read targeted file#heading, file:start-end, or file#symbol slice')
+    .option('--max-bytes <n>', 'Max bytes', '4096')
+    .action((ref: string, opts) => {
+      const paths = resolveRepoPaths(globalCwd());
+      const res = sliceReference(
+        paths.worktreeRoot,
+        ref,
+        Number.parseInt(opts.maxBytes as string, 10),
+      );
+      printOut(res, globalJson(), res.found ? res.content : `ERROR: ${res.error}`);
+      if (!res.found) process.exitCode = 1;
+    });
+
+  program
+    .command('run <command...>')
+    .description('Run command into SQLite FTS5 log sandbox and print compact multi-language digest')
+    .option('--timeout <sec>', 'Timeout seconds', '120')
+    .action((cmdParts: string[], opts) => {
+      const { paths, identity, db } = openCtx(globalCwd());
+      try {
+        const task = resolveActiveTask(db, paths, identity.actor);
+        const digest = runCapturedCommand(db, {
+          cwd: paths.worktreeRoot,
+          command: cmdParts.join(' '),
+          timeoutSec: Number.parseInt(opts.timeout as string, 10),
+          taskId: task?.id,
+        });
+        printOut(
+          digest,
+          globalJson(),
+          `[${digest.exitCode === 0 ? 'OK' : `FAIL(${digest.exitCode})`}] ${digest.runId} (${digest.totalLines} lines, ${digest.durationMs}ms${
+            digest.errorFingerprint ? `, fp=${digest.errorFingerprint}` : ''
+          })\n` +
+            (digest.diagnostics.length > 0
+              ? digest.diagnostics
+                  .map(
+                    (d) =>
+                      `  - ${d.file ? `${d.file}${d.line ? `:${d.line}` : ''} ` : ''}${d.code ? `[${d.code}] ` : ''}${d.message}`,
+                  )
+                  .join('\n')
+              : digest.tail.slice(-5).join('\n')),
+        );
+        if (digest.exitCode !== 0) process.exitCode = digest.exitCode;
+      } finally {
+        db.close();
+      }
+    });
+
+  const logCmd = program.command('log').description('Search or read FTS5-captured command logs');
+  logCmd.command('search <runId> <query>').action((runId: string, query: string) => {
+    const { db } = openCtx(globalCwd());
+    try {
+      const hits = searchLogRun(db, runId, query);
+      printOut(
+        hits,
+        globalJson(),
+        hits.map((h) => `${h.lineNo}: ${h.text}`).join('\n') || 'No matches.',
+      );
+    } finally {
+      db.close();
+    }
+  });
+  logCmd
+    .command('read <runId>')
+    .option('--from <n>', 'Start line', '1')
+    .option('--to <n>', 'End line', '60')
+    .action((runId: string, opts) => {
+      const { db } = openCtx(globalCwd());
+      try {
+        const rows = readLogLines(
+          db,
+          runId,
+          Number.parseInt(opts.from as string, 10),
+          Number.parseInt(opts.to as string, 10),
+        );
+        printOut(rows, globalJson(), rows.map((h) => `${h.lineNo}: ${h.text}`).join('\n'));
+      } finally {
+        db.close();
+      }
+    });
+
+  // --- wt / lock / checkpoint ---
+  const wtCmd = program.command('wt').description('Manage isolated Git worktrees');
+  wtCmd
+    .command('create <taskId>')
+    .option('--role <role>', 'implementer|reviewer|verifier', 'implementer')
+    .option('--branch <name>', 'Branch name')
+    .action((taskId: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const wt = createManagedWorktree(db, paths, config, {
+          taskId,
+          role: opts.role as Role,
+          actor: identity.actor,
+          branch: opts.branch as string | undefined,
+        });
+        printOut(
+          wt,
+          globalJson(),
+          `Created worktree ${wt.path} (branch: ${wt.branch}, role: ${wt.role})`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+  wtCmd.command('list').action(() => {
+    const { db } = openCtx(globalCwd());
+    try {
+      const list = listManagedWorktrees(db);
+      printOut(
+        list,
+        globalJson(),
+        list
+          .map(
+            (w) =>
+              `${w.taskId} [${w.role}] ${w.branch} -> ${w.path}${w.exists ? '' : ' (MISSING)'}`,
+          )
+          .join('\n') || 'No managed worktrees.',
+      );
+    } finally {
+      db.close();
+    }
+  });
+  wtCmd
+    .command('clean <target>')
+    .option('--force', 'Force remove dirty worktree', false)
+    .action((target: string, opts) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const res = cleanManagedWorktree(db, paths, target, Boolean(opts.force));
+        printOut(
+          res,
+          globalJson(),
+          `Removed: ${res.removed.length}, Skipped: ${res.skipped.length}`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  const lockCmd = program.command('lock').description('Atomic TTL lease locks');
+  lockCmd
+    .command('acquire <resource>')
+    .option('--ttl <sec>', 'TTL seconds', '600')
+    .option('--holder <actor>', 'Holder actor')
+    .option('--reason <text>', 'Reason')
+    .action((resource: string, opts) => {
+      const { identity, db } = openCtx(globalCwd());
+      try {
+        const res = acquireLease(db, {
+          resource,
+          holder: (opts.holder as string | undefined) ?? identity.actor,
+          ttlSec: Number.parseInt(opts.ttl as string, 10),
+          reason: opts.reason as string | undefined,
+        });
+        printOut(
+          res,
+          globalJson(),
+          res.acquired
+            ? `Acquired '${resource}' until ${res.lease.expiresAt}`
+            : `LOCKED by '${res.conflictHolder}' until ${res.lease.expiresAt}`,
+        );
+        if (!res.acquired) process.exitCode = 1;
+      } finally {
+        db.close();
+      }
+    });
+  lockCmd
+    .command('renew <resource>')
+    .option('--ttl <sec>', 'TTL seconds', '600')
+    .action((resource: string, opts) => {
+      const { identity, db } = openCtx(globalCwd());
+      try {
+        const lease = renewLease(
+          db,
+          resource,
+          identity.actor,
+          Number.parseInt(opts.ttl as string, 10),
+        );
+        printOut(lease, globalJson(), `Renewed '${resource}' until ${lease.expiresAt}`);
+      } finally {
+        db.close();
+      }
+    });
+  lockCmd
+    .command('release <resource>')
+    .option('--force', 'Force release', false)
+    .action((resource: string, opts) => {
+      const { identity, db } = openCtx(globalCwd());
+      try {
+        const res = releaseLease(db, resource, identity.actor, Boolean(opts.force));
+        printOut(
+          res,
+          globalJson(),
+          res.released ? `Released '${resource}'` : `Lease '${resource}' not found`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+  lockCmd.command('list').action(() => {
+    const { db } = openCtx(globalCwd());
+    try {
+      const list = listLeases(db);
+      printOut(
+        list,
+        globalJson(),
+        list.map((l) => `${l.resource} held by ${l.holder} until ${l.expiresAt}`).join('\n') ||
+          'No active locks.',
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  program
+    .command('ckpt [label]')
+    .description('Create or list invisible Git shadow checkpoints')
+    .option('--list', 'List checkpoints', false)
+    .action((label: string | undefined, opts) => {
+      const { paths, identity, db } = openCtx(globalCwd());
+      try {
+        if (opts.list) {
+          const list = listCheckpoints(db);
+          printOut(
+            list,
+            globalJson(),
+            list
+              .map((c) => `${c.id} [${c.label}] tree=${c.treeSha.slice(0, 8)} @ ${c.createdAt}`)
+              .join('\n') || 'No checkpoints.',
+          );
+          return;
+        }
+        const task = resolveActiveTask(db, paths, identity.actor);
+        const ckpt = createCheckpoint(db, paths, { taskId: task?.id, label: label ?? 'manual' });
+        printOut(
+          ckpt,
+          globalJson(),
+          `Saved invisible checkpoint ${ckpt.id} (tree ${ckpt.treeSha.slice(0, 8)})`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('diff [checkpointId]')
+    .description('Show diff since a shadow checkpoint (default: latest)')
+    .action((checkpointId?: string) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const res = diffSinceCheckpoint(db, paths, checkpointId);
+        printOut(res, globalJson(), res.diff || '(no changes since checkpoint)');
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('rollback <checkpointId>')
+    .description('Preview or reversibly apply rollback to a shadow checkpoint')
+    .option('--apply', 'Apply rollback (auto-creates pre-rollback safety checkpoint first)', false)
+    .action((checkpointId: string, opts) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const res = rollbackToCheckpoint(db, paths, checkpointId, Boolean(opts.apply));
+        printOut(
+          res,
+          globalJson(),
+          `${res.applied ? 'APPLIED' : 'PREVIEW'} rollback to ${res.target.id}: restore=${res.filesRestored.length}, remove=${res.filesRemoved.length}${
+            res.safetyCheckpoint ? ` (safety backup: ${res.safetyCheckpoint.id})` : ''
+          }`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  // --- hook test / sync / status / stats / doctor / mcp ---
+  const hookCmd = program.command('hook').description('Hook utilities (dry-run test your rules)');
+  hookCmd
+    .command('test <event>')
+    .option('-c, --client <client>', 'claude|gemini|codex|cursor', 'claude')
+    .option('--payload <json>', 'JSON stdin payload', '{}')
+    .action((event: string, opts) => {
+      const res = runHookFast({
+        event,
+        client: opts.client as HookClient,
+        stdinText: opts.payload as string,
+        cwd: globalCwd(),
+      });
+      printOut(
+        res,
+        globalJson(),
+        `exit=${res.exitCode}\nstdout=${res.stdout}${res.stderr ? `\nstderr=${res.stderr}` : ''}`,
+      );
+    });
+
+  program
+    .command('sync')
+    .description('Force replay stream.jsonl into local SQLite')
+    .action(() => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const res = ensureSynced(db, paths.streamPath, true);
+        printOut(res, globalJson(), `Synced stream.jsonl (replayed ${res.replayed} new event(s))`);
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('status')
+    .option('--all', 'Show status across all registered Lattice repos', false)
+    .action((opts) => {
+      if (opts.all) {
+        const all = getAllRegisteredRepoStatuses();
+        printOut(
+          all,
+          globalJson(),
+          all.length === 0
+            ? 'No registered repos.'
+            : all
+                .map(
+                  (s) =>
+                    `${s.repoName} (${s.branch}) | active=${s.activeTasks} ready=${s.readyTasks} escalated=${s.escalatedTasks} locks=${s.activeLeases} wts=${s.managedWorktrees} stale=${s.staleSpecs}`,
+                )
+                .join('\n'),
+        );
+        return;
+      }
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const s = getRepoStatus(db, paths);
+        printOut(
+          s,
+          globalJson(),
+          `${s.repoName} (${s.branch}) | active=${s.activeTasks} ready=${s.readyTasks} escalated=${s.escalatedTasks} locks=${s.activeLeases} wts=${s.managedWorktrees} stale=${s.staleSpecs}`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('stats')
+    .option('--all', 'Aggregate ROI stats across all registered repos', false)
+    .action((opts) => {
+      if (opts.all) {
+        const all = getAllRegisteredRepoStats();
+        printOut(
+          all,
+          globalJson(),
+          all
+            .map(
+              (s) =>
+                `${s.repoName}: hooks=${s.totalHookEvents} blocked=${s.blockedCount} avg=${s.avgHookLatencyMs}ms saved=${Math.round(s.savedLogBytes / 1024)}KB gatePass=${s.gatePassRate}%`,
+            )
+            .join('\n') || 'No registered repos.',
+        );
+        return;
+      }
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const s = getRepoStats(db, paths);
+        printOut(
+          s,
+          globalJson(),
+          `${s.repoName}: hooks=${s.totalHookEvents}, blocked=${s.blockedCount}, bypassed=${s.bypassedCount}, avgLatency=${s.avgHookLatencyMs}ms, savedLogs=${Math.round(s.savedLogBytes / 1024)}KB, gatePass=${s.gatePassRate}%`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('doctor')
+    .description('Verify Node runtime, client JSON/TOML configs, worktrees, specs, and escalations')
+    .action(() => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const checks = runRepoDoctor(db, paths);
+        printOut(
+          checks,
+          globalJson(),
+          checks.map((c) => `${c.ok ? 'OK  ' : 'FAIL'} ${c.name}: ${c.detail}`).join('\n'),
+        );
+        if (checks.some((c) => !c.ok)) process.exitCode = 1;
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('mcp')
+    .description('Start stdio MCP server (10 tools + 3 resources)')
+    .action(async () => {
+      await startLatticeMcpStdio(globalCwd());
+    });
+
+  await program.parseAsync(argv);
+}
