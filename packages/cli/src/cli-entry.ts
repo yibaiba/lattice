@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { Command } from 'commander';
 import {
   applyRulePackToRepo,
+  detectInstalledClients,
   initProject,
   listAvailableRulePacks,
   uninstallProject,
@@ -114,7 +115,7 @@ function openCtx(cwd?: string) {
   return { paths, config, identity, db };
 }
 
-function collectTargets(opts: Record<string, unknown>): AdapterTarget[] {
+function collectTargets(opts: Record<string, unknown>, repoRoot?: string): AdapterTarget[] {
   if (opts.all) return ['claude', 'gemini', 'codex', 'cursor', 'opencode', 'antigravity', 'pi'];
   const list: AdapterTarget[] = [];
   for (const t of [
@@ -128,7 +129,7 @@ function collectTargets(opts: Record<string, unknown>): AdapterTarget[] {
   ] as const) {
     if (opts[t]) list.push(t);
   }
-  return list.length > 0 ? list : ['claude', 'gemini', 'codex', 'cursor', 'pi'];
+  return list.length > 0 ? list : detectInstalledClients({ repoRoot });
 }
 
 export async function runMainCli(argv: string[]): Promise<void> {
@@ -167,9 +168,10 @@ export async function runMainCli(argv: string[]): Promise<void> {
       'Apply team rule packs (e.g. ts-esm-strict, nestjs-layered, python-pytest)',
     )
     .action((opts) => {
+      const targets = collectTargets(opts, globalCwd());
       const res = initProject({
         cwd: globalCwd(),
-        targets: collectTargets(opts),
+        targets,
         auto: Boolean(opts.auto),
         dryRun: Boolean(opts.dryRun),
         gitHooks: Boolean(opts.gitHooks),
@@ -204,7 +206,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .action((opts) => {
       const res = upgradeProject({
         cwd: globalCwd(),
-        targets: collectTargets(opts),
+        targets: collectTargets(opts, globalCwd()),
         dryRun: Boolean(opts.dryRun),
       });
       printOut(

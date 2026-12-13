@@ -1,0 +1,120 @@
+# Lattice
+
+> **下一代零膨胀 AI 编程工程护栏** —— OpenSpec 活体规范、7 端统一实时 Hook、反偷懒与定向微变异门禁、AutoDream 跨端记忆、跨模型无头接力/竞速与零依赖本地战情室。
+
+[English Documentation (README.md)](./README.md)
+
+---
+
+## 为什么做 Lattice？
+
+Trellis 等传统 AI 规范框架存在模板膨胀、数十个提示词文件污染 Git、多秒级慢 Hook、缺乏防幻觉/防偷懒硬门禁等痛点。Lattice 从第一性原理重新设计：
+
+| 维度                    | 传统工具（如 Trellis）                  | **Lattice**                                                                                |
+| :---------------------- | :-------------------------------------- | :----------------------------------------------------------------------------------------- |
+| **Git 污染面**          | 大量模板目录、`index.md` 频繁合并冲突   | **仅 3 项进 Git**：`.lattice/{lattice.yaml, specs/, stream.jsonl}`（`merge=union` 零冲突） |
+| **运行与存储**          | Python 依赖或原生编译 SQLite 易报错     | **纯 TypeScript（Node ≥ 22.13）** + 原生内置 `node:sqlite` WAL & FTS5                      |
+| **工具与提示面**        | 10+ 命令与冗长工具定义破坏 Prompt Cache | **11 个正交 MCP 工具 + 3 个 Skill**（`lattice-spec`、`lattice-dev`、`lattice-audit`）      |
+| **专治模型偷懒/假测试** | 靠文字叮嘱，Gemini 等模型经常无视       | **写前实时拦断 + 1 秒多行/别名/Python 导入探针 + 隔离微变异探针（`lt gate --mutate`）**    |
+| **跨端记忆互通**        | 各客户端隔离，切窗口就失忆              | **7 大客户端共享同一套 SQLite + `stream.jsonl` + `~/.lattice/brain.sqlite` 跨仓大脑**      |
+| **Hook 性能**           | 脚本冷启动动辄数秒                      | **esbuild 单文件极速快路径**（引擎 ~13ms，附加 JS 开销 ~25ms）                             |
+
+---
+
+## 7 大 AI 客户端全原生接入
+
+- **Claude Code**：`.claude/settings.json` 全周期 Hook（含 `PreCompact`）+ `.mcp.json` + 3 Skills
+- **Antigravity (AGY)**：官方标准工作区插件 `.agents/plugins/lattice/` + 严格 camelCase `protojson` Hook（`PostToolUse → PreInvocation` 队列接力不覆写输出）
+- **Gemini CLI**：`.gemini/settings.json`（含 `PreCompress` 压缩前快照 + `startup/resume/clear`）+ 纯 JSON 合规输出
+- **Codex CLI**：`.codex/config.toml` + `.codex/hooks.json` + 3 Skills
+- **Pi Coding Agent**：零依赖原生扩展 `.pi/extensions/lattice.ts`（含原生 `pi.registerTool`、`session_before_compact/tree` 快照重注、`/lattice-*` TUI 命令）
+- **Cursor / OpenCode**：原生配置 + Git `pre-commit` 兜底门禁
+
+---
+
+## 快速安装
+
+### 方式一：一条命令安装（macOS / Linux，需 Node ≥ 22.13 + pnpm）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yibaiba/lattice/main/install.sh | bash
+```
+
+### 方式二：克隆到本地并全局链接
+
+```bash
+git clone https://github.com/yibaiba/lattice.git
+cd lattice
+pnpm install
+pnpm build
+pnpm link:global   # 全局注册 `lattice` 与 `lt` 命令
+```
+
+### 在任意仓库无损启用
+
+`lt init --auto` 会自动探测本机已安装的 AI 客户端、识别项目脚本与 Monorepo 包结构，并自动从个人跨仓大脑 `~/.lattice/brain.sqlite` 接种匹配技术栈的历史避坑疫苗：
+
+```bash
+cd /path/to/your-repo
+lt init --auto --dry-run                             # 先预览，不改任何文件
+lt init --auto --git-hooks --pack ts-esm-strict      # 自动匹配已装客户端 + 启用规则包
+# 如需一次性配置全部 7 端并启用 NestJS 分层规范包：
+lt init --auto --all --git-hooks --pack nestjs-layered -u your-name
+lt doctor
+```
+
+随时无痕卸载（精准还原 `AGENTS.md` 与客户端配置中的 Lattice 片段）：
+
+```bash
+lt uninstall
+```
+
+---
+
+## 3 分钟完整实战闭环
+
+```bash
+# 1. 先查真实代码与 Monorepo 跨包影响面雷达（零幻觉）
+lt map auth
+lt blast packages/contracts/src/task.ts#CreateTask
+
+# 2. 为现有模块建立 OpenSpec 活体基线文档
+lt spec init auth --tracks "src/auth/**" --req "REQ-AUTH-01:校验签名令牌"
+
+# 3. 起草变更 Spec、跑反偷懒/防幻觉校验，原子锁定进 ready
+lt task create "新增令牌轮换" --rigor L2 --domain auth \
+  --goal "实现原子级 refresh token 轮换" \
+  --allow "src/auth/**" --strict \
+  --step "实现 rotateToken" --step "补充单测" \
+  --ac "AC-1:轮换测试通过::pnpm test" \
+  --context-common "src/auth/token.ts#verifyToken"
+lt spec validate <taskId>
+lt spec ready <taskId>
+
+# 4. 认领实现（Hook 全程实时护航），跑 7 合 1 门禁 + 隔离微变异探针抓假测试
+lt task claim <taskId>
+lt task step <taskId> S1
+lt gate <taskId> --mutate
+
+# 5. 生成意图级 PR 审查简报、跨模型独立 Review、归档合并 Delta 到 Living Spec
+lt explain <taskId>
+lt relay <taskId> --to claude --mode review
+lt archive <taskId>
+
+# 6. 打开零依赖本地战情室（http://127.0.0.1:4173），多仓库切换 + 页面一键审批/分叉/晋升硬规则
+lt ui
+```
+
+---
+
+## 常用进阶命令
+
+- **黑匣子回放 & 时间旅行分叉**：`lt replay [taskId]` / `lt fork <checkpointId> --reason "换方案避免死循环"`
+- **双模型隔离竞速**：`lt arena run <taskId> --models claude,codex --mutate` → `lt arena pick <taskId> <winner>`
+- **记忆 3 层渐进检索 & 疫苗晋升硬规则**：`lt mem search/timeline/get`、`lt mem set key value`、`lt mem export`、`lt mem graduate --apply`
+- **模型真实遥测雷达**：`lt stats --by-model`（按 `claude` / `openai` / `gemini` 统计拦截与幻觉率）
+- **团队规则包**：`lt pack list` / `lt pack apply nestjs-layered`（支持自定义 `.lattice/packs/*.yaml`）
+
+## 开源协议
+
+MIT

@@ -1,0 +1,401 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { normalizeRelPath } from './glob.js';
+
+export interface TsPathMapping {
+  prefix: string;
+  suffix: string;
+  targets: string[];
+  baseDirAbs: string;
+}
+
+export interface WorkspacePackageInfo {
+  name: string;
+  dirRel: string;
+  dirAbs: string;
+  entryRel: string | null;
+}
+
+export interface RepoResolveContext {
+  repoRootAbs: string;
+  workspaces: Map<string, WorkspacePackageInfo>;
+  rootTsPaths: TsPathMapping[];
+  tsPathsCache: Map<string, TsPathMapping[]>;
+}
+
+/**
+ * Strips `//` and `/* ... *\/` comments and trailing commas from JSONC (`tsconfig.json`)
+ * without corrupting glob strings like `"@app/*": ["src/app/*"]`.
+ */
+export function stripJsoncComments(raw: string): string {
+  let out = '';
+  let i = 0;
+  let inString = false;
+  let quote = '"';
+
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    const next = raw[i + 1];
+
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && next !== undefined) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) inString = false;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      inString = true;
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < raw.length && raw[i] !== '\n') i += 1;
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) {
+        if (raw[i] === '\n') out += '\n';
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function parseTsconfigPathsFromFile(tsconfigPath: string): TsPathMapping[] {
+  if (!fs.existsSync(tsconfigPath)) return [];
+  try {
+    const raw = fs.readFileSync(tsconfigPath, 'utf8');
+    const parsed = JSON.parse(stripJsoncComments(raw)) as {
+      extends?: string;
+      compilerOptions?: {
+        baseUrl?: string;
+        paths?: Record<string, string[]>;
+      };
+    };
+
+    const dirAbs = path.dirname(tsconfigPath);
+    const mappings: TsPathMapping[] = [];
+
+    if (parsed.compilerOptions?.paths) {
+      const baseDirAbs = parsed.compilerOptions.baseUrl
+        ? path.resolve(dirAbs, parsed.compilerOptions.baseUrl)
+        : dirAbs;
+      for (const [pattern, targets] of Object.entries(parsed.compilerOptions.paths)) {
+        if (!Array.isArray(targets) || targets.length === 0) continue;
+        const starIdx = pattern.indexOf('*');
+        if (starIdx >= 0) {
+          mappings.push({
+            prefix: pattern.slice(0, starIdx),
+            suffix: pattern.slice(starIdx + 1),
+            targets,
+            baseDirAbs,
+          });
+        } else {
+          mappings.push({
+            prefix: pattern,
+            suffix: '',
+            targets,
+            baseDirAbs,
+          });
+        }
+      }
+    }
+
+    if (typeof parsed.extends === 'string' && parsed.extends.startsWith('.')) {
+      const extPath = path.resolve(
+        dirAbs,
+        parsed.extends.endsWith('.json') ? parsed.extends : `${parsed.extends}.json`,
+      );
+      if (extPath !== tsconfigPath && fs.existsSync(extPath)) {
+        mappings.push(...parseTsconfigPathsFromFile(extPath));
+      }
+    }
+
+    return mappings;
+  } catch {
+    return [];
+  }
+}
+
+function resolveFileCandidateAbs(baseAbs: string): string | null {
+  if (fs.existsSync(baseAbs) && fs.statSync(baseAbs).isFile()) return baseAbs;
+  const stripped = baseAbs.replace(/\.(?:[cm]?js|jsx|[cm]?ts|tsx)$/i, '');
+  const candidates = [
+    `${stripped}.ts`,
+    `${stripped}.tsx`,
+    `${stripped}.mts`,
+    `${stripped}.cts`,
+    `${stripped}.js`,
+    `${stripped}.jsx`,
+    `${stripped}.mjs`,
+    `${stripped}.cjs`,
+    `${stripped}.json`,
+    path.join(stripped, 'index.ts'),
+    path.join(stripped, 'index.tsx'),
+    path.join(stripped, 'index.mts'),
+    path.join(stripped, 'index.js'),
+    path.join(stripped, 'index.mjs'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+  }
+  return null;
+}
+
+function detectWorkspaceEntryRel(repoRootAbs: string, pkgDirAbs: string): string | null {
+  const candidates = [
+    path.join(pkgDirAbs, 'src', 'index.ts'),
+    path.join(pkgDirAbs, 'src', 'index.tsx'),
+    path.join(pkgDirAbs, 'src', 'main.ts'),
+    path.join(pkgDirAbs, 'src', 'index.js'),
+    path.join(pkgDirAbs, 'index.ts'),
+    path.join(pkgDirAbs, 'index.js'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+      return normalizeRelPath(path.relative(repoRootAbs, c));
+    }
+  }
+  return null;
+}
+
+/**
+ * Discovers monorepo workspace packages (`packages/*`, `apps/*`, `libs/*`, `services/*`)
+ * and `tsconfig.json` path aliases for cross-package Blast Radius and zero-false-positive import probing.
+ */
+export function buildRepoResolveContext(repoRoot: string): RepoResolveContext {
+  const repoRootAbs = path.resolve(repoRoot);
+  const workspaces = new Map<string, WorkspacePackageInfo>();
+
+  for (const parent of ['packages', 'apps', 'libs', 'services']) {
+    const parentAbs = path.join(repoRootAbs, parent);
+    if (!fs.existsSync(parentAbs)) continue;
+    try {
+      for (const entry of fs.readdirSync(parentAbs, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const dirAbs = path.join(parentAbs, entry.name);
+        const pkgPath = path.join(dirAbs, 'package.json');
+        if (!fs.existsSync(pkgPath)) continue;
+        try {
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { name?: string };
+          if (!pkg.name) continue;
+          workspaces.set(pkg.name, {
+            name: pkg.name,
+            dirRel: normalizeRelPath(path.relative(repoRootAbs, dirAbs)),
+            dirAbs,
+            entryRel: detectWorkspaceEntryRel(repoRootAbs, dirAbs),
+          });
+        } catch {
+          // Ignore malformed package.json
+        }
+      }
+    } catch {
+      // Ignore unreadable dir
+    }
+  }
+
+  const rootTsPaths = [
+    ...parseTsconfigPathsFromFile(path.join(repoRootAbs, 'tsconfig.json')),
+    ...parseTsconfigPathsFromFile(path.join(repoRootAbs, 'tsconfig.base.json')),
+  ];
+
+  return {
+    repoRootAbs,
+    workspaces,
+    rootTsPaths,
+    tsPathsCache: new Map(),
+  };
+}
+
+function getTsPathsForDir(ctx: RepoResolveContext, fromDirAbs: string): TsPathMapping[] {
+  const cached = ctx.tsPathsCache.get(fromDirAbs);
+  if (cached) return cached;
+
+  const collected: TsPathMapping[] = [];
+  let cur = fromDirAbs;
+  while (true) {
+    const tsPath = path.join(cur, 'tsconfig.json');
+    if (cur !== ctx.repoRootAbs && fs.existsSync(tsPath)) {
+      collected.push(...parseTsconfigPathsFromFile(tsPath));
+      break;
+    }
+    if (cur === ctx.repoRootAbs || path.dirname(cur) === cur) break;
+    cur = path.dirname(cur);
+  }
+  const merged = [...collected, ...ctx.rootTsPaths];
+  ctx.tsPathsCache.set(fromDirAbs, merged);
+  return merged;
+}
+
+export interface ModuleResolutionResult {
+  resolvedRelPath: string | null;
+  kind: 'relative' | 'ts-alias' | 'workspace' | 'python-local' | 'external';
+  matchedAlias: boolean;
+}
+
+/**
+ * Resolves relative, `tsconfig` `paths`, monorepo workspace package, and local Python imports
+ * into repo-relative source file paths.
+ */
+export function resolveModuleSpecifier(
+  ctx: RepoResolveContext,
+  fromRelPath: string,
+  specifier: string,
+  lang: string,
+): ModuleResolutionResult {
+  const cleaned = specifier.split('?')[0]?.split('#')[0]?.trim() ?? specifier.trim();
+  const fromAbs = path.resolve(ctx.repoRootAbs, fromRelPath);
+  const fromDirAbs = path.dirname(fromAbs);
+
+  if (lang === 'ts' || lang === 'js') {
+    // 1. Relative import
+    if (cleaned.startsWith('./') || cleaned.startsWith('../')) {
+      const targetAbs = resolveFileCandidateAbs(path.resolve(fromDirAbs, cleaned));
+      if (targetAbs && targetAbs.startsWith(ctx.repoRootAbs)) {
+        return {
+          resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, targetAbs)),
+          kind: 'relative',
+          matchedAlias: false,
+        };
+      }
+      return { resolvedRelPath: null, kind: 'relative', matchedAlias: false };
+    }
+
+    // 2. tsconfig.json `paths` alias
+    const tsPaths = getTsPathsForDir(ctx, fromDirAbs);
+    for (const m of tsPaths) {
+      const isWildcard = m.targets.some((t) => t.includes('*'));
+      if (isWildcard) {
+        if (cleaned.startsWith(m.prefix) && cleaned.endsWith(m.suffix)) {
+          const captured = cleaned.slice(m.prefix.length, cleaned.length - m.suffix.length);
+          for (const tpl of m.targets) {
+            const relTarget = tpl.replace('*', captured);
+            const targetAbs = resolveFileCandidateAbs(path.resolve(m.baseDirAbs, relTarget));
+            if (targetAbs && targetAbs.startsWith(ctx.repoRootAbs)) {
+              return {
+                resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, targetAbs)),
+                kind: 'ts-alias',
+                matchedAlias: true,
+              };
+            }
+          }
+          return { resolvedRelPath: null, kind: 'ts-alias', matchedAlias: true };
+        }
+      } else if (cleaned === m.prefix) {
+        for (const tpl of m.targets) {
+          const targetAbs = resolveFileCandidateAbs(path.resolve(m.baseDirAbs, tpl));
+          if (targetAbs && targetAbs.startsWith(ctx.repoRootAbs)) {
+            return {
+              resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, targetAbs)),
+              kind: 'ts-alias',
+              matchedAlias: true,
+            };
+          }
+        }
+        return { resolvedRelPath: null, kind: 'ts-alias', matchedAlias: true };
+      }
+    }
+
+    // 3. Monorepo workspace package (exact root or subpath like `@lattice/core/hook-fast`)
+    for (const [pkgName, info] of ctx.workspaces) {
+      if (cleaned === pkgName) {
+        return {
+          resolvedRelPath: info.entryRel,
+          kind: 'workspace',
+          matchedAlias: true,
+        };
+      }
+      if (cleaned.startsWith(`${pkgName}/`)) {
+        const subpath = cleaned.slice(pkgName.length + 1);
+        const candidates = [
+          path.join(info.dirAbs, 'src', subpath),
+          path.join(info.dirAbs, subpath),
+        ];
+        for (const base of candidates) {
+          const hit = resolveFileCandidateAbs(base);
+          if (hit && hit.startsWith(ctx.repoRootAbs)) {
+            return {
+              resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, hit)),
+              kind: 'workspace',
+              matchedAlias: true,
+            };
+          }
+        }
+        // Fallback to package entry for custom exports subpaths (e.g. `@lattice/core/hook-fast`)
+        return {
+          resolvedRelPath: info.entryRel,
+          kind: 'workspace',
+          matchedAlias: true,
+        };
+      }
+    }
+
+    return { resolvedRelPath: null, kind: 'external', matchedAlias: false };
+  }
+
+  if (lang === 'py') {
+    const dirPosix = path.posix.dirname(normalizeRelPath(fromRelPath));
+    const dotPrefix = cleaned.match(/^(\.+)(.*)$/);
+    if (dotPrefix) {
+      const dots = dotPrefix[1]!.length;
+      const modPart = dotPrefix[2] ?? '';
+      let cur = dirPosix;
+      for (let i = 1; i < dots; i++) cur = path.posix.dirname(cur);
+      const baseDir = cur === '.' ? '' : cur;
+      const relMod = modPart.replace(/\./g, '/');
+      const joined = normalizeRelPath(
+        baseDir ? (relMod ? path.posix.join(baseDir, relMod) : baseDir) : relMod,
+      );
+      const candidates = relMod
+        ? [`${joined}.py`, `${joined}/__init__.py`]
+        : [joined ? `${joined}/__init__.py` : '__init__.py'];
+      for (const rel of candidates) {
+        if (!rel || rel.startsWith('..')) continue;
+        const abs = path.join(ctx.repoRootAbs, rel);
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          return {
+            resolvedRelPath: normalizeRelPath(rel),
+            kind: 'python-local',
+            matchedAlias: false,
+          };
+        }
+      }
+      return { resolvedRelPath: null, kind: 'python-local', matchedAlias: false };
+    }
+
+    const relMod = cleaned.replace(/\./g, '/');
+    for (const prefix of ['', 'src/']) {
+      for (const rel of [`${prefix}${relMod}.py`, `${prefix}${relMod}/__init__.py`]) {
+        const abs = path.join(ctx.repoRootAbs, rel);
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          return {
+            resolvedRelPath: normalizeRelPath(rel),
+            kind: 'python-local',
+            matchedAlias: false,
+          };
+        }
+      }
+    }
+  }
+
+  return { resolvedRelPath: null, kind: 'external', matchedAlias: false };
+}

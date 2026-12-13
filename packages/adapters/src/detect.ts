@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { defaultConfig, type GateCommand, type LatticeConfig } from '@lattice/core';
+import type { AdapterTarget } from './installer.js';
 
 export interface DetectedRepoProfile {
   ecosystem: 'node' | 'python' | 'go' | 'rust' | 'unknown';
@@ -157,4 +159,95 @@ export function buildAutoConfig(
     },
   });
   return { config, profile };
+}
+
+function commandExistsOnPath(cmd: string, pathEnv: string): boolean {
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const exts = process.platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : [''];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const full = path.join(dir, `${cmd}${ext}`);
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) return true;
+      } catch {
+        // Ignore unreadable PATH entries
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure-FS (<2ms, zero subprocess) detection of AI coding clients installed on this machine
+ * or already configured in the repository, so `lt init` only generates configs you actually use.
+ */
+export function detectInstalledClients(opts?: {
+  homeDir?: string;
+  repoRoot?: string;
+  pathEnv?: string;
+}): AdapterTarget[] {
+  const home = opts?.homeDir ?? os.homedir();
+  const repo = opts?.repoRoot;
+  const pathEnv = opts?.pathEnv ?? process.env.PATH ?? '';
+  const detected: AdapterTarget[] = [];
+
+  const hasDir = (p: string) => {
+    try {
+      return fs.existsSync(p);
+    } catch {
+      return false;
+    }
+  };
+
+  if (
+    hasDir(path.join(home, '.claude')) ||
+    commandExistsOnPath('claude', pathEnv) ||
+    (repo ? hasDir(path.join(repo, '.claude')) : false)
+  ) {
+    detected.push('claude');
+  }
+  if (
+    hasDir(path.join(home, '.gemini', 'settings.json')) ||
+    commandExistsOnPath('gemini', pathEnv) ||
+    (repo ? hasDir(path.join(repo, '.gemini')) : false)
+  ) {
+    detected.push('gemini');
+  }
+  if (
+    hasDir(path.join(home, '.gemini', 'antigravity')) ||
+    commandExistsOnPath('agy', pathEnv) ||
+    (repo ? hasDir(path.join(repo, '.agents', 'plugins')) : false)
+  ) {
+    detected.push('antigravity');
+  }
+  if (
+    hasDir(path.join(home, '.codex')) ||
+    commandExistsOnPath('codex', pathEnv) ||
+    (repo ? hasDir(path.join(repo, '.codex')) : false)
+  ) {
+    detected.push('codex');
+  }
+  if (
+    hasDir(path.join(home, '.cursor')) ||
+    commandExistsOnPath('cursor', pathEnv) ||
+    (repo ? hasDir(path.join(repo, '.cursor')) : false)
+  ) {
+    detected.push('cursor');
+  }
+  if (
+    hasDir(path.join(home, '.config', 'opencode')) ||
+    commandExistsOnPath('opencode', pathEnv) ||
+    (repo ? hasDir(path.join(repo, 'opencode.json')) : false)
+  ) {
+    detected.push('opencode');
+  }
+  if (
+    hasDir(path.join(home, '.pi')) ||
+    commandExistsOnPath('pi', pathEnv) ||
+    (repo ? hasDir(path.join(repo, '.pi')) : false)
+  ) {
+    detected.push('pi');
+  }
+
+  return detected.length > 0 ? detected : ['claude', 'gemini', 'codex', 'cursor', 'pi'];
 }

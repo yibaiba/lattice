@@ -1,7 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { normalizeRelPath, nowIso, sha256 } from '../util/index.js';
+import {
+  buildRepoResolveContext,
+  normalizeRelPath,
+  nowIso,
+  resolveModuleSpecifier,
+  sha256,
+  type RepoResolveContext,
+} from '../util/index.js';
 
 export interface ExtractedSymbol {
   name: string;
@@ -135,57 +142,11 @@ export function resolveImportTargetFile(
   fromRelPath: string,
   specifier: string,
   lang: string,
+  resolveCtx?: RepoResolveContext,
 ): string | null {
-  if (lang === 'ts' || lang === 'js') {
-    if (!specifier.startsWith('.')) return null;
-    const dir = path.posix.dirname(normalizeRelPath(fromRelPath));
-    const joined = normalizeRelPath(path.posix.join(dir, specifier));
-    const stripped = joined.replace(/\.(?:[cm]?js|jsx|[cm]?ts|tsx)$/i, '');
-    const candidates = [
-      joined,
-      `${stripped}.ts`,
-      `${stripped}.tsx`,
-      `${stripped}.mts`,
-      `${stripped}.js`,
-      `${stripped}.jsx`,
-      `${stripped}.mjs`,
-      `${stripped}/index.ts`,
-      `${stripped}/index.tsx`,
-      `${stripped}/index.js`,
-    ];
-    for (const rel of candidates) {
-      if (rel.startsWith('..')) continue;
-      const abs = path.join(repoRoot, rel);
-      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-        return normalizeRelPath(rel);
-      }
-    }
-    return null;
-  }
-
-  if (lang === 'py') {
-    const dir = path.posix.dirname(normalizeRelPath(fromRelPath));
-    const dotPrefix = specifier.match(/^(\.+)(.*)$/);
-    let baseDir = '';
-    let modPart = specifier;
-    if (dotPrefix) {
-      const dots = dotPrefix[1]!.length;
-      modPart = dotPrefix[2] ?? '';
-      let cur = dir;
-      for (let i = 1; i < dots; i++) cur = path.posix.dirname(cur);
-      baseDir = cur === '.' ? '' : cur;
-    }
-    const relMod = modPart.replace(/\./g, '/');
-    const joined = normalizeRelPath(baseDir ? path.posix.join(baseDir, relMod) : relMod);
-    for (const rel of [`${joined}.py`, `${joined}/__init__.py`]) {
-      if (!rel || rel.startsWith('..')) continue;
-      const abs = path.join(repoRoot, rel);
-      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-        return normalizeRelPath(rel);
-      }
-    }
-  }
-  return null;
+  const ctx = resolveCtx ?? buildRepoResolveContext(repoRoot);
+  const res = resolveModuleSpecifier(ctx, fromRelPath, specifier, lang);
+  return res.resolvedRelPath;
 }
 
 export function extractSymbolsFromSource(
@@ -340,7 +301,12 @@ export function extractSymbolsFromSource(
   return { exports, imports: [...new Set(imports)] };
 }
 
-export function indexSingleRepoFile(db: DatabaseSync, repoRoot: string, relPath: string): boolean {
+export function indexSingleRepoFile(
+  db: DatabaseSync,
+  repoRoot: string,
+  relPath: string,
+  resolveCtx?: RepoResolveContext,
+): boolean {
   const norm = normalizeRelPath(relPath);
   const abs = path.join(repoRoot, norm);
   const ext = path.extname(norm).toLowerCase();
@@ -396,7 +362,7 @@ export function indexSingleRepoFile(db: DatabaseSync, repoRoot: string, relPath:
      VALUES (?, ?, ?, ?)`,
   );
   for (const imp of detailedImports) {
-    const target = resolveImportTargetFile(repoRoot, norm, imp.specifier, lang);
+    const target = resolveImportTargetFile(repoRoot, norm, imp.specifier, lang, resolveCtx);
     if (target && target !== norm) {
       insertEdge.run(norm, target, JSON.stringify(imp.symbols), imp.kind);
     }
@@ -418,6 +384,7 @@ export function ensureRepoEdgesPopulated(db: DatabaseSync, repoRoot: string): vo
   }>;
   if (files.length === 0) return;
 
+  const ctx = buildRepoResolveContext(repoRoot);
   const insertEdge = db.prepare(
     `INSERT OR REPLACE INTO repo_edges(from_file, to_file, symbols_json, kind)
      VALUES (?, ?, ?, ?)`,
@@ -429,7 +396,7 @@ export function ensureRepoEdgesPopulated(db: DatabaseSync, repoRoot: string): vo
       const content = fs.readFileSync(abs, 'utf8');
       const detailed = extractDetailedImports(content, f.lang);
       for (const imp of detailed) {
-        const target = resolveImportTargetFile(repoRoot, f.rel_path, imp.specifier, f.lang);
+        const target = resolveImportTargetFile(repoRoot, f.rel_path, imp.specifier, f.lang, ctx);
         if (target && target !== f.rel_path) {
           insertEdge.run(f.rel_path, target, JSON.stringify(imp.symbols), imp.kind);
         }
@@ -446,6 +413,7 @@ export function refreshRepoMap(
   maxFiles = 2000,
 ): { scanned: number; updated: number; removed: number } {
   const discovered = new Set<string>();
+  const resolveCtx = buildRepoResolveContext(repoRoot);
   let scanned = 0;
   let updated = 0;
 
@@ -469,7 +437,7 @@ export function refreshRepoMap(
         const rel = normalizeRelPath(path.relative(repoRoot, abs));
         discovered.add(rel);
         scanned += 1;
-        if (indexSingleRepoFile(db, repoRoot, rel)) {
+        if (indexSingleRepoFile(db, repoRoot, rel, resolveCtx)) {
           updated += 1;
         }
       }

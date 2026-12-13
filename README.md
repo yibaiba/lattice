@@ -1,56 +1,147 @@
 # Lattice
 
-Next-generation, zero-bloat AI coding harness (**CLI + MCP + OpenSpec Living Specs + Unified 4-Client Hooks + AutoDream Memory**).
+> **Next-generation, zero-bloat AI coding harness** — OpenSpec Living Specs, 7-Client Unified Hooks, Anti-Laziness & Diff Mutation Gates, AutoDream Memory, Cross-Model Relay/Arena, and a zero-dependency local War Room UI.
 
-- **Zero native compilation**: Pure TypeScript (ESM, Node `>= 22.13`) powered by built-in `node:sqlite` + FTS5.
-- **Minimal Git footprint**: Only `.lattice/{lattice.yaml, specs/, stream.jsonl}` live in Git (`merge=union` zero-conflict across machines & worktrees). All runtime state, SQLite indexes, and worktrees live in `.lattice/.local/` (`.gitignore`d).
-- **11 MCP Tools & 3 Skills**: Tight schema overhead (`lattice-spec`, `lattice-dev`, `lattice-audit`) for high routing accuracy and stable Prompt Cache across **Claude Code, Gemini CLI, Antigravity (native plugin), Codex CLI, Cursor, OpenCode, and Pi coding agent**.
-- **Built-in Anti-Laziness & Anti-Hallucination**: Real-time `PreToolUse` blocking of truncation placeholders (`// ... existing code`), `test.skip`, `@ts-ignore`, and tautological tests; `<5ms` `PostToolUse` import hallucination probe; SHA-bound deterministic gates; Doom-Loop error fingerprint breaker; and 3-retry Stop circuit breaker.
+[中文文档 (README.zh-CN.md)](./README.zh-CN.md)
+
+---
+
+## Why Lattice?
+
+Most legacy AI coding harnesses (like Trellis) suffer from template sprawl, hundreds of markdown files polluting Git, slow multi-second hooks, blind context dumping, and zero defense against models that write `// ... existing code`, `.skip()` tests, or hallucinated imports.
+
+| Dimension                          | Legacy Harnesses (e.g. Trellis)                         | **Lattice**                                                                                             |
+| :--------------------------------- | :------------------------------------------------------ | :------------------------------------------------------------------------------------------------------ |
+| **Git Footprint**                  | Dozens of prompts, commands, `index.md` merge conflicts | **3 tracked concepts**: `.lattice/{lattice.yaml, specs/, stream.jsonl}` (`merge=union`, zero conflicts) |
+| **Runtime & Storage**              | Python / native SQLite compilation issues               | **Pure TypeScript (Node ≥ 22.13)** + built-in `node:sqlite` WAL & FTS5                                  |
+| **Tool & Skill Surface**           | 10+ slash commands & bloated tool schemas               | **11 orthogonal MCP tools + 3 Skills** (`lattice-spec`, `lattice-dev`, `lattice-audit`)                 |
+| **Anti-Laziness & Anti-Fake-Test** | Prompt reminders easily ignored by LLMs                 | **Deterministic Pre/Post Hooks + Isolated Diff Mutation Probe** (`lt gate --mutate`)                    |
+| **Multi-Client Sync**              | Siloed per IDE / CLI                                    | **7 native clients sharing one memory & task stream**                                                   |
+| **Hook Latency**                   | Multi-second scripts                                    | **Single-file esbuild fast-path** (`~13ms` engine, `~25ms` JS overhead)                                 |
+
+---
+
+## Supported Clients (All Synced via One Shared Brain)
+
+| Client                | Hooks                                                                                                       | MCP / Native Tools                                                            | Skills / Plugin                           |
+| :-------------------- | :---------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------- | :---------------------------------------- |
+| **Claude Code**       | `SessionStart`, `PreToolUse`, `PostToolUse`, `Subagent*`, `PreCompact`, `Stop`                              | `.mcp.json` (11 tools)                                                        | `.claude/skills/lattice-{spec,dev,audit}` |
+| **Antigravity (AGY)** | Strict `protojson` `SessionStart`, `PreToolUse`, `PostToolUse → PreInvocation`, `Stop`                      | Native Plugin `.agents/plugins/lattice/`                                      | Native plugin skills bundle               |
+| **Gemini CLI**        | `SessionStart` (`startup/resume/clear`), `BeforeTool`, `AfterTool`, **`PreCompress`**, `AfterAgent`         | `.gemini/settings.json`                                                       | `.agents/skills/lattice-{spec,dev,audit}` |
+| **Codex CLI**         | `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`                                                         | `.codex/config.toml`                                                          | `.agents/skills/lattice-{spec,dev,audit}` |
+| **Pi Coding Agent**   | Native `.pi/extensions/lattice.ts` (`tool_call`, `tool_result`, `session_before_compact/tree`, `agent_end`) | Native `pi.registerTool` (`lattice_memory/ground/gate/spec`) + `.pi/mcp.json` | `.pi/skills/` + `/lattice-*` TUI commands |
+| **Cursor**            | `beforeShellExecution`, `afterFileEdit`, `stop`                                                             | `.cursor/mcp.json`                                                            | `.agents/skills/lattice-{spec,dev,audit}` |
+| **OpenCode**          | Git `pre-commit` safety net + CLI                                                                           | `opencode.json`                                                               | `.agents/skills/lattice-{spec,dev,audit}` |
+
+---
+
+## Architecture at a Glance
+
+```mermaid
+flowchart LR
+  Spec["1. lattice-spec\nlt map / blast / spec validate\nlt spec ready"] --> Dev["2. lattice-dev\nlt task claim / step\nReal-time Hooks + Vaccines"]
+  Dev --> Gate["3. Deterministic Gate\nAnti-Laziness + Import Probe\nlt gate --mutate + TDD Proof"]
+  Gate --> Audit["4. lattice-audit / Relay\nlt explain / lt relay --to claude\nRBAC Review & Verify (3x Breaker)"]
+  Audit --> Archive["5. Living Specs & Memory\nlt archive (REQ-* Delta Merge)\nAutoDream + Global Brain"]
+```
+
+---
 
 ## Quick Start
 
+### Option A: One-Line Installer (macOS / Linux, Node ≥ 22.13 + pnpm)
+
 ```bash
+curl -fsSL https://raw.githubusercontent.com/yibaiba/lattice/main/install.sh | bash
+```
+
+### Option B: Local Clone & Global Link
+
+```bash
+git clone https://github.com/yibaiba/lattice.git
+cd lattice
 pnpm install
 pnpm build
 pnpm link:global   # registers `lattice` and `lt` globally
 ```
 
-Initialize any repository (non-destructive, auto-detects scripts & workspaces):
+### Initialize Any Repository (Non-Destructive)
+
+`lt init --auto` automatically detects your installed AI clients, package scripts, monorepo workspaces, and inoculates matching stack lessons from `~/.lattice/brain.sqlite`:
 
 ```bash
 cd /path/to/your-repo
-lt init --auto --all --git-hooks --pack ts-esm-strict -u your-name   # wires all 7 clients + optional team rule pack
+lt init --auto --dry-run                             # preview planned changes first
+lt init --auto --git-hooks --pack ts-esm-strict      # auto-detect installed clients + apply rule pack
+# Or wire all 7 clients explicitly:
+lt init --auto --all --git-hooks --pack nestjs-layered -u your-name
 lt doctor
-lt ui   # optional local zero-dependency War Room Control Plane (http://127.0.0.1:4173)
 ```
 
-Preview without modifying files (`--dry-run`) or remove cleanly (`lt uninstall`):
+Cleanly uninstall at any time (restores `AGENTS.md` and strips only Lattice entries):
 
 ```bash
-lt init --auto --all --dry-run
 lt uninstall
 ```
 
-## Core Commands
+---
 
-- `lt spec init|list|show|sync|validate|ready|blast|stale` — OpenSpec Living Specs baseline, RBAC draft sync, anti-laziness/anti-hallucination spec linter, symbol blast radius, and atomic `ready` lock
-- `lt task create|list|ready|show|claim|step|transition` — L0/L1/L2 task lifecycle & sequential micro-steps
-- `lt ground <id>` / `lt gate [id] [--mutate]` — Pre-code grounding, 7-in-1 deterministic gate, optional TDD Red-Green proof, and isolated diff mutation probe against weak/fake tests
-- `lt explain [id]` / `lt replay [id]` / `lt fork <ckpt> --reason "..."` — Intent-level PR review brief, Flight Recorder anomaly replay, and reversible time-travel fork with dead-end pitfall vaccine
-- `lt relay <id> --to claude|codex|gemini|pi` / `lt arena run|pick` — Cross-model headless handoff relay (diagnose/review/verify) and multi-model isolated worktree race
-- `lt submit <id> [--direct-push]` / `lt review` / `lt verify` — RBAC separation, cross-model enforcement & 3-round escalation
-- `lt archive <id>` — Merge OpenSpec `ADDED/MODIFIED/REMOVED` delta into `.lattice/specs/<domain>.md`
-- `lt map [query]` / `lt slice <file#heading|file:line|file#symbol>` / `lt blast <file[#symbol]>` — Incremental symbol Repo Map, targeted slicing & multi-hop Blast Radius impact radar
-- `lt run <cmd...>` / `lt log search|read` — FTS5 log sandbox + multi-language error digest
-- `lt mem set|facts|search|timeline|get|export|recall|note|lesson|graduate|inoculate|compact|stale` — Bi-temporal facts, 3-layer progressive disclosure, `MEMORY.md` export, vaccine-to-hard-rule graduation, stack-matched `~/.lattice/brain.sqlite` auto-inoculation & passive AutoDream
-- `lt pack list|apply <name>` — Reusable declarative Team Rule Packs (`ts-esm-strict`, `nestjs-layered`, `python-pytest`, or custom `.lattice/packs/*.yaml`)
-- `lt wt create|list|clean` / `lt lock acquire|renew|release|list` — Worktree management & atomic TTL leases
-- `lt ckpt` / `lt diff` / `lt rollback <id> --apply` — Invisible `git write-tree` shadow checkpoints (100% reversible)
-- `lt status [--all]` / `lt stats [--all|--by-model]` / `lt doctor` — Single-repo, cross-repo & per-model telemetry radar
-- `lt ui [--port 4173]` — Zero-dependency local War Room Control Plane (`127.0.0.1` + live SSE + 1-click Approve/Reject/Fork/Graduate)
-- `lt mcp` — Start stdio MCP server (`11` tools + `3` resources; zero tool bloat)
+## 3-Minute End-to-End Walkthrough
+
+```bash
+# 1. Inspect real code & multi-hop monorepo blast radius before planning
+lt map auth
+lt blast packages/contracts/src/task.ts#CreateTask
+
+# 2. Bootstrap a baseline Living Spec for an existing module
+lt spec init auth --tracks "src/auth/**" --req "REQ-AUTH-01:Verify signed JWT tokens"
+
+# 3. Draft a grounded L2 change spec, validate against laziness/hallucination, and lock it
+lt task create "Add token rotation" --rigor L2 --domain auth \
+  --goal "Rotate expired refresh tokens atomically" \
+  --allow "src/auth/**" --strict \
+  --step "Add rotateToken helper" --step "Add unit tests" \
+  --ac "AC-1:Rotation tests pass::pnpm test" \
+  --context-common "src/auth/token.ts#verifyToken"
+lt spec validate <taskId>
+lt spec ready <taskId>
+
+# 4. Implement cleanly (hooks guard every edit), run gate + isolated diff mutation probe
+lt task claim <taskId>
+lt task step <taskId> S1
+lt gate <taskId> --mutate
+
+# 5. Generate intent-level PR brief, audit (or cross-model relay), and fold Delta into Living Spec
+lt explain <taskId>
+lt relay <taskId> --to claude --mode review
+lt archive <taskId>
+
+# 6. Open the zero-dependency local War Room Control Plane (http://127.0.0.1:4173)
+lt ui
+```
+
+---
+
+## Core Command Reference
+
+- **OpenSpec Authoring**: `lt spec init|list|show|sync|validate|ready|blast|stale`
+- **Task & DAG Lifecycle**: `lt task create|list|ready|show|claim|step|transition`
+- **Grounding & Impact**: `lt map [query]`, `lt slice <file#symbol|file#heading|file:line>`, `lt blast <file[#symbol]>`
+- **Deterministic Gates**: `lt ground <id>`, `lt gate [id] [--quick|--staged|--mutate]`
+- **Review & Cross-Model**: `lt explain [id]`, `lt submit <id> [--direct-push]`, `lt review`, `lt verify`, `lt relay <id> --to <client>`, `lt arena run|pick`, `lt archive <id>`
+- **FTS5 Log Sandbox**: `lt run <cmd...>`, `lt log search|read`
+- **Unified Memory & Brain**: `lt mem set|facts|search|timeline|get|export|recall|note|lesson|graduate|inoculate|compact|stale`
+- **Worktrees, Leases & Time-Travel**: `lt wt create|list|clean`, `lt lock acquire|renew|release|list`, `lt ckpt`, `lt diff`, `lt replay [id]`, `lt fork <ckpt> --reason "..."`, `lt rollback <ckpt> --apply`
+- **Team Rule Packs**: `lt pack list|apply <ts-esm-strict|nestjs-layered|python-pytest|custom.yaml>`
+- **Observability & Control Plane**: `lt status [--all]`, `lt stats [--all|--by-model]`, `lt doctor`, `lt ui [--port 4173]`, `lt mcp`
+
+---
 
 ## Emergency Bypass & Hook Debugging
 
 - Dry-run any hook rule: `lt hook test pre_tool --client claude --payload '{"tool_name":"Write",...}'`
-- Auditable emergency bypass: `LATTICE_BYPASS=1` or `LATTICE_HOOK_MODE=warn` (recorded in Flight Recorder)
+- Auditable emergency bypass: `LATTICE_BYPASS=1` or `LATTICE_HOOK_MODE=warn` (recorded in Flight Recorder and surfaced in `lt explain`).
+
+## License
+
+MIT

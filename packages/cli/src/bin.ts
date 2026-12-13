@@ -21,6 +21,14 @@ if (process.argv[2] === 'hook' && process.argv[3] && process.argv[3] !== 'test')
     await runHookCliFast(process.argv.slice(3));
   }
 } else {
-  const { runMainCli } = await import('./cli-entry.js');
-  await runMainCli(process.argv);
+  const cliBundledUrl = new URL('./cli-bundle.mjs', import.meta.url);
+  if (fs.existsSync(cliBundledUrl)) {
+    const mod = (await import(cliBundledUrl.href)) as {
+      runMainCli: (argv: string[]) => Promise<void>;
+    };
+    await mod.runMainCli(process.argv);
+  } else {
+    const { runMainCli } = await import('./cli-entry.js');
+    await runMainCli(process.argv);
+  }
 }
