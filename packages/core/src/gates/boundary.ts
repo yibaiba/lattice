@@ -80,10 +80,44 @@ export function checkFileBoundaries(
   return issues;
 }
 
+const SENSITIVE_ASSIGN_RE =
+  /\b(?:api[_-]?key|auth[_-]?token|access[_-]?token|secret[_-]?key|client[_-]?secret|webhook[_-]?secret|private[_-]?key|jwt[_-]?secret|signing[_-]?secret|password|passwd)\b\s*[:=]\s*['"]([A-Za-z0-9+/=._-]{24,160})['"]/i;
+
+const SAFE_PLACEHOLDER_RE =
+  /(?:example|placeholder|changeme|replace[_-]?me|your[_-]?|dummy|fake|sample|test[_-]|mock[_-]|xxxx|000000|123456)/i;
+
+const TEST_OR_EXAMPLE_FILE_RE =
+  /\.example$|(?:^|\/)(?:fixtures?|__tests__|tests?)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+
+export function shannonEntropy(value: string): number {
+  if (!value) return 0;
+  const counts = new Map<string, number>();
+  for (const ch of value) {
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  }
+  let entropy = 0;
+  const len = value.length;
+  for (const cnt of counts.values()) {
+    const p = cnt / len;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+function hasMixedCharClasses(val: string): boolean {
+  let classes = 0;
+  if (/[a-z]/.test(val)) classes += 1;
+  if (/[A-Z]/.test(val)) classes += 1;
+  if (/[0-9]/.test(val)) classes += 1;
+  if (/[^A-Za-z0-9]/.test(val)) classes += 1;
+  return classes >= 2;
+}
+
 export function scanAddedLinesForSecrets(added: AddedDiffLine[]): GateIssue[] {
   const issues: GateIssue[] = [];
   for (const entry of added) {
     if (entry.file.endsWith('.example') || entry.file.includes('fixtures/')) continue;
+    let flagged = false;
     for (const pat of SECRET_PATTERNS) {
       if (pat.re.test(entry.text)) {
         issues.push({
@@ -91,6 +125,26 @@ export function scanAddedLinesForSecrets(added: AddedDiffLine[]): GateIssue[] {
           ruleId: pat.ruleId,
           severity: 'block',
           message: `Potential ${pat.label} detected in ${entry.file}:${entry.line}`,
+          file: entry.file,
+          line: entry.line,
+        });
+        flagged = true;
+      }
+    }
+    if (!flagged && !TEST_OR_EXAMPLE_FILE_RE.test(entry.file)) {
+      const m = entry.text.match(SENSITIVE_ASSIGN_RE);
+      const val = m?.[1];
+      if (
+        val &&
+        !SAFE_PLACEHOLDER_RE.test(val) &&
+        hasMixedCharClasses(val) &&
+        shannonEntropy(val) >= 3.8
+      ) {
+        issues.push({
+          gate: 'secrets',
+          ruleId: 'secret-high-entropy',
+          severity: 'block',
+          message: `High-entropy hardcoded secret detected in ${entry.file}:${entry.line} (entropy ${shannonEntropy(val).toFixed(2)})`,
           file: entry.file,
           line: entry.line,
         });

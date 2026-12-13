@@ -133,7 +133,7 @@ lt ui
 - **Unified Memory & Brain**: `lt mem set|facts|search|timeline|get|export|recall|note|lesson|graduate|inoculate|compact|stale`
 - **Worktrees, Leases & Time-Travel**: `lt wt create|list|clean`, `lt lock acquire|renew|release|list`, `lt ckpt`, `lt diff`, `lt replay [id]`, `lt fork <ckpt> --reason "..."`, `lt rollback <ckpt> --apply`
 - **Team Rule Packs**: `lt pack list|apply <ts-esm-strict|nestjs-layered|python-pytest|custom.yaml>`
-- **Observability & Control Plane**: `lt status [--all]`, `lt stats [--all|--by-model]`, `lt doctor`, `lt ui [--port 4173]`, `lt mcp`
+- **Autopilot & Observability**: `lt next`, `lt status [--all]`, `lt stats [--all|--by-model]`, `lt doctor [--fix]`, `lt ui [--port 4173]`, `lt mcp`
 
 ---
 

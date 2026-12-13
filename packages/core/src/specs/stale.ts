@@ -12,6 +12,7 @@ import {
   type RepoPaths,
 } from '../util/index.js';
 import { nowIso } from '../util/id.js';
+import { getMeta, setMeta } from '../store/db.js';
 
 export interface StaleSpecReport {
   relPath: string;
@@ -43,10 +44,12 @@ export function listLivingSpecFiles(paths: RepoPaths): string[] {
 
 export function indexLivingSpecs(db: DatabaseSync, paths: RepoPaths): number {
   const files = listLivingSpecFiles(paths);
+  const discovered = new Set<string>();
   let indexed = 0;
 
   for (const abs of files) {
     const relPath = normalizeRelPath(path.relative(paths.worktreeRoot, abs));
+    discovered.add(relPath);
     const raw = fs.readFileSync(abs, 'utf8');
     const hash = sha256(raw);
     const existing = db
@@ -77,18 +80,47 @@ export function indexLivingSpecs(db: DatabaseSync, paths: RepoPaths): number {
     indexed += 1;
   }
 
+  // Prune deleted spec files from index
+  const existingRows = db.prepare('SELECT rel_path FROM specs_index').all() as Array<{
+    rel_path: string;
+  }>;
+  for (const r of existingRows) {
+    if (!discovered.has(r.rel_path)) {
+      db.prepare('DELETE FROM specs_index WHERE rel_path = ?').run(r.rel_path);
+      db.prepare('DELETE FROM specs_fts WHERE rel_path = ?').run(r.rel_path);
+      indexed += 1;
+    }
+  }
+
   return indexed;
 }
 
 export function checkStaleSpecs(db: DatabaseSync, paths: RepoPaths): StaleSpecReport[] {
-  indexLivingSpecs(db, paths);
+  const changed = indexLivingSpecs(db, paths);
   const rows = db.prepare('SELECT * FROM specs_index ORDER BY domain').all() as Array<{
     rel_path: string;
     domain: string;
     tracks_json: string;
     verified_at_sha: string | null;
     stale_threshold: number;
+    content_sha: string;
   }>;
+
+  if (rows.length === 0) return [];
+
+  // Ultra-fast HEAD-SHA + spec-content cache: skips git rev-list subprocesses when nothing changed
+  const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
+  const cacheKey = `${headSha}|${rows.map((r) => `${r.rel_path}:${r.content_sha}`).join(',')}`;
+  if (changed === 0 && getMeta(db, 'stale_specs_cache_key') === cacheKey) {
+    const cachedRaw = getMeta(db, 'stale_specs_cache_json');
+    if (cachedRaw) {
+      try {
+        return JSON.parse(cachedRaw) as StaleSpecReport[];
+      } catch {
+        // Fall through to recompute
+      }
+    }
+  }
 
   const reports: StaleSpecReport[] = [];
   for (const row of rows) {
@@ -107,6 +139,9 @@ export function checkStaleSpecs(db: DatabaseSync, paths: RepoPaths): StaleSpecRe
       tracks,
     });
   }
+
+  setMeta(db, 'stale_specs_cache_key', cacheKey);
+  setMeta(db, 'stale_specs_cache_json', JSON.stringify(reports));
   return reports;
 }
 

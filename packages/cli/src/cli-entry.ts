@@ -22,9 +22,11 @@ import {
   compactMemory,
   completeStep,
   computeBlastRadius,
+  computeNextAction,
   createCheckpoint,
   createManagedWorktree,
   createTask,
+  detectStackTags,
   diffSinceCheckpoint,
   ensureSynced,
   finishSessionHandoff,
@@ -62,6 +64,7 @@ import {
   releaseLease,
   renderMemoryDigestMarkdown,
   renewLease,
+  repairRepoDoctor,
   resolveActiveTask,
   resolveRepoPaths,
   rollbackToCheckpoint,
@@ -139,7 +142,46 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .description('Next-gen zero-bloat AI coding harness (CLI + MCP + Unified Hooks + Memory)')
     .version('0.1.0')
     .option('--cwd <dir>', 'Working directory override')
-    .option('--json', 'Output machine-readable JSON', false);
+    .option('--json', 'Output machine-readable JSON', false)
+    .configureHelp({
+      formatHelp(cmd, helper) {
+        if (cmd.parent) {
+          return Object.getPrototypeOf(helper).formatHelp.call(helper, cmd, helper);
+        }
+        return [
+          'Lattice (v0.1.0) — Zero-bloat AI coding harness (7-Client Hooks + 11 MCP Tools + 3 Skills)',
+          '',
+          'Usage: lt [options] <command>   (alias: lattice)',
+          'Global Options:  --cwd <dir>   --json   -V, --version   -h, --help',
+          '',
+          'Daily Essentials (90% of your workflow):',
+          '  init [options]         Auto-detect clients, scripts & inoculate repo',
+          '  next                   Autopilot: show the single highest-priority next action',
+          '  status [--all]         Show repo / cross-repo tasks, locks & stale specs',
+          '  gate [id] [--mutate]   7-in-1 deterministic gate + diff mutation probe',
+          '  explain [id]           Generate intent-level PR review walkthrough',
+          '  ui [--port 4173]       Open zero-dependency local War Room Control Plane',
+          '',
+          'Specs, Tasks & Audit:',
+          '  spec                   init|list|show|sync|validate|ready|blast|stale',
+          '  task                   create|list|ready|show|claim|step|transition',
+          '  submit | review | verify | archive | ground | handoff | finish',
+          '',
+          'Code Intelligence & Memory:',
+          '  map | slice | blast    Symbol Repo Map, slicing & Monorepo Blast Radius',
+          '  run | log              SQLite FTS5 log sandbox & multi-language digest',
+          '  mem                    set|facts|search|timeline|get|export|lesson|graduate|inoculate|compact',
+          '',
+          'Time-Travel, Multi-Model & Maintenance:',
+          '  ckpt | diff | replay | fork | rollback   Invisible Git shadow time-travel',
+          '  relay | arena | wt | lock                Cross-model handoff, race & worktrees',
+          '  pack | doctor [--fix] | stats [--by-model] | upgrade | uninstall | hook | sync | mcp',
+          '',
+          'Run `lt <command> --help` for full options on any command.',
+          '',
+        ].join('\n');
+      },
+    });
 
   const globalJson = () => Boolean(program.opts().json);
   const globalCwd = () => (program.opts().cwd as string | undefined) ?? process.cwd();
@@ -181,13 +223,28 @@ export async function runMainCli(argv: string[]): Promise<void> {
         commandBin: opts.bin as string | undefined,
         packs: opts.pack as string[] | undefined,
       });
+      let packHint = '';
+      if (opts.auto && (!opts.pack || (opts.pack as string[]).length === 0)) {
+        const stacks = detectStackTags(res.repoRoot);
+        const rec = stacks.includes('nestjs')
+          ? 'nestjs-layered'
+          : stacks.includes('typescript') && stacks.includes('esm')
+            ? 'ts-esm-strict'
+            : stacks.includes('python')
+              ? 'python-pytest'
+              : null;
+        if (rec) {
+          packHint = `\nTip: apply recommended team rule pack with \`lt pack apply ${rec}\``;
+        }
+      }
       printOut(
         res,
         globalJson(),
-        `${res.dryRun ? '[DRY RUN] ' : ''}Initialized Lattice at ${res.repoRoot} (${res.actions.length} actions, ${res.indexedFiles} files indexed)\n` +
+        `${res.dryRun ? '[DRY RUN] ' : ''}Initialized Lattice at ${res.repoRoot} (clients: ${targets.join(', ')}; ${res.actions.length} actions, ${res.indexedFiles} files indexed)\n` +
           res.actions
             .map((a) => `  ${a.op.toUpperCase().padEnd(6)} ${a.detail}: ${a.path}`)
-            .join('\n'),
+            .join('\n') +
+          packHint,
       );
     });
 
@@ -1810,11 +1867,59 @@ export async function runMainCli(argv: string[]): Promise<void> {
     });
 
   program
-    .command('doctor')
-    .description('Verify Node runtime, client JSON/TOML configs, worktrees, specs, and escalations')
+    .command('next')
+    .description('Autopilot: deterministically show the single highest-priority next action')
     .action(() => {
-      const { paths, db } = openCtx(globalCwd());
+      const { paths, config, identity, db } = openCtx(globalCwd());
       try {
+        const rec = computeNextAction(db, paths, config, identity.actor);
+        const badge =
+          rec.priority === 'urgent'
+            ? '[URGENT]'
+            : rec.priority === 'action'
+              ? '[NEXT]  '
+              : '[IDLE]  ';
+        printOut(
+          rec,
+          globalJson(),
+          `${badge} ${rec.headline}\n  why: ${rec.reason}\n  run: ${rec.command}` +
+            (rec.secondaryCommands.length > 0
+              ? `\n  alt: ${rec.secondaryCommands.join('  |  ')}`
+              : ''),
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('doctor')
+    .description(
+      'Verify Node runtime, client JSON/TOML configs, worktrees, specs, and escalations (supports --fix)',
+    )
+    .option(
+      '--fix',
+      'Auto-repair missing .gitignore/.gitattributes, stream sync, orphan worktrees & memory',
+      false,
+    )
+    .action((opts) => {
+      const { paths, config, db } = openCtx(globalCwd());
+      try {
+        if (opts.fix) {
+          const rep = repairRepoDoctor(db, paths, config);
+          printOut(
+            rep,
+            globalJson(),
+            (rep.repairs.length > 0
+              ? 'Repairs:\n' + rep.repairs.map((r) => `  FIXED ${r}`).join('\n') + '\n'
+              : 'No repairs needed.\n') +
+              rep.checksAfter
+                .map((c) => `${c.ok ? 'OK  ' : 'FAIL'} ${c.name}: ${c.detail}`)
+                .join('\n'),
+          );
+          if (rep.checksAfter.some((c) => !c.ok)) process.exitCode = 1;
+          return;
+        }
         const checks = runRepoDoctor(db, paths);
         printOut(
           checks,

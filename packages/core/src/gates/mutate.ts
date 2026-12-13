@@ -83,6 +83,16 @@ const MUTATION_RULES: MutationRule[] = [
     apply: (line) => {
       if (line.includes(' && ')) return line.replace(' && ', ' || ');
       if (line.includes(' || ')) return line.replace(' || ', ' && ');
+      if (line.includes(' ?? ')) return line.replace(' ?? ', ' || ');
+      return null;
+    },
+  },
+  {
+    operator: 'guard-negate',
+    apply: (line) => {
+      if (/\bif\s*\(\s*!([A-Za-z0-9_.$()]+)\s*\)/.test(line)) {
+        return line.replace(/\bif\s*\(\s*!([A-Za-z0-9_.$()]+)\s*\)/, 'if ($1)');
+      }
       return null;
     },
   },

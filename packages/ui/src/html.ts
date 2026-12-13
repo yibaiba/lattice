@@ -266,6 +266,45 @@ export function renderWarRoomHtml(): string {
       border: 1px solid var(--border);
       background: var(--panel);
     }
+    .next-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--accent);
+      background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+    }
+    .search-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .search-input {
+      flex: 1;
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+    }
+    .dag-wrap {
+      overflow-x: auto;
+      padding: 6px 0 10px;
+      margin-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .kbd {
+      display: inline-block;
+      padding: 0 5px;
+      font-size: 11px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--muted);
+    }
     dialog {
       background: var(--panel);
       color: var(--text);
@@ -314,17 +353,19 @@ export function renderWarRoomHtml(): string {
 
     <main>
       <div id="toast" class="status-banner hidden" role="status" aria-live="polite"></div>
+      <section id="next-bar" class="next-bar"></section>
       <section class="kpis" id="kpis"></section>
 
       <nav class="tabs" role="tablist" aria-label="War Room views">
-        <button type="button" class="tab-btn" data-tab="tasks" aria-selected="true">Tasks &amp; Audit</button>
-        <button type="button" class="tab-btn" data-tab="specs" aria-selected="false">Specs &amp; Worktrees</button>
-        <button type="button" class="tab-btn" data-tab="memory" aria-selected="false">Memory &amp; Model Radar</button>
+        <button type="button" class="tab-btn" data-tab="tasks" aria-selected="true">Tasks &amp; DAG <span class="kbd">1</span></button>
+        <button type="button" class="tab-btn" data-tab="specs" aria-selected="false">Specs &amp; Worktrees <span class="kbd">2</span></button>
+        <button type="button" class="tab-btn" data-tab="memory" aria-selected="false">Memory &amp; Radar <span class="kbd">3</span></button>
       </nav>
 
       <section id="panel-tasks" class="grid-2">
         <div class="card">
-          <h2>Tasks</h2>
+          <h2>Task DAG &amp; Queue</h2>
+          <div id="dag-box" class="dag-wrap"></div>
           <div id="task-list"></div>
         </div>
         <div class="card">
@@ -346,7 +387,13 @@ export function renderWarRoomHtml(): string {
 
       <section id="panel-memory" class="grid-2 hidden">
         <div class="card">
-          <h2>Model Telemetry Radar</h2>
+          <h2>FTS5 Memory &amp; Spec Search <span class="kbd">/</span></h2>
+          <form class="search-row" id="mem-search-form">
+            <input id="mem-search-input" class="search-input" type="search" placeholder="Search sessions, vaccines, facts, living specs..." aria-label="Search memory" />
+            <button type="submit" class="btn">Search</button>
+          </form>
+          <div id="mem-search-results"></div>
+          <h2 style="margin-top:14px;">Model Telemetry Radar</h2>
           <div id="telemetry-box"></div>
           <h2 style="margin-top:16px;">Vaccine Graduation Queue</h2>
           <div id="grad-box"></div>
@@ -432,9 +479,104 @@ export function renderWarRoomHtml(): string {
       return 'pill pill-warn';
     }
 
+    function renderTaskDagSvg(tasks) {
+      const box = $('dag-box');
+      if (!tasks || tasks.length === 0) {
+        box.replaceChildren();
+        return;
+      }
+      const SVG_NS = 'http://www.w3.org/2000/svg';
+      const svgEl = (tag, attrs = {}) => {
+        const n = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+        return n;
+      };
+      const byId = new Map(tasks.map((t) => [t.id, t]));
+      const depthMemo = new Map();
+      const getDepth = (id, seen = new Set()) => {
+        if (depthMemo.has(id)) return depthMemo.get(id);
+        if (seen.has(id)) return 0;
+        seen.add(id);
+        const t = byId.get(id);
+        const deps = (t?.dependsOn || []).filter((d) => byId.has(d));
+        const d = deps.length === 0 ? 0 : 1 + Math.max(...deps.map((x) => getDepth(x, seen)));
+        depthMemo.set(id, d);
+        return d;
+      };
+      const cols = new Map();
+      for (const t of tasks.slice(0, 14)) {
+        const col = getDepth(t.id);
+        if (!cols.has(col)) cols.set(col, []);
+        cols.get(col).push(t);
+      }
+      const nodeW = 148, nodeH = 42, gapX = 36, gapY = 14, pad = 10;
+      const maxCol = Math.max(...cols.keys(), 0);
+      const maxRows = Math.max(...[...cols.values()].map((a) => a.length), 1);
+      const width = pad * 2 + (maxCol + 1) * nodeW + maxCol * gapX;
+      const height = pad * 2 + maxRows * nodeH + (maxRows - 1) * gapY;
+      const svg = svgEl('svg', { width, height, viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': 'Task dependency graph' });
+      const pos = new Map();
+      for (const [c, list] of cols.entries()) {
+        list.forEach((t, r) => {
+          pos.set(t.id, { x: pad + c * (nodeW + gapX), y: pad + r * (nodeH + gapY) });
+        });
+      }
+      for (const t of tasks.slice(0, 14)) {
+        const to = pos.get(t.id);
+        if (!to) continue;
+        for (const depId of t.dependsOn || []) {
+          const from = pos.get(depId);
+          if (!from) continue;
+          svg.append(svgEl('path', {
+            d: 'M ' + (from.x + nodeW) + ' ' + (from.y + nodeH / 2) + ' C ' + (from.x + nodeW + 18) + ' ' + (from.y + nodeH / 2) + ', ' + (to.x - 18) + ' ' + (to.y + nodeH / 2) + ', ' + to.x + ' ' + (to.y + nodeH / 2),
+            fill: 'none',
+            stroke: 'var(--muted)',
+            'stroke-width': '1.5',
+          }));
+        }
+      }
+      for (const [id, p] of pos.entries()) {
+        const t = byId.get(id);
+        const stroke = ['done', 'merged', 'archived', 'gated', 'merge_ready'].includes(t.status)
+          ? 'var(--ok)'
+          : ['escalated', 'rework'].includes(t.status)
+            ? 'var(--bad)'
+            : 'var(--accent)';
+        const g = svgEl('g', { style: 'cursor:pointer;' });
+        g.addEventListener('click', () => selectTask(id));
+        g.append(svgEl('rect', {
+          x: p.x, y: p.y, width: nodeW, height: nodeH, rx: 8,
+          fill: id === state.selectedTaskId ? 'color-mix(in srgb, var(--accent) 18%, var(--panel))' : 'var(--bg)',
+          stroke,
+          'stroke-width': id === state.selectedTaskId ? '2' : '1.2',
+        }));
+        const lbl = svgEl('text', { x: p.x + 8, y: p.y + 17, fill: 'var(--text)', 'font-size': '11', 'font-weight': '600' });
+        lbl.textContent = (t.title || t.id).slice(0, 18);
+        const sub = svgEl('text', { x: p.x + 8, y: p.y + 33, fill: 'var(--muted)', 'font-size': '10' });
+        sub.textContent = t.rigor + ' · ' + t.status;
+        g.append(lbl, sub);
+        svg.append(g);
+      }
+      box.replaceChildren(svg);
+    }
+
     function renderSnapshot(snap) {
       state.snapshot = snap;
       if (!state.repo) state.repo = snap.activeRepo.repoRoot;
+
+      const nxt = snap.activeRepo.nextAction;
+      if (nxt) {
+        $('next-bar').replaceChildren(
+          el('div', {}, [
+            el('span', { className: pillClass(nxt.priority === 'urgent' ? 'FAIL' : nxt.priority === 'idle' ? 'OK' : 'WARN'), text: nxt.priority.toUpperCase() }),
+            el('strong', { text: nxt.headline }),
+            el('div', { className: 'repo-meta', text: nxt.reason + ' — run: ' + nxt.command }),
+          ]),
+          el('div', { className: 'actions', style: 'margin:0;' }, [
+            ...(nxt.taskId ? [el('button', { type: 'button', className: 'btn btn-primary', text: 'Inspect ' + nxt.taskId, onClick: () => { switchTab('tasks'); selectTask(nxt.taskId); } })] : []),
+          ])
+        );
+      }
 
       const repoList = $('repo-list');
       repoList.replaceChildren(
@@ -475,6 +617,7 @@ export function renderWarRoomHtml(): string {
       );
 
       const tasks = snap.activeRepo.tasks || [];
+      renderTaskDagSvg(tasks);
       const taskList = $('task-list');
       if (tasks.length === 0) {
         taskList.replaceChildren(el('p', { className: 'muted', text: 'No tasks yet. Use lt task create or lattice-spec.' }));
@@ -622,6 +765,20 @@ export function renderWarRoomHtml(): string {
               el('tbody', {}, facts.map((f) => el('tr', {}, [el('td', { text: f.topicKey }), el('td', { text: f.value }), el('td', { text: '@' + f.actor })]))),
             ]),
         el('h3', { text: 'Doctor Checks', style: 'margin:14px 0 6px;font-size:13px;' }),
+        el('div', { className: 'actions' }, [
+          el('button', {
+            type: 'button',
+            className: 'btn',
+            text: 'Run Doctor --fix',
+            onClick: async () => {
+              try {
+                const res = await apiPost('/api/DoctorFix', { repo: state.repo });
+                showToast(res.repairs.length > 0 ? 'Repaired: ' + res.repairs.join('; ') : 'Doctor: everything healthy.');
+                await loadSnapshot();
+              } catch (e) { showToast('Error: ' + e.message); }
+            },
+          }),
+        ]),
         ...doc.map((d) =>
           el('div', { style: 'margin-bottom:4px;' }, [
             el('span', { className: pillClass(d.ok ? 'OK' : 'FAIL'), text: d.ok ? 'OK' : 'FAIL' }),
@@ -734,17 +891,55 @@ export function renderWarRoomHtml(): string {
       state.sse = es;
     }
 
-    for (const btn of document.querySelectorAll('.tab-btn')) {
-      btn.addEventListener('click', () => {
-        state.tab = btn.dataset.tab;
-        for (const b of document.querySelectorAll('.tab-btn')) {
-          b.setAttribute('aria-selected', b.dataset.tab === state.tab ? 'true' : 'false');
-        }
-        $('panel-tasks').classList.toggle('hidden', state.tab !== 'tasks');
-        $('panel-specs').classList.toggle('hidden', state.tab !== 'specs');
-        $('panel-memory').classList.toggle('hidden', state.tab !== 'memory');
-      });
+    function switchTab(tabName) {
+      state.tab = tabName;
+      for (const b of document.querySelectorAll('.tab-btn')) {
+        b.setAttribute('aria-selected', b.dataset.tab === state.tab ? 'true' : 'false');
+      }
+      $('panel-tasks').classList.toggle('hidden', state.tab !== 'tasks');
+      $('panel-specs').classList.toggle('hidden', state.tab !== 'specs');
+      $('panel-memory').classList.toggle('hidden', state.tab !== 'memory');
     }
+
+    for (const btn of document.querySelectorAll('.tab-btn')) {
+      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    }
+
+    $('mem-search-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const q = $('mem-search-input').value.trim();
+      if (!q) { $('mem-search-results').replaceChildren(); return; }
+      try {
+        const res = await apiGet('/api/SearchMemory?repo=' + encodeURIComponent(state.repo) + '&q=' + encodeURIComponent(q));
+        const box = $('mem-search-results');
+        if (!res.hits || res.hits.length === 0) {
+          box.replaceChildren(el('p', { className: 'muted', text: 'No memory matches for "' + q + '".' }));
+          return;
+        }
+        box.replaceChildren(
+          ...res.hits.slice(0, 10).map((h) =>
+            el('div', { className: 'task-item', style: 'cursor:default;' }, [
+              el('span', { className: 'pill', text: h.source }),
+              el('strong', { text: h.title }),
+              el('div', { className: 'repo-meta', text: h.snippet }),
+            ])
+          )
+        );
+      } catch (e) { showToast('Search error: ' + e.message); }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+      if (e.key === '1') switchTab('tasks');
+      else if (e.key === '2') switchTab('specs');
+      else if (e.key === '3') switchTab('memory');
+      else if (e.key === 'r') loadSnapshot().catch((err) => showToast(err.message));
+      else if (e.key === '/') {
+        e.preventDefault();
+        switchTab('memory');
+        $('mem-search-input').focus();
+      }
+    });
 
     $('refresh-btn').addEventListener('click', () => loadSnapshot().catch((e) => showToast(e.message)));
 

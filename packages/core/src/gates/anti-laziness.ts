@@ -69,6 +69,35 @@ const SUPPRESSION_PATTERNS: Array<{ re: RegExp; ruleId: string; label: string }>
 
 const TODO_RE = /(?:\/\/|\/\*|#)\s*(?:TODO|FIXME|XXX)\b/i;
 
+/**
+ * Checks whether a TODO/FIXME marker appears inside a real comment rather than inside
+ * a quoted string literal or RegExp literal (eliminates false positives on docs/tests/parsers).
+ */
+function hasTodoInActualComment(line: string): boolean {
+  if (!TODO_RE.test(line)) return false;
+  let inQuote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    const next = line[i + 1];
+    if (inQuote) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inQuote = ch;
+      continue;
+    }
+    if ((ch === '/' && (next === '/' || next === '*')) || ch === '#') {
+      return TODO_RE.test(line.slice(i));
+    }
+  }
+  return false;
+}
+
 const TAUTOLOGY_PATTERNS: Array<{ re: RegExp; label: string }> = [
   {
     re: /\bexpect\s*\(\s*(true|false|\d+|'[^']*'|"[^"]*")\s*\)\s*\.to(?:Be|Equal|StrictEqual)\s*\(\s*\1\s*\)/,
@@ -187,9 +216,9 @@ export function scanLinesForLaziness(
         }
       }
 
-      // 3. TODO / FIXME (warn during edit, block in gate by default)
+      // 3. TODO / FIXME (warn during edit, block in gate by default; ignores string/regex literals)
       const todoSeverity = opts.mode === 'pre_edit' ? cfg.todoInEdit : cfg.todoInGate;
-      if (todoSeverity !== 'off' && TODO_RE.test(text)) {
+      if (todoSeverity !== 'off' && hasTodoInActualComment(text)) {
         const ruleId = 'no-todo';
         const esc = checkEscape(prev?.text, text, ruleId, allowRules);
         if (esc.escaped) {

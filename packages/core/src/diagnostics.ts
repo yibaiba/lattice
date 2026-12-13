@@ -1,17 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { checkStaleSpecs } from './specs/stale.js';
+import { compactMemory, proposeRuleGraduations } from './memory/index.js';
+import type { LatticeConfig } from './schema/index.js';
+import { checkStaleSpecs, computeChangeSpecHash, getChangeFilePath } from './specs/index.js';
 import { ensureSynced, listAllTasks, openStateDb } from './store/index.js';
 import {
   getCurrentBranch,
+  getHeadSha,
   loadConfig,
   readRegistry,
   resolveRepoPaths,
   type RepoPaths,
 } from './util/index.js';
+import { getNextStep, getReadyTasks, resolveActiveTask } from './workflow/machine.js';
 import { listLeases } from './workspace/lock.js';
-import { listManagedWorktrees } from './workspace/worktree.js';
+import { cleanManagedWorktree, listManagedWorktrees } from './workspace/worktree.js';
 
 export interface RepoStatusSummary {
   repoRoot: string;
@@ -53,6 +57,20 @@ export interface DoctorCheck {
   name: string;
   ok: boolean;
   detail: string;
+}
+
+export interface NextActionRecommendation {
+  priority: 'urgent' | 'action' | 'idle';
+  headline: string;
+  reason: string;
+  command: string;
+  taskId?: string;
+  secondaryCommands: string[];
+}
+
+export interface DoctorRepairResult {
+  repairs: string[];
+  checksAfter: DoctorCheck[];
 }
 
 export function getRepoStatus(db: DatabaseSync, paths: RepoPaths): RepoStatusSummary {
@@ -296,6 +314,248 @@ export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[]
   });
 
   return checks;
+}
+
+/**
+ * Self-healing Doctor (`lt doctor --fix`):
+ * Repairs missing `.lattice/.gitignore` & `.gitattributes`, replays stream.jsonl,
+ * prunes orphaned worktree rows, and compacts memory when bloated.
+ */
+export function repairRepoDoctor(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+): DoctorRepairResult {
+  const repairs: string[] = [];
+
+  if (fs.existsSync(paths.latticeDir)) {
+    const gitignorePath = path.join(paths.latticeDir, '.gitignore');
+    if (!fs.existsSync(gitignorePath)) {
+      fs.writeFileSync(
+        gitignorePath,
+        config.syncMode === 'local' ? '.local/\nstream.jsonl\n' : '.local/\n',
+        'utf8',
+      );
+      repairs.push('Restored missing .lattice/.gitignore');
+    }
+
+    const gitattrPath = path.join(paths.latticeDir, '.gitattributes');
+    if (!fs.existsSync(gitattrPath)) {
+      fs.writeFileSync(gitattrPath, 'stream.jsonl merge=union\n', 'utf8');
+      repairs.push('Restored missing .lattice/.gitattributes (merge=union)');
+    }
+
+    fs.mkdirSync(paths.specsDir, { recursive: true });
+    fs.mkdirSync(paths.changesDir, { recursive: true });
+    fs.mkdirSync(paths.localDir, { recursive: true });
+  }
+
+  if (config.syncMode === 'git' && fs.existsSync(paths.streamPath)) {
+    const synced = ensureSynced(db, paths.streamPath, true);
+    if (synced.replayed > 0) {
+      repairs.push(`Replayed ${synced.replayed} event(s) from stream.jsonl`);
+    }
+  }
+
+  // Prune orphaned worktree rows whose directory no longer exists on disk
+  const orphanWts = listManagedWorktrees(db).filter((w) => !w.exists);
+  for (const wt of orphanWts) {
+    cleanManagedWorktree(db, paths, wt.path, true);
+    repairs.push(`Pruned orphaned worktree record: ${wt.path}`);
+  }
+
+  const comp = compactMemory(db, paths, config);
+  if (comp.supersededSessionsPruned > 0 || comp.zombieLessonsArchived > 0) {
+    repairs.push(
+      `Compacted memory (pruned ${comp.supersededSessionsPruned} superseded sessions, ${comp.zombieLessonsArchived} zombie lessons)`,
+    );
+  }
+
+  return {
+    repairs,
+    checksAfter: runRepoDoctor(db, paths),
+  };
+}
+
+/**
+ * Zero-mental-load autopilot (`lt next`):
+ * Inspects tasks, specs, gates, escalations, vaccines, and staleness to return the single
+ * highest-priority next action with an exact copy-pasteable command.
+ */
+export function computeNextAction(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  actor: string,
+): NextActionRecommendation {
+  if (!fs.existsSync(paths.configPath)) {
+    return {
+      priority: 'action',
+      headline: 'Initialize Lattice in this repository',
+      reason: 'No .lattice/lattice.yaml found yet.',
+      command: 'lt init --auto',
+      secondaryCommands: ['lt init --auto --dry-run', 'lt pack list'],
+    };
+  }
+
+  if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
+  const allTasks = listAllTasks(db);
+
+  // 1. Escalated tasks require human/architect decision first
+  const escalated = allTasks.find((t) => t.status === 'escalated');
+  if (escalated) {
+    return {
+      priority: 'urgent',
+      headline: `Resolve escalated task ${escalated.id}: ${escalated.title}`,
+      reason: `Rejected ${escalated.rejectCount} times; circuit breaker tripped.`,
+      command: `lt explain ${escalated.id}`,
+      taskId: escalated.id,
+      secondaryCommands: [`lt replay ${escalated.id}`, 'lt ui'],
+    };
+  }
+
+  // 2. Active task workflow progression
+  const active = resolveActiveTask(db, paths, actor);
+  if (active) {
+    const changePath = getChangeFilePath(paths, active.id);
+    const diskHash = computeChangeSpecHash(changePath);
+    if (active.specHash && diskHash && diskHash !== active.specHash) {
+      return {
+        priority: 'urgent',
+        headline: `Spec changed on disk for active task ${active.id}`,
+        reason: 'Change spec hash differs from locked specHash; gate will flag spec-tampered.',
+        command: `lt spec sync ${active.id} --role architect`,
+        taskId: active.id,
+        secondaryCommands: [`lt spec show ${active.id}`],
+      };
+    }
+
+    const nextStep = getNextStep(active);
+    if (nextStep) {
+      return {
+        priority: 'action',
+        headline: `Work on ${active.id} step ${nextStep.id}: ${nextStep.title}`,
+        reason: `Active ${active.rigor} task (${active.status}) has incomplete micro-step ${nextStep.id}.`,
+        command: `lt task step ${active.id} ${nextStep.id}`,
+        taskId: active.id,
+        secondaryCommands: [`lt handoff ${active.id}`, `lt gate ${active.id} --quick`],
+      };
+    }
+
+    const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
+    if (active.rigor !== 'L0' && (!active.lastGatePassed || active.lastGateSha !== headSha)) {
+      return {
+        priority: 'action',
+        headline: `Run deterministic gate on ${active.id}`,
+        reason: active.lastGatePassed
+          ? 'HEAD changed since last passing gate; re-verify before submitting.'
+          : 'All steps complete; gate has not passed yet on current HEAD.',
+        command: `lt gate ${active.id} --mutate`,
+        taskId: active.id,
+        secondaryCommands: [`lt gate ${active.id}`, `lt explain ${active.id}`],
+      };
+    }
+
+    return {
+      priority: 'action',
+      headline: `Submit gated task ${active.id}: ${active.title}`,
+      reason: 'All micro-steps completed and gate passed on current HEAD.',
+      command: `lt submit ${active.id}`,
+      taskId: active.id,
+      secondaryCommands: [`lt explain ${active.id}`, `lt submit ${active.id} --direct-push`],
+    };
+  }
+
+  // 3. Tasks awaiting review / verification
+  const awaitingAudit = allTasks.find(
+    (t) => t.status === 'reviewing' || t.status === 'verifying' || t.status === 'audit_pending',
+  );
+  if (awaitingAudit) {
+    const mode = awaitingAudit.status === 'verifying' ? 'verify' : 'review';
+    return {
+      priority: 'action',
+      headline: `${mode === 'verify' ? 'Verify' : 'Review'} task ${awaitingAudit.id}: ${awaitingAudit.title}`,
+      reason: `Task is in '${awaitingAudit.status}' awaiting independent audit.`,
+      command: `lt explain ${awaitingAudit.id}`,
+      taskId: awaitingAudit.id,
+      secondaryCommands: [`lt relay ${awaitingAudit.id} --to claude --mode ${mode}`, 'lt ui'],
+    };
+  }
+
+  // 4. Finished tasks ready to archive & merge OpenSpec Delta
+  const readyToArchive = allTasks.find(
+    (t) => t.status === 'done' || t.status === 'merge_ready' || t.status === 'merged',
+  );
+  if (readyToArchive) {
+    return {
+      priority: 'action',
+      headline: `Archive finished task ${readyToArchive.id} & merge Living Spec`,
+      reason: `Task is '${readyToArchive.status}' and ready to fold Delta into .lattice/specs/.`,
+      command: `lt archive ${readyToArchive.id}`,
+      taskId: readyToArchive.id,
+      secondaryCommands: [`lt explain ${readyToArchive.id}`],
+    };
+  }
+
+  // 5. Draft L2 specs waiting to be validated & locked
+  const draft = allTasks.find((t) => t.status === 'draft');
+  if (draft) {
+    return {
+      priority: 'action',
+      headline: `Validate and lock draft spec ${draft.id}: ${draft.title}`,
+      reason: 'L2 draft must pass anti-laziness validation & grounding before claiming.',
+      command: `lt spec ready ${draft.id}`,
+      taskId: draft.id,
+      secondaryCommands: [`lt spec validate ${draft.id}`, `lt spec show ${draft.id}`],
+    };
+  }
+
+  // 6. Ready tasks waiting to be claimed
+  const ready = getReadyTasks(db)[0];
+  if (ready) {
+    return {
+      priority: 'action',
+      headline: `Claim ready task ${ready.id}: ${ready.title}`,
+      reason: 'All dependencies satisfied; ready for implementation.',
+      command: `lt task claim ${ready.id}`,
+      taskId: ready.id,
+      secondaryCommands: [`lt spec show ${ready.id}`, `lt wt create ${ready.id}`],
+    };
+  }
+
+  // 7. Maintenance nudges (recurring vaccines ready to graduate or stale specs)
+  const grads = proposeRuleGraduations(db, config, { minHits: 3 });
+  if (grads.length > 0) {
+    return {
+      priority: 'action',
+      headline: `Graduate ${grads.length} recurring pitfall vaccine(s) into hard rules`,
+      reason: `High-hit vaccines (${grads
+        .map((g) => g.lesson.id)
+        .slice(0, 2)
+        .join(', ')}) can become zero-token PreToolUse gates.`,
+      command: 'lt mem graduate --apply',
+      secondaryCommands: ['lt mem graduate', 'lt ui'],
+    };
+  }
+
+  const stale = checkStaleSpecs(db, paths).filter((s) => s.stale);
+  if (stale.length > 0) {
+    return {
+      priority: 'action',
+      headline: `Refresh ${stale.length} stale Living Spec(s): ${stale.map((s) => s.domain).join(', ')}`,
+      reason: 'Tracked source directories drifted past staleThresholdCommits.',
+      command: 'lt spec stale',
+      secondaryCommands: [`lt spec stale --verify ${stale[0]!.domain}`],
+    };
+  }
+
+  return {
+    priority: 'idle',
+    headline: 'All clear — ready for your next feature or spec',
+    reason: 'No active, escalated, or blocked tasks.',
+    command: 'lt map',
+    secondaryCommands: ['lt spec list', 'lt ui'],
+  };
 }
 
 export function getAllRegisteredRepoStatuses(): RepoStatusSummary[] {

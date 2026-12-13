@@ -109,6 +109,7 @@ lt ui
 
 ## 常用进阶命令
 
+- **零心智负担副驾驶与自愈**：`lt next`（一眼告诉你当下最该跑哪条命令）、`lt doctor --fix`（自动修复 `.gitignore`/`.gitattributes`、同步事件流与清理孤立 worktree）
 - **黑匣子回放 & 时间旅行分叉**：`lt replay [taskId]` / `lt fork <checkpointId> --reason "换方案避免死循环"`
 - **双模型隔离竞速**：`lt arena run <taskId> --models claude,codex --mutate` → `lt arena pick <taskId> <winner>`
 - **记忆 3 层渐进检索 & 疫苗晋升硬规则**：`lt mem search/timeline/get`、`lt mem set key value`、`lt mem export`、`lt mem graduate --apply`

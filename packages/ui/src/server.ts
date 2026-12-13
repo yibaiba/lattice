@@ -5,6 +5,7 @@ import {
   archiveTask,
   buildTaskExplainBrief,
   buildTaskReplay,
+  computeNextAction,
   ensureSynced,
   forkFromCheckpoint,
   getAllRegisteredRepoStatuses,
@@ -23,8 +24,10 @@ import {
   openStateDb,
   proposeRuleGraduations,
   recordVerdict,
+  repairRepoDoctor,
   resolveRepoPaths,
   runRepoDoctor,
+  searchMemory,
   type Role,
   type VerdictFinding,
 } from '@lattice/core';
@@ -89,6 +92,8 @@ function buildSnapshotForRepo(targetCwd: string) {
     const checkpoints = listCheckpoints(db, undefined, 25);
     const graduationCandidates = proposeRuleGraduations(db, config, { minHits: 3 });
     const doctor = runRepoDoctor(db, paths);
+    const identity = loadLocalIdentity(paths);
+    const nextAction = computeNextAction(db, paths, config, identity.actor);
 
     const registered = getAllRegisteredRepoStatuses();
     const repos = registered.some((r) => r.repoRoot === status.repoRoot)
@@ -110,6 +115,7 @@ function buildSnapshotForRepo(targetCwd: string) {
         checkpoints,
         graduationCandidates,
         doctor,
+        nextAction,
       },
     };
   } finally {
@@ -150,6 +156,21 @@ export async function startWarRoomServer(opts: {
 
       if (req.method === 'GET' && url.pathname === '/api/GetSnapshot') {
         sendJson(res, 200, buildSnapshotForRepo(repoParam));
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/SearchMemory') {
+        const q = (url.searchParams.get('q') ?? '').trim();
+        const paths = resolveRepoPaths(repoParam);
+        const config = loadConfig(paths);
+        const db = openStateDb(paths.stateDbPath);
+        try {
+          if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
+          const hits = q ? searchMemory(db, paths, q, 20) : [];
+          sendJson(res, 200, { query: q, hits });
+        } finally {
+          db.close();
+        }
         return;
       }
 
@@ -296,6 +317,21 @@ export async function startWarRoomServer(opts: {
             minHits: typeof body.minHits === 'number' ? body.minHits : 3,
             actor: identity.actor,
           });
+          sendJson(res, 200, result);
+        } finally {
+          db.close();
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/DoctorFix') {
+        const body = await readJsonBody(req);
+        const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
+        const paths = resolveRepoPaths(targetRepo);
+        const config = loadConfig(paths);
+        const db = openStateDb(paths.stateDbPath);
+        try {
+          const result = repairRepoDoctor(db, paths, config);
           sendJson(res, 200, result);
         } finally {
           db.close();
