@@ -347,10 +347,18 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
       const topicKey = String(p.topicKey ?? '');
       const value = String(p.value ?? '');
       if (!topicKey) return;
+      // Bi-temporal succession (Graphiti-inspired): close prior validity window, open new one
       db.prepare(
-        `INSERT OR REPLACE INTO memory_state(topic_key, value, actor, event_id, updated_at)
-         VALUES (?, ?, ?, ?, ?)`,
+        'UPDATE memory_state_history SET valid_until = ? WHERE topic_key = ? AND valid_until IS NULL',
+      ).run(evt.ts, topicKey);
+      db.prepare(
+        `INSERT INTO memory_state_history(topic_key, value, actor, event_id, valid_from, valid_until)
+         VALUES (?, ?, ?, ?, ?, NULL)`,
       ).run(topicKey, value, evt.actor, evt.eventId, evt.ts);
+      db.prepare(
+        `INSERT OR REPLACE INTO memory_state(topic_key, value, actor, event_id, valid_from, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(topicKey, value, evt.actor, evt.eventId, evt.ts, evt.ts);
       break;
     }
 

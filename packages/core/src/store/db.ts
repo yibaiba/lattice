@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const DDL = `
 PRAGMA journal_mode = WAL;
@@ -117,8 +117,20 @@ CREATE TABLE IF NOT EXISTS memory_state (
   value TEXT NOT NULL,
   actor TEXT NOT NULL,
   event_id TEXT NOT NULL,
+  valid_from TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS memory_state_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  topic_key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  valid_from TEXT NOT NULL,
+  valid_until TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_mem_state_hist_key ON memory_state_history(topic_key, valid_from DESC);
 
 CREATE TABLE IF NOT EXISTS lessons (
   id TEXT PRIMARY KEY,
@@ -265,6 +277,15 @@ export function openStateDb(dbPath: string): DatabaseSync {
     }
   }
   db.exec(DDL);
+  // Migrate v1 DBs cleanly if memory_state lacked valid_from
+  try {
+    const cols = db.prepare('PRAGMA table_info(memory_state)').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'valid_from')) {
+      db.exec("ALTER TABLE memory_state ADD COLUMN valid_from TEXT NOT NULL DEFAULT ''");
+    }
+  } catch {
+    // Ignore if fresh table
+  }
   db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run(
     'schema_version',
     String(SCHEMA_VERSION),

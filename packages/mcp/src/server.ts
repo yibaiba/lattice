@@ -16,13 +16,17 @@ import {
   diffSinceCheckpoint,
   ensureSynced,
   finishSessionHandoff,
+  getMemoryDetail,
+  getMemoryTimeline,
   getReadyTasks,
   getRepoStatus,
+  getStateFactHistory,
   getTaskById,
   listAllTasks,
   listCheckpoints,
   listLeases,
   listManagedWorktrees,
+  listStateFacts,
   loadConfig,
   loadLocalIdentity,
   openStateDb,
@@ -39,6 +43,7 @@ import {
   runDeterministicGate,
   saveLesson,
   saveSessionMemory,
+  saveStateFact,
   searchLogRun,
   searchMemory,
   sliceReference,
@@ -344,10 +349,25 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
   // 5. memory
   server.tool(
     'memory',
-    'Unified memory engine: recall recent breakpoints, FTS5 search, save session/lesson vaccines, compact (AutoDream), or check stale living specs',
+    'Unified memory engine with 3-layer progressive disclosure (search -> timeline -> get), bi-temporal facts (set_fact/facts), vaccines, AutoDream compact, and stale spec check',
     {
-      action: z.enum(['recall', 'search', 'save_session', 'save_lesson', 'compact', 'check_stale']),
+      action: z.enum([
+        'recall',
+        'search',
+        'timeline',
+        'get',
+        'set_fact',
+        'facts',
+        'save_session',
+        'save_lesson',
+        'compact',
+        'check_stale',
+      ]),
       query: z.string().optional(),
+      id: z.string().optional(),
+      anchorId: z.string().optional(),
+      window: z.number().int().positive().optional(),
+      value: z.string().optional(),
       taskId: z.string().optional(),
       topicKey: z.string().optional(),
       summary: z.string().optional(),
@@ -377,6 +397,36 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
             case 'search':
               if (!args.query) throw new Error('query is required');
               return okJson(searchMemory(db, paths, args.query, args.limit ?? 10));
+            case 'timeline':
+              return okJson(
+                getMemoryTimeline(db, {
+                  anchorId: args.anchorId ?? args.id,
+                  taskId: args.taskId,
+                  window: args.window ?? 4,
+                }),
+              );
+            case 'get': {
+              const targetId = args.id ?? args.topicKey;
+              if (!targetId) throw new Error('id is required for action=get');
+              return okJson(getMemoryDetail(db, paths, targetId));
+            }
+            case 'set_fact':
+              if (!args.topicKey || !args.value) {
+                throw new Error('topicKey and value are required for action=set_fact');
+              }
+              return okJson(
+                saveStateFact(db, paths, config, args.topicKey, args.value, identity.actor),
+              );
+            case 'facts':
+              return okJson(
+                args.topicKey
+                  ? {
+                      current:
+                        listStateFacts(db, 50).find((f) => f.topicKey === args.topicKey) ?? null,
+                      history: getStateFactHistory(db, args.topicKey),
+                    }
+                  : listStateFacts(db, args.limit ?? 20),
+              );
             case 'save_session':
               if (!args.summary) throw new Error('summary is required');
               return okJson(

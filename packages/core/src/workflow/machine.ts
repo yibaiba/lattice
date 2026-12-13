@@ -14,6 +14,7 @@ import {
   type VerdictRecord,
 } from '../schema/index.js';
 import { mergeAndArchiveChangeSpec, writeChangeDocument } from '../specs/index.js';
+import { saveLesson } from '../memory/index.js';
 import { appendEvent, getTaskById, listAllTasks } from '../store/index.js';
 import {
   getCurrentBranch,
@@ -465,6 +466,28 @@ export function recordVerdict(
     role: params.role,
     payload: { verdict, nextStatus },
   });
+
+  // Auto-crystallize blocker/major rejection findings into Pitfall Vaccines so all future agents stay immunized
+  if (params.decision === 'reject') {
+    for (const f of findings) {
+      if (f.severity !== 'blocker' && f.severity !== 'major') continue;
+      const targetGlobs = f.file
+        ? [f.file]
+        : task.allowGlobs.length > 0
+          ? task.allowGlobs
+          : ['**/*'];
+      const topicKey = `verdict:${f.rule ?? f.acId ?? f.severity}:${f.file ?? task.domain ?? 'repo'}`;
+      saveLesson(db, paths, config, {
+        actor: params.actor,
+        topicKey,
+        pathGlobs: targetGlobs,
+        trigger: `${params.kind} reject (${f.severity}${f.rule ? ` ${f.rule}` : ''})`,
+        rule: f.message,
+        fixPattern: f.acId ? `Satisfy ${f.acId}` : '',
+        scope: 'repo',
+      });
+    }
+  }
 
   return { task: getTaskById(db, task.id)!, verdict, escalated };
 }

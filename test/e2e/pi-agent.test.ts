@@ -149,6 +149,8 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
     expect([...commands.keys()].sort()).toEqual([
       'lattice-gate',
       'lattice-handoff',
+      'lattice-mem',
+      'lattice-remember',
       'lattice-status',
     ]);
 
@@ -223,9 +225,17 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
     listeners.get('session_before_compact')!({}, mockCtx);
     expect(notifications.some((n) => n.message.includes('PreCompact'))).toBe(true);
 
-    // 6. TUI slash command `/lattice-status` runs real CLI status
+    // 6. TUI slash commands `/lattice-status`, `/lattice-remember`, `/lattice-mem` run real CLI
     commands.get('lattice-status')!('', mockCtx);
     expect(notifications.some((n) => n.message.includes('active=1'))).toBe(true);
+
+    commands.get('lattice-remember')!('orm=Drizzle only', mockCtx);
+    expect(notifications.some((n) => n.message.includes('Pinned fact orm = Drizzle only'))).toBe(
+      true,
+    );
+
+    commands.get('lattice-mem')!('Drizzle', mockCtx);
+    expect(notifications.some((n) => n.message.includes('Drizzle only'))).toBe(true);
 
     // 7. Uninstall cleans up all `.pi/` managed artifacts without deleting `.pi/mcp.json` user fields
     uninstallProject(repo);

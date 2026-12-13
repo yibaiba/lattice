@@ -228,6 +228,32 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
         ctx?.ui?.notify?.(res.output || 'No active task', res.ok ? 'info' : 'warning');
       },
     });
+    pi.registerCommand('lattice-mem', {
+      description: 'Search Lattice FTS5 memory (sessions, vaccines, facts, specs)',
+      handler: (args, ctx) => {
+        const q = args.trim();
+        const cliArgs = q ? ['mem', 'search', q] : ['mem', 'facts'];
+        const res = runLatticeCli(cliArgs, ctx?.cwd ?? process.cwd());
+        ctx?.ui?.notify?.(res.output || 'No memory matches', res.ok ? 'info' : 'warning');
+      },
+    });
+    pi.registerCommand('lattice-remember', {
+      description: 'Save a pinned fact (key=value) or session note into Lattice memory',
+      handler: (args, ctx) => {
+        const raw = args.trim();
+        if (!raw) {
+          ctx?.ui?.notify?.('Usage: /lattice-remember key=value  OR  /lattice-remember <note>', 'warning');
+          return;
+        }
+        const eqIdx = raw.indexOf('=');
+        const cliArgs =
+          eqIdx > 0 && !raw.slice(0, eqIdx).includes(' ')
+            ? ['mem', 'set', raw.slice(0, eqIdx).trim(), raw.slice(eqIdx + 1).trim()]
+            : ['mem', 'note', raw];
+        const res = runLatticeCli(cliArgs, ctx?.cwd ?? process.cwd());
+        ctx?.ui?.notify?.(res.output || 'Saved memory', res.ok ? 'info' : 'error');
+      },
+    });
   }
 }
 `;

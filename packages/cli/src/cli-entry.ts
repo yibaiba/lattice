@@ -22,14 +22,18 @@ import {
   finishSessionHandoff,
   getAllRegisteredRepoStats,
   getAllRegisteredRepoStatuses,
+  getMemoryDetail,
+  getMemoryTimeline,
   getReadyTasks,
   getRepoStats,
   getRepoStatus,
+  getStateFactHistory,
   getTaskById,
   listAllTasks,
   listCheckpoints,
   listLeases,
   listManagedWorktrees,
+  listStateFacts,
   loadConfig,
   loadLocalIdentity,
   markSpecVerified,
@@ -49,6 +53,7 @@ import {
   runRepoDoctor,
   saveLesson,
   saveSessionMemory,
+  saveStateFact,
   searchLogRun,
   searchMemory,
   sliceReference,
@@ -657,6 +662,104 @@ export async function runMainCli(argv: string[]): Promise<void> {
           scope: opts.global ? 'global' : 'repo',
         });
         printOut(l, globalJson(), `Recorded ${l.scope} pitfall vaccine ${l.id}`);
+      } finally {
+        db.close();
+      }
+    });
+
+  memCmd
+    .command('set <key> <value...>')
+    .description('Pin or update a bi-temporal project fact (supersedes old value, keeps history)')
+    .action((key: string, valueParts: string[]) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const fact = saveStateFact(db, paths, config, key, valueParts.join(' '), identity.actor);
+        printOut(fact, globalJson(), `Pinned fact ${fact.topicKey} = ${fact.value}`);
+      } finally {
+        db.close();
+      }
+    });
+
+  memCmd
+    .command('facts [key]')
+    .description(
+      'List current pinned project facts, or show bi-temporal history for a specific key',
+    )
+    .action((key?: string) => {
+      const { db } = openCtx(globalCwd());
+      try {
+        if (key) {
+          const history = getStateFactHistory(db, key);
+          printOut(
+            history,
+            globalJson(),
+            history.length === 0
+              ? `No fact history for '${key}'.`
+              : history
+                  .map(
+                    (h) =>
+                      `${h.validUntil ? '[SUPERSEDED]' : '[CURRENT]   '} ${h.topicKey}=${h.value} (${h.validFrom}${h.validUntil ? ` -> ${h.validUntil}` : ''})`,
+                  )
+                  .join('\n'),
+          );
+          return;
+        }
+        const facts = listStateFacts(db, 30);
+        printOut(
+          facts,
+          globalJson(),
+          facts.length === 0
+            ? 'No pinned facts.'
+            : facts.map((f) => `${f.topicKey} = ${f.value} (@${f.actor})`).join('\n'),
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  memCmd
+    .command('timeline [anchorId]')
+    .description(
+      'Progressive disclosure Layer 2: chronological window around a memory/event/task ID',
+    )
+    .option('--task <taskId>', 'Scope timeline to a task')
+    .option('--window <n>', 'Events before/after anchor', '4')
+    .action((anchorId: string | undefined, opts) => {
+      const { db } = openCtx(globalCwd());
+      try {
+        const entries = getMemoryTimeline(db, {
+          anchorId,
+          taskId: opts.task as string | undefined,
+          window: Number.parseInt(opts.window as string, 10),
+        });
+        printOut(
+          entries,
+          globalJson(),
+          entries.length === 0
+            ? 'No timeline entries.'
+            : entries
+                .map(
+                  (e) =>
+                    `${e.isAnchor ? '>>>' : '   '} ${e.ts} [${e.type}] ${e.summary} (${e.eventId})`,
+                )
+                .join('\n'),
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  memCmd
+    .command('get <id>')
+    .description(
+      'Progressive disclosure Layer 3: fetch full details for a session/lesson/event/fact/spec ID',
+    )
+    .action((id: string) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const detail = getMemoryDetail(db, paths, id);
+        if (!detail) throw new Error(`Memory item not found: ${id}`);
+        printOut(detail, globalJson());
       } finally {
         db.close();
       }

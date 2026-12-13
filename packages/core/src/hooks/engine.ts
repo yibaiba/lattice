@@ -9,7 +9,13 @@ import {
   scanLinesForLaziness,
 } from '../gates/index.js';
 import { probeFileImports } from '../gates/import-probe.js';
-import { matchVaccines, recallRecentSessions, saveSessionMemory } from '../memory/index.js';
+import {
+  listStateFacts,
+  matchVaccines,
+  maybeRunAutoDream,
+  recallRecentSessions,
+  saveSessionMemory,
+} from '../memory/index.js';
 import { checkStaleSpecs, getRoleContextRefs } from '../specs/index.js';
 import { ensureSynced } from '../store/index.js';
 import {
@@ -20,6 +26,7 @@ import {
   normalizeErrorFingerprint,
   normalizeRelPath,
   nowIso,
+  shortHash,
   type RepoPaths,
 } from '../util/index.js';
 import { getNextStep, resolveActiveTask } from '../workflow/index.js';
@@ -224,6 +231,14 @@ function handleSessionStart(
   t0: number,
 ): HookDecision {
   const branch = paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : '';
+
+  // Passive zero-token AutoDream consolidation when threshold reached
+  try {
+    maybeRunAutoDream(db, paths, config);
+  } catch {
+    // Non-fatal
+  }
+
   const lines: string[] = ['[Lattice Session Context]'];
 
   if (task) {
@@ -246,6 +261,12 @@ function handleSessionStart(
     lines.push(
       `Repo: ${path.basename(paths.mainRepoRoot)} | Branch: ${branch || 'n/a'} | No active task`,
     );
+  }
+
+  // Inject pinned semantic project facts (bi-temporal current truth)
+  const facts = listStateFacts(db, 5);
+  if (facts.length > 0) {
+    lines.push(`Facts: ${facts.map((f) => `${f.topicKey}=${f.value}`).join(' | ')}`);
   }
 
   // Recall latest 1 relevant non-superseded session breakpoint
@@ -679,8 +700,37 @@ function handleStop(
   input: NormalizedHookInput,
   t0: number,
 ): HookDecision {
-  // Zero-harassment principle: if no task is actively claimed/in_progress, allow immediately!
+  // Zero-harassment on idle / L0 sessions: never block, but silently capture a 1-line
+  // session breakpoint when real project files were edited (ignoring harness/IDE scaffolding)
   if (!task || task.rigor === 'L0') {
+    if (paths.isGitRepo) {
+      const clean = isWorkingTreeClean(paths.worktreeRoot);
+      const dirtyCode = clean.dirtyFiles.filter(
+        (f) =>
+          !/^(?:\.lattice|\.claude|\.agents|\.codex|\.cursor|\.gemini|\.pi)(?:\/|$)/.test(f) &&
+          f !== '.mcp.json' &&
+          f !== 'opencode.json' &&
+          f !== 'AGENTS.md',
+      );
+      if (dirtyCode.length > 0) {
+        const branch = getCurrentBranch(paths.worktreeRoot);
+        const headSha = getHeadSha(paths.worktreeRoot);
+        const sig = shortHash(`${branch}:${headSha}:${dirtyCode.join(',')}`);
+        const key = `l0_autosave:${branch}`;
+        const prev = getCounter(db, key);
+        if (prev.text !== sig) {
+          setCounter(db, key, prev.count + 1, sig);
+          saveSessionMemory(db, paths, config, {
+            actor: identity.actor,
+            branch,
+            taskId: task?.id,
+            topicKey: `l0:${branch}`,
+            summary: `Edited ${dirtyCode.slice(0, 5).join(', ')}${dirtyCode.length > 5 ? ` (+${dirtyCode.length - 5} more)` : ''} on ${branch}`,
+            nextStep: 'Review diff and commit changes',
+          });
+        }
+      }
+    }
     return { decision: 'allow', latencyMs: performance.now() - t0 };
   }
   if (task.status !== 'in_progress' && task.status !== 'rework' && task.status !== 'claimed') {

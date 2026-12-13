@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { type LatticeConfig, type LessonRecord, type SessionMemory } from '../schema/index.js';
 import { checkStaleSpecs, indexLivingSpecs } from '../specs/index.js';
-import { appendEvent, setMeta } from '../store/index.js';
+import { appendEvent, getMeta, setMeta } from '../store/index.js';
 import {
   appendGlobalLesson,
   getCurrentBranch,
@@ -55,6 +55,15 @@ export function saveSessionMemory(
   return session;
 }
 
+export interface StateFact {
+  topicKey: string;
+  value: string;
+  actor: string;
+  validFrom: string;
+  validUntil?: string | null;
+  updatedAt?: string;
+}
+
 export function saveStateFact(
   db: DatabaseSync,
   paths: RepoPaths,
@@ -62,13 +71,52 @@ export function saveStateFact(
   topicKey: string,
   value: string,
   actor: string,
-): void {
-  appendEvent(db, paths.streamPath, config.syncMode, {
+): StateFact {
+  const evt = appendEvent(db, paths.streamPath, config.syncMode, {
     type: 'memory.state',
     actor,
     role: 'implementer',
-    payload: { topicKey, value },
+    payload: { topicKey: topicKey.trim(), value: value.trim() },
   });
+  return {
+    topicKey: topicKey.trim(),
+    value: value.trim(),
+    actor,
+    validFrom: evt.ts,
+    validUntil: null,
+    updatedAt: evt.ts,
+  };
+}
+
+export function listStateFacts(db: DatabaseSync, limit = 20): StateFact[] {
+  const rows = db
+    .prepare(
+      'SELECT topic_key, value, actor, valid_from, updated_at FROM memory_state ORDER BY updated_at DESC LIMIT ?',
+    )
+    .all(limit) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    topicKey: String(r.topic_key),
+    value: String(r.value),
+    actor: String(r.actor),
+    validFrom: String(r.valid_from || r.updated_at),
+    validUntil: null,
+    updatedAt: String(r.updated_at),
+  }));
+}
+
+export function getStateFactHistory(db: DatabaseSync, topicKey: string): StateFact[] {
+  const rows = db
+    .prepare(
+      'SELECT topic_key, value, actor, valid_from, valid_until FROM memory_state_history WHERE topic_key = ? ORDER BY valid_from DESC',
+    )
+    .all(topicKey) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    topicKey: String(r.topic_key),
+    value: String(r.value),
+    actor: String(r.actor),
+    validFrom: String(r.valid_from),
+    validUntil: r.valid_until ? String(r.valid_until) : null,
+  }));
 }
 
 export interface SaveLessonInput {
@@ -157,6 +205,17 @@ export function recallRecentSessions(
   return queryWith('1 = 1', []);
 }
 
+function computeDecayScore(hitCount: number, isoTs: string, isExactFingerprint: boolean): number {
+  const tsMs = Date.parse(isoTs);
+  const ageDays = Number.isFinite(tsMs)
+    ? Math.max(0, (Date.now() - tsMs) / (1000 * 60 * 60 * 24))
+    : 0;
+  // Ebbinghaus-inspired reinforcement + 30-day recency decay
+  const reinforcement = 1 + Math.log2(1 + Math.max(0, hitCount));
+  const recency = Math.exp(-ageDays / 30);
+  return reinforcement * recency + (isExactFingerprint ? 10 : 0);
+}
+
 export function matchVaccines(
   db: DatabaseSync,
   paths: RepoPaths,
@@ -164,11 +223,9 @@ export function matchVaccines(
   query: { relPath?: string; errorFingerprint?: string; maxItems?: number; maxBytes?: number },
   recordHit = true,
 ): LessonRecord[] {
-  const rows = db
-    .prepare(
-      'SELECT * FROM lessons WHERE superseded_by IS NULL ORDER BY hit_count DESC, created_at DESC',
-    )
-    .all() as Array<Record<string, unknown>>;
+  const rows = db.prepare('SELECT * FROM lessons WHERE superseded_by IS NULL').all() as Array<
+    Record<string, unknown>
+  >;
 
   const repoLessons: LessonRecord[] = rows.map((r) => ({
     id: String(r.id),
@@ -185,20 +242,28 @@ export function matchVaccines(
   }));
 
   const combined = [...repoLessons, ...readGlobalLessons()];
-  const matched: LessonRecord[] = [];
-  const maxItems = query.maxItems ?? 2;
-  const maxBytes = query.maxBytes ?? config.budget.maxVaccineInjectBytes;
-  let usedBytes = 0;
+  const scored: Array<{ lesson: LessonRecord; score: number }> = [];
 
   for (const l of combined) {
-    if (matched.length >= maxItems) break;
     const fpHit =
       Boolean(query.errorFingerprint) &&
       Boolean(l.errorFingerprint) &&
       l.errorFingerprint === query.errorFingerprint;
     const pathHit = Boolean(query.relPath) && matchGlobList(query.relPath!, l.pathGlobs);
     if (!fpHit && !pathHit) continue;
+    const score = computeDecayScore(l.hitCount, l.lastHitAt ?? l.createdAt, fpHit);
+    scored.push({ lesson: l, score });
+  }
 
+  scored.sort((a, b) => b.score - a.score);
+
+  const matched: LessonRecord[] = [];
+  const maxItems = query.maxItems ?? 2;
+  const maxBytes = query.maxBytes ?? config.budget.maxVaccineInjectBytes;
+  let usedBytes = 0;
+
+  for (const { lesson: l } of scored) {
+    if (matched.length >= maxItems) break;
     const lineBytes = Buffer.byteLength(`${l.rule} ${l.fixPattern}`, 'utf8');
     if (usedBytes + lineBytes > maxBytes && matched.length > 0) break;
     usedBytes += lineBytes;
@@ -326,6 +391,221 @@ export function searchMemory(
   }
 
   return hits.slice(0, limit);
+}
+
+export interface TimelineEntry {
+  eventId: string;
+  ts: string;
+  type: string;
+  taskId: string | null;
+  actor: string;
+  summary: string;
+  isAnchor: boolean;
+}
+
+/**
+ * Layer 2 of Progressive Disclosure (Search -> Timeline -> Get, inspired by claude-mem):
+ * Shows chronological context around an anchor event/session/lesson/task so the agent sees causality
+ * without reading full raw transcripts.
+ */
+export function getMemoryTimeline(
+  db: DatabaseSync,
+  opts: { anchorId?: string; taskId?: string; window?: number } = {},
+): TimelineEntry[] {
+  const win = Math.max(1, Math.min(20, opts.window ?? 4));
+  const allRows = (
+    opts.taskId
+      ? db
+          .prepare('SELECT * FROM events WHERE task_id = ? ORDER BY ts ASC, event_id ASC')
+          .all(opts.taskId)
+      : db.prepare('SELECT * FROM events ORDER BY ts ASC, event_id ASC').all()
+  ) as Array<Record<string, unknown>>;
+
+  if (allRows.length === 0) return [];
+
+  let anchorIdx = allRows.length - 1;
+  if (opts.anchorId) {
+    const found = allRows.findIndex((r) => {
+      if (String(r.event_id) === opts.anchorId) return true;
+      const payloadStr = String(r.payload_json ?? '');
+      return payloadStr.includes(`"${opts.anchorId}"`);
+    });
+    if (found >= 0) anchorIdx = found;
+  }
+
+  const start = Math.max(0, anchorIdx - win);
+  const end = Math.min(allRows.length, anchorIdx + win + 1);
+  return allRows.slice(start, end).map((r, offset) => {
+    const type = String(r.type);
+    let summary = type;
+    try {
+      const p = JSON.parse(String(r.payload_json ?? '{}')) as Record<string, unknown>;
+      if (type === 'memory.session' && p.session && typeof p.session === 'object') {
+        summary = String((p.session as { summary?: string }).summary ?? type);
+      } else if (type === 'memory.lesson' && p.lesson && typeof p.lesson === 'object') {
+        summary = String((p.lesson as { rule?: string }).rule ?? type);
+      } else if (type === 'memory.state') {
+        summary = `${String(p.topicKey ?? '')} = ${String(p.value ?? '')}`;
+      } else if (type === 'task.created') {
+        summary = `Created ${String(p.title ?? '')}`;
+      } else if (type === 'task.verdict' && p.verdict && typeof p.verdict === 'object') {
+        const v = p.verdict as { kind?: string; decision?: string; summary?: string };
+        summary = `${v.kind ?? 'verdict'} ${v.decision ?? ''}${v.summary ? `: ${v.summary}` : ''}`;
+      } else if (type === 'task.gated' && p.report && typeof p.report === 'object') {
+        const rep = p.report as { passed?: boolean; issues?: unknown[] };
+        summary = `gate ${rep.passed ? 'PASS' : 'FAIL'} (${Array.isArray(rep.issues) ? rep.issues.length : 0} issues)`;
+      }
+    } catch {
+      // keep type
+    }
+    return {
+      eventId: String(r.event_id),
+      ts: String(r.ts),
+      type,
+      taskId: r.task_id ? String(r.task_id) : null,
+      actor: String(r.actor),
+      summary: summary.slice(0, 140),
+      isAnchor: start + offset === anchorIdx,
+    };
+  });
+}
+
+/**
+ * Layer 3 of Progressive Disclosure (Search -> Timeline -> Get):
+ * Fetches complete structured observation details ONLY for the explicitly chosen ID.
+ */
+export function getMemoryDetail(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  id: string,
+): Record<string, unknown> | null {
+  if (id.startsWith('ses-')) {
+    const r = db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as
+      Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      source: 'session',
+      id: String(r.id),
+      actor: String(r.actor),
+      branch: String(r.branch),
+      taskId: r.task_id ? String(r.task_id) : null,
+      topicKey: r.topic_key ? String(r.topic_key) : null,
+      summary: String(r.summary),
+      decisions: JSON.parse(String(r.decisions_json ?? '[]')),
+      openLoops: JSON.parse(String(r.open_loops_json ?? '[]')),
+      nextStep: String(r.next_step ?? ''),
+      createdAt: String(r.created_at),
+      supersededBy: r.superseded_by ? String(r.superseded_by) : null,
+    };
+  }
+
+  if (id.startsWith('lsn-')) {
+    const r = db.prepare('SELECT * FROM lessons WHERE id = ?').get(id) as
+      Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      source: 'lesson',
+      id: String(r.id),
+      topicKey: r.topic_key ? String(r.topic_key) : null,
+      pathGlobs: JSON.parse(String(r.path_globs_json ?? '[]')),
+      errorFingerprint: r.error_fingerprint ? String(r.error_fingerprint) : null,
+      trigger: String(r.trigger_text),
+      rule: String(r.rule_text),
+      fixPattern: String(r.fix_pattern ?? ''),
+      hitCount: Number(r.hit_count ?? 0),
+      lastHitAt: r.last_hit_at ? String(r.last_hit_at) : null,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  if (id.startsWith('evt_')) {
+    const r = db.prepare('SELECT * FROM events WHERE event_id = ?').get(id) as
+      Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      source: 'event',
+      eventId: String(r.event_id),
+      ts: String(r.ts),
+      type: String(r.type),
+      taskId: r.task_id ? String(r.task_id) : null,
+      actor: String(r.actor),
+      payload: JSON.parse(String(r.payload_json ?? '{}')),
+    };
+  }
+
+  // Try state fact (with bi-temporal history!)
+  const factKey = id.startsWith('state:') ? id.slice(6) : id;
+  const factRow = db.prepare('SELECT * FROM memory_state WHERE topic_key = ?').get(factKey) as
+    Record<string, unknown> | undefined;
+  if (factRow) {
+    return {
+      source: 'state',
+      topicKey: String(factRow.topic_key),
+      value: String(factRow.value),
+      actor: String(factRow.actor),
+      validFrom: String(factRow.valid_from || factRow.updated_at),
+      history: getStateFactHistory(db, factKey),
+    };
+  }
+
+  // Try living spec file
+  const specRel = id.startsWith('spec:') ? id.slice(5) : id;
+  const abs = path.resolve(paths.worktreeRoot, specRel);
+  if (
+    abs.startsWith(path.resolve(paths.worktreeRoot)) &&
+    fs.existsSync(abs) &&
+    fs.statSync(abs).isFile()
+  ) {
+    return {
+      source: 'spec',
+      relPath: specRel,
+      content: fs.readFileSync(abs, 'utf8'),
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Passive zero-token AutoDream trigger (inspired by Claude Code AutoDream):
+ * Automatically runs `compactMemory` during SessionStart when >=5 new sessions
+ * or >200 stream lines accumulated since last consolidation.
+ */
+export function maybeRunAutoDream(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  opts: { minNewSessions?: number; minStreamLines?: number } = {},
+): CompactMemoryReport | null {
+  const minSessions = opts.minNewSessions ?? 5;
+  const minLines = opts.minStreamLines ?? 200;
+
+  const totalSessionsRow = db.prepare('SELECT COUNT(*) AS cnt FROM sessions').get() as {
+    cnt: number;
+  };
+  const lastSessions = Number.parseInt(getMeta(db, 'last_dream_sessions') ?? '0', 10);
+  const newSessions = Math.max(0, totalSessionsRow.cnt - lastSessions);
+
+  let streamLines = 0;
+  if (config.syncMode === 'git' && fs.existsSync(paths.streamPath)) {
+    const size = fs.statSync(paths.streamPath).size;
+    if (size > minLines * 100) {
+      streamLines = fs
+        .readFileSync(paths.streamPath, 'utf8')
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0).length;
+    }
+  }
+
+  if (newSessions < minSessions && streamLines < minLines) {
+    return null;
+  }
+
+  const report = compactMemory(db, paths, config);
+  const afterRow = db.prepare('SELECT COUNT(*) AS cnt FROM sessions').get() as { cnt: number };
+  setMeta(db, 'last_dream_at', nowIso());
+  setMeta(db, 'last_dream_sessions', String(afterRow.cnt));
+  return report;
 }
 
 export interface CompactMemoryReport {

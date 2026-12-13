@@ -23,7 +23,7 @@ Follow this disciplined loop for any feature, refactor, or bugfix:
 
 1. **Ground First (Zero Hallucination)**
    - Run \`ground(action="map")\` or \`lt map\` to inspect real paths and exported symbols before writing specs or code.
-   - Recall relevant history via \`memory(action="recall")\` or \`memory(action="search")\`.
+   - Recall relevant history via 3-layer progressive disclosure: \`memory(action="search")\` → \`memory(action="timeline")\` → \`memory(action="get")\`, and pin durable project truths with \`memory(action="set_fact")\`.
 2. **Right-Size Rigor (No Over-Ceremony)**
    - **L0 Quick**: tiny hotfix; skip spec creation, still run \`gate(action="run")\`.
    - **L1 Change** (default): create change spec with \`allow/deny\` globs, atomic \`steps\`, and runnable \`acs\`; claim via \`task(action="claim")\`.
