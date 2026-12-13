@@ -35,12 +35,34 @@ fi
 echo "Installing & building standalone bundles..."
 (cd "$INSTALL_DIR" && pnpm install --frozen-lockfile && pnpm build)
 
-ln -sf "$INSTALL_DIR/packages/cli/dist/bin.js" "$BIN_DIR/lattice"
-ln -sf "$INSTALL_DIR/packages/cli/dist/bin.js" "$BIN_DIR/lt"
+TARGET_BIN="$INSTALL_DIR/packages/cli/dist/bin.js"
+ln -sf "$TARGET_BIN" "$BIN_DIR/lattice"
+
+# Only link shorthand `lt` if no external non-Lattice `lt` exists on PATH or BIN_DIR
+EXISTING_LT=""
+if [ -e "$BIN_DIR/lt" ] || [ -L "$BIN_DIR/lt" ]; then
+  REAL_LT="$(node -p "try{require('fs').realpathSync(process.argv[1])}catch{''}" "$BIN_DIR/lt")"
+  if [ "$REAL_LT" != "$TARGET_BIN" ]; then
+    EXISTING_LT="$BIN_DIR/lt"
+  fi
+elif command -v lt >/dev/null 2>&1; then
+  CANDIDATE_LT="$(command -v lt)"
+  REAL_LT="$(node -p "try{require('fs').realpathSync(process.argv[1])}catch{''}" "$CANDIDATE_LT")"
+  if [ "$REAL_LT" != "$TARGET_BIN" ]; then
+    EXISTING_LT="$CANDIDATE_LT"
+  fi
+fi
 
 echo ""
-echo "Installed Lattice CLI to $BIN_DIR/{lattice,lt}"
+if [ -n "$EXISTING_LT" ] && [ "${LATTICE_FORCE_LT:-0}" != "1" ]; then
+  echo "Installed Lattice CLI to $BIN_DIR/lattice"
+  echo "Skipped shorthand 'lt' to avoid colliding with existing binary at $EXISTING_LT (use 'lattice' or set LATTICE_FORCE_LT=1)."
+else
+  ln -sf "$TARGET_BIN" "$BIN_DIR/lt"
+  echo "Installed Lattice CLI to $BIN_DIR/{lattice,lt}"
+fi
+
 if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
   echo "Add to your shell profile: export PATH=\"$BIN_DIR:\$PATH\""
 fi
-"$BIN_DIR/lt" --version
+"$BIN_DIR/lattice" --version

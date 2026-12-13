@@ -13,7 +13,8 @@ if (!fs.existsSync(binTarget)) {
 
 fs.chmodSync(binTarget, 0o755);
 
-const pathDirs = new Set((process.env.PATH ?? '').split(path.delimiter).filter(Boolean));
+const pathList = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+const pathDirs = new Set(pathList);
 const homeLocalBin = path.join(os.homedir(), '.local', 'bin');
 const nodeBin = path.dirname(process.execPath);
 
@@ -37,7 +38,31 @@ for (const dir of candidates) {
   }
 }
 
-for (const name of ['lattice', 'lt']) {
+function pointsToLattice(filePath) {
+  try {
+    const resolved = fs.realpathSync(filePath);
+    return (
+      resolved === fs.realpathSync(binTarget) ||
+      resolved.endsWith(path.join('packages', 'cli', 'dist', 'bin.js'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function findExternalCommand(cmdName, targetDir) {
+  const dirsToCheck = [...new Set([targetDir, ...pathList])];
+  for (const dir of dirsToCheck) {
+    const candidate = path.join(dir, cmdName);
+    if (!fs.existsSync(candidate)) continue;
+    if (!pointsToLattice(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function linkBinary(name) {
   const linkPath = path.join(chosen, name);
   try {
     const stat = fs.lstatSync(linkPath);
@@ -50,7 +75,21 @@ for (const name of ['lattice', 'lt']) {
   fs.symlinkSync(binTarget, linkPath);
 }
 
-console.log(`Linked 'lattice' and 'lt' -> ${binTarget}`);
+// Always install primary `lattice` command
+linkBinary('lattice');
+
+// Only install shorthand `lt` if no external non-Lattice `lt` binary exists (e.g., localtunnel)
+const externalLt = findExternalCommand('lt', chosen);
+if (externalLt && process.env.LATTICE_FORCE_LT !== '1') {
+  console.log(`Linked 'lattice' -> ${binTarget}`);
+  console.log(
+    `Skipped shorthand 'lt' to avoid colliding with existing binary at ${externalLt} (use 'lattice' or set LATTICE_FORCE_LT=1 to override).`,
+  );
+} else {
+  linkBinary('lt');
+  console.log(`Linked 'lattice' and 'lt' -> ${binTarget}`);
+}
+
 console.log(`Bin directory: ${chosen}`);
 if (!pathDirs.has(chosen)) {
   console.log(`Add to PATH: export PATH="${chosen}:$PATH"`);
