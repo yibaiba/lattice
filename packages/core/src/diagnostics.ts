@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { compactMemory, proposeRuleGraduations } from './memory/index.js';
+import { compactMemory, listVaccineCandidates, proposeRuleGraduations } from './memory/index.js';
 import type { LatticeConfig } from './schema/index.js';
 import { checkStaleSpecs, computeChangeSpecHash, getChangeFilePath } from './specs/index.js';
 import { ensureSynced, listAllTasks, openStateDb } from './store/index.js';
@@ -13,7 +13,15 @@ import {
   resolveRepoPaths,
   type RepoPaths,
 } from './util/index.js';
-import { getNextStep, getReadyTasks, resolveActiveTask } from './workflow/machine.js';
+import { computeExecutionWaves } from './workflow/dag.js';
+import {
+  getNextStep,
+  getReadyTasks,
+  listStaleClaims,
+  reapStaleClaims,
+  resolveActiveTask,
+} from './workflow/machine.js';
+import { listMergeableTasks } from './workflow/merge-queue.js';
 import { listLeases } from './workspace/lock.js';
 import { cleanManagedWorktree, listManagedWorktrees } from './workspace/worktree.js';
 
@@ -313,6 +321,17 @@ export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[]
         : `Escalated tasks requiring human/architect review: ${escalated.map((t) => t.id).join(', ')}`,
   });
 
+  // Check expired stale claims
+  const staleClaims = listStaleClaims(db);
+  checks.push({
+    name: 'stale-claims',
+    ok: staleClaims.length === 0,
+    detail:
+      staleClaims.length === 0
+        ? 'No expired zombie task claims'
+        : `${staleClaims.length} expired task claim(s): ${staleClaims.map((s) => `${s.taskId}(${s.assignee ?? 'unknown'})`).join(', ')} (run lt task reap)`,
+  });
+
   return checks;
 }
 
@@ -364,6 +383,14 @@ export function repairRepoDoctor(
     repairs.push(`Pruned orphaned worktree record: ${wt.path}`);
   }
 
+  // Reap expired zombie task claims
+  const reaped = reapStaleClaims(db, paths, config, { actor: 'lattice-doctor' });
+  if (reaped.reaped.length > 0) {
+    repairs.push(
+      `Reaped ${reaped.reaped.length} expired zombie claim(s): ${reaped.reaped.map((r) => r.taskId).join(', ')}`,
+    );
+  }
+
   const comp = compactMemory(db, paths, config);
   if (comp.supersededSessionsPruned > 0 || comp.zombieLessonsArchived > 0) {
     repairs.push(
@@ -411,6 +438,19 @@ export function computeNextAction(
       command: `lt explain ${escalated.id}`,
       taskId: escalated.id,
       secondaryCommands: [`lt replay ${escalated.id}`, 'lt ui'],
+    };
+  }
+
+  // 1b. Expired zombie claims blocking the queue
+  const staleClaims = listStaleClaims(db);
+  if (staleClaims.length > 0) {
+    return {
+      priority: 'urgent',
+      headline: `Reap ${staleClaims.length} expired zombie task claim(s)`,
+      reason: `Claim TTL expired for ${staleClaims.map((s) => `${s.taskId} (${s.overdueSec}s overdue)`).join(', ')}.`,
+      command: 'lt task reap',
+      taskId: staleClaims[0]!.taskId,
+      secondaryCommands: ['lt task reap --dry-run', 'lt doctor --fix'],
     };
   }
 
@@ -482,7 +522,20 @@ export function computeNextAction(
     };
   }
 
-  // 4. Finished tasks ready to archive & merge OpenSpec Delta
+  // 4. Finished branch tasks ready for serial merge queue or spec archiving
+  const currentBranch = paths.isGitRepo ? getCurrentBranch(paths.mainRepoRoot) : '';
+  const mergeable = paths.isGitRepo ? listMergeableTasks(db, currentBranch) : [];
+  if (mergeable.length > 0) {
+    return {
+      priority: 'action',
+      headline: `Run serial merge queue for ${mergeable.length} finished branch task(s)`,
+      reason: `Tasks ready to rebase, re-gate, and merge into '${currentBranch}': ${mergeable.map((m) => m.id).join(', ')}.`,
+      command: 'lt merge-queue',
+      taskId: mergeable[0]!.id,
+      secondaryCommands: ['lt merge-queue --dry-run', `lt archive ${mergeable[0]!.id}`],
+    };
+  }
+
   const readyToArchive = allTasks.find(
     (t) => t.status === 'done' || t.status === 'merge_ready' || t.status === 'merged',
   );
@@ -510,9 +563,25 @@ export function computeNextAction(
     };
   }
 
-  // 6. Ready tasks waiting to be claimed
-  const ready = getReadyTasks(db)[0];
+  // 6. Ready tasks waiting to be claimed (or dispatched as a parallel wave)
+  const readyList = getReadyTasks(db);
+  const ready = readyList[0];
   if (ready) {
+    const wavePlan = computeExecutionWaves(allTasks, { includeDraft: false });
+    const runnableWave = wavePlan.waves[0]?.tasks.filter((t) => t.runnableNow) ?? [];
+    if (runnableWave.length >= 2) {
+      return {
+        priority: 'action',
+        headline: `Dispatch ${runnableWave.length} non-conflicting ready tasks in Wave 1`,
+        reason: `Parallel-safe tasks: ${runnableWave.map((t) => t.id).join(', ')}.`,
+        command: 'lt wave plan',
+        taskId: ready.id,
+        secondaryCommands: [
+          `lt wave run --target claude --auto-merge`,
+          `lt task claim ${ready.id}`,
+        ],
+      };
+    }
     return {
       priority: 'action',
       headline: `Claim ready task ${ready.id}: ${ready.title}`,
@@ -523,7 +592,18 @@ export function computeNextAction(
     };
   }
 
-  // 7. Maintenance nudges (recurring vaccines ready to graduate or stale specs)
+  // 7. Maintenance nudges (cured doom-loop vaccine candidates, graduations, stale specs)
+  const candidates = listVaccineCandidates(db, 3);
+  if (candidates.length > 0) {
+    const top = candidates[0]!;
+    return {
+      priority: 'action',
+      headline: `Crystallize ${candidates.length} cured doom-loop error(s) into Pitfall Vaccines`,
+      reason: `Error fingerprint ${top.errorFingerprint} failed ${top.failCount}x before resolution.`,
+      command: `lt mem lesson "<root cause>" --fingerprint ${top.errorFingerprint} --trigger "${top.command || 'recurring error'}" --fix "<exact fix>"`,
+      secondaryCommands: ['lt mem search ' + top.errorFingerprint, 'lt ui'],
+    };
+  }
   const grads = proposeRuleGraduations(db, config, { minHits: 3 });
   if (grads.length > 0) {
     return {

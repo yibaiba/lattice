@@ -5,10 +5,12 @@ import {
   archiveTask,
   buildTaskExplainBrief,
   buildTaskReplay,
+  computeExecutionWaves,
   computeNextAction,
   ensureSynced,
   forkFromCheckpoint,
   getAllRegisteredRepoStatuses,
+  getLatestWaveRun,
   getModelTelemetryStats,
   getRepoStats,
   getRepoStatus,
@@ -18,12 +20,16 @@ import {
   listLeases,
   listManagedWorktrees,
   listSpecs,
+  listStaleClaims,
   listStateFacts,
+  listVaccineCandidates,
   loadConfig,
   loadLocalIdentity,
   openStateDb,
   proposeRuleGraduations,
+  reapStaleClaims,
   recordVerdict,
+  releaseTask,
   repairRepoDoctor,
   resolveRepoPaths,
   runRepoDoctor,
@@ -91,6 +97,10 @@ function buildSnapshotForRepo(targetCwd: string) {
     const facts = listStateFacts(db, 30);
     const checkpoints = listCheckpoints(db, undefined, 25);
     const graduationCandidates = proposeRuleGraduations(db, config, { minHits: 3 });
+    const vaccineCandidates = listVaccineCandidates(db, 10);
+    const wavePlan = computeExecutionWaves(tasks, { includeDraft: true });
+    const staleClaims = listStaleClaims(db);
+    const activeWaveRun = getLatestWaveRun(db);
     const doctor = runRepoDoctor(db, paths);
     const identity = loadLocalIdentity(paths);
     const nextAction = computeNextAction(db, paths, config, identity.actor);
@@ -108,12 +118,16 @@ function buildSnapshotForRepo(targetCwd: string) {
         stats,
         modelTelemetry,
         tasks,
+        wavePlan,
+        staleClaims,
+        activeWaveRun,
         specs,
         worktrees,
         leases,
         facts,
         checkpoints,
         graduationCandidates,
+        vaccineCandidates,
         doctor,
         nextAction,
       },
@@ -166,8 +180,26 @@ export async function startWarRoomServer(opts: {
         const db = openStateDb(paths.stateDbPath);
         try {
           if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
-          const hits = q ? searchMemory(db, paths, q, 20) : [];
+          const hits = q ? searchMemory(db, paths, q, 20, config) : [];
           sendJson(res, 200, { query: q, hits });
+        } finally {
+          db.close();
+        }
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/WavePlan') {
+        const paths = resolveRepoPaths(repoParam);
+        const config = loadConfig(paths);
+        const db = openStateDb(paths.stateDbPath);
+        try {
+          if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
+          const tasks = listAllTasks(db);
+          sendJson(res, 200, {
+            wavePlan: computeExecutionWaves(tasks, { includeDraft: true }),
+            staleClaims: listStaleClaims(db),
+            activeWaveRun: getLatestWaveRun(db),
+          });
         } finally {
           db.close();
         }
@@ -332,6 +364,49 @@ export async function startWarRoomServer(opts: {
         const db = openStateDb(paths.stateDbPath);
         try {
           const result = repairRepoDoctor(db, paths, config);
+          sendJson(res, 200, result);
+        } finally {
+          db.close();
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/ReleaseTask') {
+        const body = await readJsonBody(req);
+        const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
+        const paths = resolveRepoPaths(targetRepo);
+        const config = loadConfig(paths);
+        const identity = loadLocalIdentity(paths);
+        const db = openStateDb(paths.stateDbPath);
+        try {
+          if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
+          const task = releaseTask(db, paths, config, {
+            taskId: String(body.taskId ?? ''),
+            actor: identity.actor,
+            role: 'admin',
+            reason: typeof body.reason === 'string' ? body.reason : 'Released via War Room UI',
+            force: true,
+          });
+          sendJson(res, 200, { task });
+        } finally {
+          db.close();
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/ReapClaims') {
+        const body = await readJsonBody(req);
+        const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
+        const paths = resolveRepoPaths(targetRepo);
+        const config = loadConfig(paths);
+        const identity = loadLocalIdentity(paths);
+        const db = openStateDb(paths.stateDbPath);
+        try {
+          if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
+          const result = reapStaleClaims(db, paths, config, {
+            actor: identity.actor,
+            dryRun: Boolean(body.dryRun),
+          });
           sendJson(res, 200, result);
         } finally {
           db.close();

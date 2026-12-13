@@ -125,12 +125,12 @@ lt ui
 ## Core Command Reference
 
 - **OpenSpec Authoring**: `lt spec init|list|show|sync|validate|ready|blast|stale`
-- **Task & DAG Lifecycle**: `lt task create|list|ready|show|claim|step|transition`
+- **Task & DAG Orchestration**: `lt task create|list|ready|show|claim|release|reap|step|transition`, `lt plan preview|apply <plan.yaml>`, `lt wave plan|run [--auto-merge]`, `lt merge-queue`
 - **Grounding & Impact**: `lt map [query]`, `lt slice <file#symbol|file#heading|file:line>`, `lt blast <file[#symbol]>`
 - **Deterministic Gates**: `lt ground <id>`, `lt gate [id] [--quick|--staged|--mutate]`
 - **Review & Cross-Model**: `lt explain [id]`, `lt submit <id> [--direct-push]`, `lt review`, `lt verify`, `lt relay <id> --to <client>`, `lt arena run|pick`, `lt archive <id>`
 - **FTS5 Log Sandbox**: `lt run <cmd...>`, `lt log search|read`
-- **Unified Memory & Brain**: `lt mem set|facts|search|timeline|get|export|recall|note|lesson|graduate|inoculate|compact|stale`
+- **Unified Memory & Brain (Hybrid FTS5 + CJK + Bilingual Aliases)**: `lt mem set|facts|search|timeline|get|export|recall|note|lesson|graduate|inoculate|compact|stale`
 - **Worktrees, Leases & Time-Travel**: `lt wt create|list|clean`, `lt lock acquire|renew|release|list`, `lt ckpt`, `lt diff`, `lt replay [id]`, `lt fork <ckpt> --reason "..."`, `lt rollback <ckpt> --apply`
 - **Team Rule Packs**: `lt pack list|apply <ts-esm-strict|nestjs-layered|python-pytest|custom.yaml>`
 - **Autopilot & Observability**: `lt next`, `lt status [--all]`, `lt stats [--all|--by-model]`, `lt doctor [--fix]`, `lt ui [--port 4173]`, `lt mcp`

@@ -112,7 +112,8 @@ lt ui
 - **零心智负担副驾驶与自愈**：`lt next`（一眼告诉你当下最该跑哪条命令）、`lt doctor --fix`（自动修复 `.gitignore`/`.gitattributes`、同步事件流与清理孤立 worktree）
 - **黑匣子回放 & 时间旅行分叉**：`lt replay [taskId]` / `lt fork <checkpointId> --reason "换方案避免死循环"`
 - **双模型隔离竞速**：`lt arena run <taskId> --models claude,codex --mutate` → `lt arena pick <taskId> <winner>`
-- **记忆 3 层渐进检索 & 疫苗晋升硬规则**：`lt mem search/timeline/get`、`lt mem set key value`、`lt mem export`、`lt mem graduate --apply`
+- **多任务 DAG 波次并行编排与合并队列**：`lt plan apply <plan.yaml>`（批量建图 + 环检测）、`lt wave plan|run --auto-merge`（冲突感知多 Worktree 并发调度）、`lt merge-queue`（串行 Rebase + 整合复跑门禁 + 冲突自动回退）、`lt task release|reap`（优雅释放与僵尸认领回收）
+- **记忆 3 层渐进检索（FTS5 + 中文双通道 + 中英别名）& 上下游继承**：`lt mem search/timeline/get`、`lt mem set key value`、`lt mem export`、`lt mem graduate --apply`（上游任务决策自动注入下游 Handoff / SessionStart）
 - **模型真实遥测雷达**：`lt stats --by-model`（按 `claude` / `openai` / `gemini` 统计拦截与幻觉率）
 - **团队规则包**：`lt pack list` / `lt pack apply nestjs-layered`（支持自定义 `.lattice/packs/*.yaml`）
 

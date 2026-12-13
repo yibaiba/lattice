@@ -4,6 +4,7 @@ import { RoleSchema } from './task.js';
 export const StreamEventTypeSchema = z.enum([
   'task.created',
   'task.claimed',
+  'task.released',
   'task.step_done',
   'task.transitioned',
   'task.gated',

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   acquireLease,
   applyRuleGraduations,
+  applyTaskPlan,
   archiveTask,
   buildHandoffPacket,
   buildTaskExplainBrief,
@@ -14,6 +15,7 @@ import {
   compactMemory,
   completeStep,
   computeBlastRadius,
+  computeExecutionWaves,
   createCheckpoint,
   createManagedWorktree,
   createTask,
@@ -39,13 +41,16 @@ import {
   loadLocalIdentity,
   markSpecVerified,
   openStateDb,
+  parseTaskPlanContent,
   promoteChangeSpecToReady,
   proposeRuleGraduations,
   queryRepoMap,
   readLogLines,
+  reapStaleClaims,
   recallRecentSessions,
   recordVerdict,
   releaseLease,
+  releaseTask,
   renderMemoryDigestMarkdown,
   renewLease,
   resolveActiveTask,
@@ -114,7 +119,7 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
   // 1. task
   server.tool(
     'task',
-    'Manage Lattice tasks (L0/L1/L2): create, list, ready, get, claim, step, transition, submit, archive',
+    'Manage Lattice tasks (L0/L1/L2): create, list, ready, get, claim, release, reap, plan, waves, step, transition, submit, archive',
     {
       action: z.enum([
         'create',
@@ -122,6 +127,10 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
         'ready',
         'get',
         'claim',
+        'release',
+        'reap',
+        'plan',
+        'waves',
         'step',
         'transition',
         'submit',
@@ -160,6 +169,11 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
       stepId: z.string().optional(),
       status: z.string().optional(),
       directPush: z.boolean().optional(),
+      reason: z.string().optional(),
+      ttlSec: z.number().int().positive().optional(),
+      planYaml: z.string().optional(),
+      dryRun: z.boolean().optional(),
+      maxConcurrency: z.number().int().positive().optional(),
       actor: z.string().optional(),
       role: z
         .enum(['architect', 'implementer', 'reviewer', 'verifier', 'merger', 'admin'])
@@ -210,7 +224,47 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
                   taskId: args.taskId,
                   actor,
                   modelFamily: identity.modelFamily,
+                  ttlSec: args.ttlSec,
                   force: args.force,
+                }),
+              );
+            }
+            case 'release': {
+              if (!args.taskId) throw new Error('taskId is required');
+              return okJson(
+                releaseTask(db, paths, config, {
+                  taskId: args.taskId,
+                  actor,
+                  role: args.role,
+                  reason: args.reason,
+                  force: args.force,
+                }),
+              );
+            }
+            case 'reap': {
+              return okJson(
+                reapStaleClaims(db, paths, config, {
+                  actor,
+                  dryRun: args.dryRun,
+                }),
+              );
+            }
+            case 'plan': {
+              if (!args.planYaml) throw new Error('planYaml is required for action=plan');
+              const parsedPlan = parseTaskPlanContent(args.planYaml);
+              return okJson(
+                applyTaskPlan(db, paths, config, parsedPlan, {
+                  actor,
+                  role: args.role,
+                  dryRun: args.dryRun,
+                }),
+              );
+            }
+            case 'waves': {
+              return okJson(
+                computeExecutionWaves(listAllTasks(db), {
+                  includeDraft: true,
+                  maxConcurrency: args.maxConcurrency,
                 }),
               );
             }
@@ -475,7 +529,7 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
               );
             case 'search':
               if (!args.query) throw new Error('query is required');
-              return okJson(searchMemory(db, paths, args.query, args.limit ?? 10));
+              return okJson(searchMemory(db, paths, args.query, args.limit ?? 10, config));
             case 'timeline':
               return okJson(
                 getMemoryTimeline(db, {

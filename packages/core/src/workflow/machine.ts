@@ -32,6 +32,7 @@ import {
   shortId,
   type RepoPaths,
 } from '../util/index.js';
+import { validateTaskDag } from './dag.js';
 
 const COMPLETED_STATUSES = new Set<TaskStatus>(['done', 'merged', 'archived']);
 const ACTIVE_STATUSES = new Set<TaskStatus>(['claimed', 'in_progress', 'rework', 'gated']);
@@ -65,6 +66,28 @@ export function createTask(
 ): TaskRecord {
   const id = params.id ?? shortId('lt');
   const rigor = params.rigor ?? config.defaultRigor;
+  const dependsOn = params.dependsOn ?? [];
+
+  // Validate acyclic DAG before creating any spec file or stream event
+  if (dependsOn.length > 0) {
+    const existing = listAllTasks(db);
+    const candidateNodes = [
+      ...existing.filter((t) => t.id !== id),
+      {
+        id,
+        title: params.title,
+        rigor,
+        status: (rigor === 'L2' ? 'draft' : 'open') as TaskStatus,
+        dependsOn,
+        allowGlobs: params.allow ?? [],
+      },
+    ];
+    const dagCheck = validateTaskDag(candidateNodes);
+    if (!dagCheck.valid) {
+      const cycleStr = dagCheck.cycles.map((c) => c.join(' -> ')).join('; ');
+      throw new Error(`Circular dependency detected when creating task '${id}': ${cycleStr}`);
+    }
+  }
   const steps: TaskStep[] = (params.steps ?? []).map((s, idx) => ({
     id: s.id ?? `S${idx + 1}`,
     title: s.title,
@@ -155,6 +178,8 @@ export interface ClaimTaskParams {
   modelFamily?: ModelFamily;
   branch?: string;
   worktreePath?: string;
+  baseSha?: string;
+  ttlSec?: number;
   force?: boolean;
 }
 
@@ -220,7 +245,12 @@ export function claimTask(
 
   const branch =
     params.branch ?? (paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : undefined);
-  const baseSha = task.baseSha ?? (paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : undefined);
+  const baseSha =
+    params.baseSha ??
+    task.baseSha ??
+    (paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : undefined);
+  const ttlSec = params.ttlSec ?? config.budget.defaultClaimTtlSec;
+  const claimExpiresAt = new Date(Date.now() + ttlSec * 1000).toISOString();
 
   appendEvent(db, paths.streamPath, config.syncMode, {
     type: 'task.claimed',
@@ -230,6 +260,7 @@ export function claimTask(
     payload: {
       status: 'in_progress',
       modelFamily: params.modelFamily ?? 'other',
+      claimExpiresAt,
       branch,
       worktreePath: params.worktreePath ?? paths.worktreeRoot,
       baseSha,
@@ -240,6 +271,150 @@ export function claimTask(
   const updated = getTaskById(db, task.id);
   if (!updated) throw new Error(`Task disappeared after claim: ${task.id}`);
   return { task: updated, fileCollisions };
+}
+
+export interface ReleaseTaskParams {
+  taskId: string;
+  actor: string;
+  role?: Role;
+  reason?: string;
+  force?: boolean;
+}
+
+/**
+ * Gracefully releases an active task claim back to the queue (`open` for L0/L1, `ready` for L2)
+ * while strictly preserving `lastImplementer` so RBAC anti-self-review cannot be bypassed.
+ */
+export function releaseTask(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  params: ReleaseTaskParams,
+): TaskRecord {
+  const task = getTaskById(db, params.taskId);
+  if (!task) throw new Error(`Task not found: ${params.taskId}`);
+
+  if (!ACTIVE_STATUSES.has(task.status) && !params.force) {
+    throw new Error(
+      `Task ${task.id} is not actively claimed (status: ${task.status}). Pass --force to release anyway.`,
+    );
+  }
+
+  const role: Role = params.role ?? 'implementer';
+  if (
+    task.assignee &&
+    task.assignee !== params.actor &&
+    role !== 'admin' &&
+    role !== 'architect' &&
+    !params.force
+  ) {
+    throw new Error(
+      `Task ${task.id} is claimed by '${task.assignee}'. Only the assignee, admin/architect, or --force may release it.`,
+    );
+  }
+
+  const nextStatus: TaskStatus = task.rigor === 'L2' ? 'ready' : 'open';
+  appendEvent(db, paths.streamPath, config.syncMode, {
+    type: 'task.released',
+    taskId: task.id,
+    actor: params.actor,
+    role,
+    payload: {
+      status: nextStatus,
+      previousAssignee: task.assignee,
+      reason: params.reason ?? 'released',
+    },
+  });
+
+  return getTaskById(db, task.id)!;
+}
+
+/**
+ * Silently renews an active task's claim TTL & heartbeat timestamp.
+ * Throttled by default (only writes if heartbeat is missing or >60s old) so hot hooks stay <1ms.
+ */
+export function heartbeatTask(
+  db: DatabaseSync,
+  taskId: string,
+  ttlSec = 1800,
+  forceWrite = false,
+): boolean {
+  const task = getTaskById(db, taskId);
+  if (!task || !ACTIVE_STATUSES.has(task.status) || !task.assignee) {
+    return false;
+  }
+  const nowMs = Date.now();
+  if (!forceWrite && task.lastHeartbeatAt) {
+    const lastMs = Date.parse(task.lastHeartbeatAt);
+    if (Number.isFinite(lastMs) && nowMs - lastMs < 60_000) {
+      return false;
+    }
+  }
+  const nowStr = new Date(nowMs).toISOString();
+  const expiresStr = new Date(nowMs + ttlSec * 1000).toISOString();
+  db.prepare('UPDATE tasks SET last_heartbeat_at = ?, claim_expires_at = ? WHERE id = ?').run(
+    nowStr,
+    expiresStr,
+    taskId,
+  );
+  return true;
+}
+
+export interface StaleClaimInfo {
+  taskId: string;
+  title: string;
+  status: TaskStatus;
+  assignee: string | null;
+  claimExpiresAt: string;
+  overdueSec: number;
+}
+
+export function listStaleClaims(db: DatabaseSync, nowMs = Date.now()): StaleClaimInfo[] {
+  const tasks = listAllTasks(db);
+  const stale: StaleClaimInfo[] = [];
+  for (const t of tasks) {
+    if (!ACTIVE_STATUSES.has(t.status)) continue;
+    if (!t.claimExpiresAt) continue;
+    const expMs = Date.parse(t.claimExpiresAt);
+    if (!Number.isFinite(expMs) || expMs > nowMs) continue;
+    stale.push({
+      taskId: t.id,
+      title: t.title,
+      status: t.status,
+      assignee: t.assignee,
+      claimExpiresAt: t.claimExpiresAt,
+      overdueSec: Math.max(1, Math.round((nowMs - expMs) / 1000)),
+    });
+  }
+  return stale;
+}
+
+export interface ReapStaleClaimsResult {
+  dryRun: boolean;
+  reaped: StaleClaimInfo[];
+}
+
+export function reapStaleClaims(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  opts: { actor?: string; dryRun?: boolean; nowMs?: number } = {},
+): ReapStaleClaimsResult {
+  const stale = listStaleClaims(db, opts.nowMs ?? Date.now());
+  if (opts.dryRun || stale.length === 0) {
+    return { dryRun: Boolean(opts.dryRun), reaped: stale };
+  }
+
+  for (const s of stale) {
+    releaseTask(db, paths, config, {
+      taskId: s.taskId,
+      actor: opts.actor ?? 'lattice-reaper',
+      role: 'admin',
+      reason: `stale claim expired (${s.overdueSec}s overdue, previous assignee: ${s.assignee ?? 'unknown'})`,
+      force: true,
+    });
+  }
+  return { dryRun: false, reaped: stale };
 }
 
 export function completeStep(
@@ -368,6 +543,19 @@ export function syncChangeSpec(
     throw new Error(
       `Change spec frontmatter id '${doc.frontmatter.id}' does not match taskId '${task.id}'.`,
     );
+  }
+
+  // Guard against introducing a dependency cycle via manual spec edits
+  if (doc.frontmatter.dependsOn.length > 0) {
+    const allTasks = listAllTasks(db);
+    const simulated = allTasks.map((t) =>
+      t.id === task.id ? { ...t, dependsOn: doc.frontmatter.dependsOn } : t,
+    );
+    const dagCheck = validateTaskDag(simulated);
+    if (!dagCheck.valid) {
+      const cycleStr = dagCheck.cycles.map((c) => c.join(' -> ')).join('; ');
+      throw new Error(`Circular dependency detected in change spec '${task.id}': ${cycleStr}`);
+    }
   }
 
   const previousHash = task.specHash;

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const DDL = `
 PRAGMA journal_mode = WAL;
@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   context_json TEXT NOT NULL DEFAULT '{}',
   assignee TEXT,
   assignee_model TEXT,
+  claim_expires_at TEXT,
+  last_heartbeat_at TEXT,
   last_implementer TEXT,
   last_implementer_model TEXT,
   reject_count INTEGER NOT NULL DEFAULT 0,
@@ -302,6 +304,8 @@ export function openStateDb(dbPath: string): DatabaseSync {
   ensureColumn('memory_state', 'valid_from', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('log_runs', 'tree_sha', 'TEXT');
   ensureColumn('hook_events', 'model_family', "TEXT NOT NULL DEFAULT 'other'");
+  ensureColumn('tasks', 'claim_expires_at', 'TEXT');
+  ensureColumn('tasks', 'last_heartbeat_at', 'TEXT');
   db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run(
     'schema_version',
     String(SCHEMA_VERSION),

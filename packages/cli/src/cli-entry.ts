@@ -12,6 +12,7 @@ import {
 import {
   acquireLease,
   applyRuleGraduations,
+  applyTaskPlan,
   archiveTask,
   buildHandoffPacket,
   buildTaskExplainBrief,
@@ -53,15 +54,20 @@ import {
   loadLocalIdentity,
   markSpecVerified,
   openStateDb,
+  parseTaskPlanFile,
   pickArenaWinner,
+  planExecutionWaves,
+  previewTaskPlan,
   promoteChangeSpecToReady,
   promoteLessonToBrain,
   proposeRuleGraduations,
   queryRepoMap,
   readLogLines,
+  reapStaleClaims,
   recallRecentSessions,
   recordVerdict,
   releaseLease,
+  releaseTask,
   renderMemoryDigestMarkdown,
   renewLease,
   repairRepoDoctor,
@@ -71,7 +77,9 @@ import {
   runCapturedCommand,
   runCrossModelRelay,
   runDeterministicGate,
+  runExecutionWave,
   runHookFast,
+  runMergeQueue,
   runModelArena,
   runRepoDoctor,
   saveLesson,
@@ -86,6 +94,7 @@ import {
   transitionTask,
   validateChangeSpec,
   verifyTaskGrounding,
+  type ExecutionWavePlan,
   type HookClient,
   type ModelFamily,
   type RelayMode,
@@ -162,9 +171,10 @@ export async function runMainCli(argv: string[]): Promise<void> {
           '  explain [id]           Generate intent-level PR review walkthrough',
           '  ui [--port 4173]       Open zero-dependency local War Room Control Plane',
           '',
-          'Specs, Tasks & Audit:',
+          'Specs, Tasks & Orchestration:',
           '  spec                   init|list|show|sync|validate|ready|blast|stale',
-          '  task                   create|list|ready|show|claim|step|transition',
+          '  task                   create|list|ready|show|claim|release|reap|step|transition',
+          '  plan | wave | merge-queue   Batch YAML DAG, parallel waves & serial rebase queue',
           '  submit | review | verify | archive | ground | handoff | finish',
           '',
           'Code Intelligence & Memory:',
@@ -415,6 +425,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .command('claim <taskId>')
     .option('--actor <actor>', 'Claiming actor')
     .option('--model <family>', 'Model family')
+    .option('--ttl <sec>', 'Claim heartbeat TTL in seconds')
     .option('--force', 'Override existing claim/draft check', false)
     .action((taskId: string, opts) => {
       const { paths, config, identity, db } = openCtx(globalCwd());
@@ -423,16 +434,71 @@ export async function runMainCli(argv: string[]): Promise<void> {
           taskId,
           actor: (opts.actor as string | undefined) ?? identity.actor,
           modelFamily: (opts.model as ModelFamily | undefined) ?? identity.modelFamily,
+          ttlSec: opts.ttl ? Number.parseInt(opts.ttl as string, 10) : undefined,
           force: Boolean(opts.force),
         });
         printOut(
           res,
           globalJson(),
           `Claimed ${res.task.id} as ${res.task.assignee}${
+            res.task.claimExpiresAt ? ` (ttl until ${res.task.claimExpiresAt})` : ''
+          }${
             res.fileCollisions.length > 0
               ? `\n⚠️ File scope overlaps: ${res.fileCollisions.map((c) => c.taskId).join(', ')}`
               : ''
           }`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  taskCmd
+    .command('release <taskId>')
+    .description('Gracefully release an active claim back to open/ready (preserves RBAC history)')
+    .option('--actor <actor>', 'Actor')
+    .option('--role <role>', 'Role', 'implementer')
+    .option('--reason <text>', 'Release reason')
+    .option('--force', 'Force release even if claimed by another actor', false)
+    .action((taskId: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const task = releaseTask(db, paths, config, {
+          taskId,
+          actor: (opts.actor as string | undefined) ?? identity.actor,
+          role: opts.role as Role,
+          reason: opts.reason as string | undefined,
+          force: Boolean(opts.force),
+        });
+        printOut(task, globalJson(), `Released ${task.id} back to '${task.status}'`);
+      } finally {
+        db.close();
+      }
+    });
+
+  taskCmd
+    .command('reap')
+    .description('Reclaim tasks whose claim heartbeat TTL has expired')
+    .option('--dry-run', 'Preview expired zombie claims without releasing them', false)
+    .action((opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const res = reapStaleClaims(db, paths, config, {
+          actor: identity.actor,
+          dryRun: Boolean(opts.dryRun),
+        });
+        printOut(
+          res,
+          globalJson(),
+          res.reaped.length === 0
+            ? 'No expired zombie task claims.'
+            : `${res.dryRun ? '[DRY RUN] ' : ''}Reaped ${res.reaped.length} stale claim(s):\n` +
+                res.reaped
+                  .map(
+                    (r) =>
+                      `  - ${r.taskId} (${r.assignee ?? 'unknown'}, ${r.overdueSec}s overdue): ${r.title}`,
+                  )
+                  .join('\n'),
         );
       } finally {
         db.close();
@@ -476,6 +542,206 @@ export async function runMainCli(argv: string[]): Promise<void> {
           opts.role as Role,
         );
         printOut(task, globalJson(), `Transitioned ${task.id} -> ${task.status}`);
+      } finally {
+        db.close();
+      }
+    });
+
+  // --- plan / wave / merge-queue (DAG Orchestration) ---
+  const planCmd = program
+    .command('plan')
+    .description('Validate and apply declarative YAML/JSON multi-task DAG plans');
+
+  const formatWavePlanHuman = (wp: ExecutionWavePlan): string => {
+    if (!wp.valid) {
+      return `Invalid DAG — cycles detected:\n${wp.cycles.map((c) => `  - ${c.join(' -> ')}`).join('\n')}`;
+    }
+    if (wp.waves.length === 0) return 'No pending tasks in DAG.';
+    const lines: string[] = [];
+    for (const w of wp.waves) {
+      lines.push(
+        `Wave ${w.waveIndex} (${w.tasks.length} parallel task(s)${w.conflictDeferrals > 0 ? `, ${w.conflictDeferrals} deferred by file overlap` : ''}):`,
+      );
+      for (const t of w.tasks) {
+        const deps = t.dependsOn.length > 0 ? ` deps=[${t.dependsOn.join(',')}]` : '';
+        const deferred =
+          t.deferredByConflictWith.length > 0
+            ? ` ⚠️ deferred-conflict=[${t.deferredByConflictWith.join(',')}]`
+            : '';
+        lines.push(
+          `  ${t.runnableNow ? '▶' : '·'} ${t.id} [${t.rigor}/${t.status}] ${t.title}${deps}${deferred}`,
+        );
+      }
+    }
+    if (wp.unscheduled.length > 0) {
+      lines.push('Unscheduled:');
+      for (const u of wp.unscheduled) lines.push(`  ! ${u.id}: ${u.reason}`);
+    }
+    return lines.join('\n');
+  };
+
+  planCmd
+    .command('preview <file>')
+    .description('Validate a YAML/JSON plan (cycle check + wave preview) without writing anything')
+    .action((file: string) => {
+      const { config, db } = openCtx(globalCwd());
+      try {
+        const plan = parseTaskPlanFile(file);
+        const preview = previewTaskPlan(db, config, plan);
+        printOut(
+          preview,
+          globalJson(),
+          (preview.valid ? `Plan OK (${preview.taskCount} tasks)\n` : 'Plan INVALID:\n') +
+            (preview.errors.length > 0
+              ? preview.errors.map((e) => `  ERROR ${e}`).join('\n') + '\n'
+              : '') +
+            (preview.warnings.length > 0
+              ? preview.warnings.map((w) => `  WARN  ${w}`).join('\n') + '\n'
+              : '') +
+            formatWavePlanHuman(preview.wavePlan),
+        );
+        if (!preview.valid) process.exitCode = 1;
+      } finally {
+        db.close();
+      }
+    });
+
+  planCmd
+    .command('apply <file>')
+    .description('Atomically validate and create all tasks & specs in a YAML/JSON DAG plan')
+    .option('--dry-run', 'Preview without creating tasks', false)
+    .option('--actor <actor>', 'Creator actor')
+    .action((file: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const plan = parseTaskPlanFile(file);
+        const res = applyTaskPlan(db, paths, config, plan, {
+          actor: (opts.actor as string | undefined) ?? identity.actor,
+          dryRun: Boolean(opts.dryRun),
+        });
+        printOut(
+          res,
+          globalJson(),
+          (res.dryRun
+            ? `[DRY RUN] Plan valid (${res.preview.taskCount} tasks)\n`
+            : `Created ${res.created.length} task(s): ${res.created.map((t) => t.id).join(', ')}\n`) +
+            formatWavePlanHuman(res.preview.wavePlan),
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  const waveCmd = program
+    .command('wave')
+    .description('Conflict-aware DAG parallel wave planner & async multi-worktree executor');
+
+  waveCmd
+    .command('plan')
+    .description('Preview conflict-free parallel execution waves for all pending tasks')
+    .option('--concurrency <n>', 'Max parallel tasks per wave')
+    .option('--exclude-draft', 'Exclude draft L2 tasks from wave planning', false)
+    .action((opts) => {
+      const { db } = openCtx(globalCwd());
+      try {
+        const wp = planExecutionWaves(db, {
+          includeDraft: !opts.excludeDraft,
+          maxConcurrency: opts.concurrency
+            ? Number.parseInt(opts.concurrency as string, 10)
+            : undefined,
+        });
+        printOut(wp, globalJson(), formatWavePlanHuman(wp));
+        if (!wp.valid) process.exitCode = 1;
+      } finally {
+        db.close();
+      }
+    });
+
+  waveCmd
+    .command('run')
+    .description('Dispatch conflict-free ready tasks concurrently across isolated worktrees')
+    .option('--target <client>', 'Implementer CLI target: claude|codex|gemini|pi', 'claude')
+    .option('--review-target <client>', 'Optional cross-model reviewer for L2 tasks')
+    .option('--concurrency <n>', 'Max concurrent worktrees per wave', '3')
+    .option('--max-waves <n>', 'Max waves to advance automatically')
+    .option(
+      '--auto-merge',
+      'Drain passed tasks through serial merge-queue and unlock next wave',
+      false,
+    )
+    .option('--timeout <sec>', 'Per-worker timeout seconds', '180')
+    .option('--cmd-override <cmd>', 'Custom shell command override for implementer worker')
+    .option('--review-cmd-override <cmd>', 'Custom shell command override for reviewer worker')
+    .option('--dry-run', 'Preview runnable wave without spawning workers', false)
+    .action(async (opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const res = await runExecutionWave(db, paths, config, {
+          target: opts.target as RelayTarget,
+          reviewTarget: opts.reviewTarget as RelayTarget | undefined,
+          actor: identity.actor,
+          concurrency: Number.parseInt(opts.concurrency as string, 10),
+          maxWaves: opts.maxWaves ? Number.parseInt(opts.maxWaves as string, 10) : undefined,
+          autoMerge: Boolean(opts.autoMerge),
+          timeoutSec: Number.parseInt(opts.timeout as string, 10),
+          commandOverride: opts.cmdOverride as string | undefined,
+          reviewCommandOverride: opts.reviewCmdOverride as string | undefined,
+          dryRun: Boolean(opts.dryRun),
+        });
+        const human = [
+          `Wave Run (${res.dryRun ? 'DRY RUN' : res.stoppedReason}) — ${res.wavesExecuted.length} wave(s), remaining=${res.remainingPending}`,
+          ...res.wavesExecuted.flatMap((w) => [
+            `  Wave ${w.waveNumber}: ${w.taskIds.join(', ')}`,
+            ...w.outcomes.map(
+              (o) => `    [${o.status}] ${o.taskId} -> ${o.finalTaskStatus} (${o.detail})`,
+            ),
+            ...(w.mergeReport
+              ? [
+                  `    MergeQueue: merged=${w.mergeReport.mergedCount}/${w.mergeReport.queued}, failed=${w.mergeReport.failedCount}`,
+                ]
+              : []),
+          ]),
+        ].join('\n');
+        printOut(res, globalJson(), human);
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('merge-queue')
+    .description('Serial anti-regression merge queue: rebase -> re-gate -> merge -> cleanup')
+    .option('--task <id...>', 'Explicit task IDs to merge (defaults to all mergeable branch tasks)')
+    .option('--target-branch <branch>', 'Target branch override (defaults to current main branch)')
+    .option('--no-ff', 'Use --no-ff merge commit instead of fast-forward', false)
+    .option('--skip-gate', 'Skip post-rebase integration gate (not recommended)', false)
+    .option('--no-cleanup', 'Keep worktree and branch after merge')
+    .option('--dry-run', 'Preview merge queue order without modifying git', false)
+    .action((opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const rep = runMergeQueue(db, paths, config, {
+          taskIds: opts.task as string[] | undefined,
+          targetBranch: opts.targetBranch as string | undefined,
+          actor: identity.actor,
+          noFastForward: Boolean(opts.noFf),
+          skipGate: Boolean(opts.skipGate),
+          cleanup: opts.cleanup !== false,
+          dryRun: Boolean(opts.dryRun),
+        });
+        printOut(
+          rep,
+          globalJson(),
+          rep.queued === 0
+            ? `Merge queue empty for target '${rep.targetBranch}'.`
+            : `Merge Queue -> '${rep.targetBranch}' (merged=${rep.mergedCount}/${rep.queued}, failed=${rep.failedCount}):\n` +
+                rep.items
+                  .map(
+                    (i) => `  [${i.status.toUpperCase()}] ${i.taskId} (${i.branch}): ${i.detail}`,
+                  )
+                  .join('\n'),
+        );
+        if (rep.failedCount > 0) process.exitCode = 1;
       } finally {
         db.close();
       }
@@ -951,15 +1217,26 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .command('search <query>')
     .option('--limit <n>', 'Max hits', '10')
     .action((query: string, opts) => {
-      const { paths, db } = openCtx(globalCwd());
+      const { paths, config, db } = openCtx(globalCwd());
       try {
-        const hits = searchMemory(db, paths, query, Number.parseInt(opts.limit as string, 10));
+        const hits = searchMemory(
+          db,
+          paths,
+          query,
+          Number.parseInt(opts.limit as string, 10),
+          config,
+        );
         printOut(
           hits,
           globalJson(),
           hits.length === 0
             ? 'No memory matches.'
-            : hits.map((h) => `[${h.source}] ${h.title}: ${h.snippet}`).join('\n'),
+            : hits
+                .map(
+                  (h) =>
+                    `[${h.source}${h.matchMode ? `/${h.matchMode}` : ''}] ${h.title}: ${h.snippet}`,
+                )
+                .join('\n'),
         );
       } finally {
         db.close();
@@ -1013,6 +1290,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .requiredOption('--trigger <text>', 'When this pitfall occurs')
     .option('--paths <glob...>', 'Path globs that trigger this vaccine')
     .option('--fingerprint <fp>', 'Error fingerprint that triggers this vaccine')
+    .option('--fp <fp>', 'Alias for --fingerprint')
     .option('--fix <pattern>', 'Fix pattern')
     .option('--topic <key>', 'Topic key (supersedes older lesson)')
     .option(
@@ -1031,7 +1309,8 @@ export async function runMainCli(argv: string[]): Promise<void> {
           actor: identity.actor,
           topicKey: opts.topic as string | undefined,
           pathGlobs: opts.paths as string[] | undefined,
-          errorFingerprint: opts.fingerprint as string | undefined,
+          errorFingerprint:
+            (opts.fingerprint as string | undefined) ?? (opts.fp as string | undefined),
           trigger: opts.trigger as string,
           rule,
           fixPattern: opts.fix as string | undefined,

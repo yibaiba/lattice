@@ -404,6 +404,8 @@ function buildTempTaskForGrounding(fm: ChangeFrontmatter, existing: TaskRecord |
     context: fm.context,
     assignee: existing?.assignee ?? null,
     assigneeModel: existing?.assigneeModel ?? null,
+    claimExpiresAt: existing?.claimExpiresAt ?? null,
+    lastHeartbeatAt: existing?.lastHeartbeatAt ?? null,
     lastImplementer: existing?.lastImplementer ?? null,
     lastImplementerModel: existing?.lastImplementerModel ?? null,
     rejectCount: existing?.rejectCount ?? 0,

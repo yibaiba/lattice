@@ -170,6 +170,8 @@ export interface TaskRecord {
   context: RoleContextManifest;
   assignee: string | null;
   assigneeModel: z.infer<typeof ModelFamilySchema> | null;
+  claimExpiresAt: string | null;
+  lastHeartbeatAt: string | null;
   lastImplementer: string | null;
   lastImplementerModel: z.infer<typeof ModelFamilySchema> | null;
   rejectCount: number;

@@ -479,7 +479,7 @@ export function renderWarRoomHtml(): string {
       return 'pill pill-warn';
     }
 
-    function renderTaskDagSvg(tasks) {
+    function renderTaskDagSvg(tasks, wavePlan) {
       const box = $('dag-box');
       if (!tasks || tasks.length === 0) {
         box.replaceChildren();
@@ -492,6 +492,18 @@ export function renderWarRoomHtml(): string {
         return n;
       };
       const byId = new Map(tasks.map((t) => [t.id, t]));
+      const waveMap = new Map();
+      const conflictSet = new Set();
+      if (wavePlan && Array.isArray(wavePlan.waves)) {
+        for (const w of wavePlan.waves) {
+          for (const wt of w.tasks || []) {
+            waveMap.set(wt.id, w.waveIndex);
+            if (wt.deferredByConflictWith && wt.deferredByConflictWith.length > 0) {
+              conflictSet.add(wt.id);
+            }
+          }
+        }
+      }
       const depthMemo = new Map();
       const getDepth = (id, seen = new Set()) => {
         if (depthMemo.has(id)) return depthMemo.get(id);
@@ -505,22 +517,27 @@ export function renderWarRoomHtml(): string {
       };
       const cols = new Map();
       for (const t of tasks.slice(0, 14)) {
-        const col = getDepth(t.id);
+        const wIdx = waveMap.get(t.id);
+        const col = typeof wIdx === 'number' ? wIdx : getDepth(t.id);
         if (!cols.has(col)) cols.set(col, []);
         cols.get(col).push(t);
       }
-      const nodeW = 148, nodeH = 42, gapX = 36, gapY = 14, pad = 10;
-      const maxCol = Math.max(...cols.keys(), 0);
+      const sortedCols = [...cols.keys()].sort((a, b) => a - b);
+      const nodeW = 152, nodeH = 44, gapX = 36, gapY = 14, pad = 10, headerH = 18;
       const maxRows = Math.max(...[...cols.values()].map((a) => a.length), 1);
-      const width = pad * 2 + (maxCol + 1) * nodeW + maxCol * gapX;
-      const height = pad * 2 + maxRows * nodeH + (maxRows - 1) * gapY;
-      const svg = svgEl('svg', { width, height, viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': 'Task dependency graph' });
+      const width = pad * 2 + sortedCols.length * nodeW + Math.max(0, sortedCols.length - 1) * gapX;
+      const height = pad * 2 + headerH + maxRows * nodeH + (maxRows - 1) * gapY;
+      const svg = svgEl('svg', { width, height, viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': 'Task dependency wave graph' });
       const pos = new Map();
-      for (const [c, list] of cols.entries()) {
-        list.forEach((t, r) => {
-          pos.set(t.id, { x: pad + c * (nodeW + gapX), y: pad + r * (nodeH + gapY) });
+      sortedCols.forEach((colKey, cIdx) => {
+        const x = pad + cIdx * (nodeW + gapX);
+        const hdr = svgEl('text', { x: x + 4, y: pad + 11, fill: 'var(--muted)', 'font-size': '10', 'font-weight': '700' });
+        hdr.textContent = waveMap.size > 0 && colKey > 0 ? 'WAVE ' + colKey : (colKey === 0 ? 'DONE / BASE' : 'STAGE ' + colKey);
+        svg.append(hdr);
+        cols.get(colKey).forEach((t, r) => {
+          pos.set(t.id, { x, y: pad + headerH + r * (nodeH + gapY) });
         });
-      }
+      });
       for (const t of tasks.slice(0, 14)) {
         const to = pos.get(t.id);
         if (!to) continue;
@@ -537,11 +554,14 @@ export function renderWarRoomHtml(): string {
       }
       for (const [id, p] of pos.entries()) {
         const t = byId.get(id);
+        const isDeferred = conflictSet.has(id);
         const stroke = ['done', 'merged', 'archived', 'gated', 'merge_ready'].includes(t.status)
           ? 'var(--ok)'
           : ['escalated', 'rework'].includes(t.status)
             ? 'var(--bad)'
-            : 'var(--accent)';
+            : isDeferred
+              ? 'var(--warn)'
+              : 'var(--accent)';
         const g = svgEl('g', { style: 'cursor:pointer;' });
         g.addEventListener('click', () => selectTask(id));
         g.append(svgEl('rect', {
@@ -549,11 +569,12 @@ export function renderWarRoomHtml(): string {
           fill: id === state.selectedTaskId ? 'color-mix(in srgb, var(--accent) 18%, var(--panel))' : 'var(--bg)',
           stroke,
           'stroke-width': id === state.selectedTaskId ? '2' : '1.2',
+          ...(isDeferred ? { 'stroke-dasharray': '4 2' } : {}),
         }));
-        const lbl = svgEl('text', { x: p.x + 8, y: p.y + 17, fill: 'var(--text)', 'font-size': '11', 'font-weight': '600' });
+        const lbl = svgEl('text', { x: p.x + 8, y: p.y + 18, fill: 'var(--text)', 'font-size': '11', 'font-weight': '600' });
         lbl.textContent = (t.title || t.id).slice(0, 18);
-        const sub = svgEl('text', { x: p.x + 8, y: p.y + 33, fill: 'var(--muted)', 'font-size': '10' });
-        sub.textContent = t.rigor + ' · ' + t.status;
+        const sub = svgEl('text', { x: p.x + 8, y: p.y + 34, fill: 'var(--muted)', 'font-size': '10' });
+        sub.textContent = t.rigor + ' · ' + t.status + (isDeferred ? ' · split' : '');
         g.append(lbl, sub);
         svg.append(g);
       }
@@ -565,6 +586,7 @@ export function renderWarRoomHtml(): string {
       if (!state.repo) state.repo = snap.activeRepo.repoRoot;
 
       const nxt = snap.activeRepo.nextAction;
+      const staleClaims = snap.activeRepo.staleClaims || [];
       if (nxt) {
         $('next-bar').replaceChildren(
           el('div', {}, [
@@ -573,6 +595,20 @@ export function renderWarRoomHtml(): string {
             el('div', { className: 'repo-meta', text: nxt.reason + ' — run: ' + nxt.command }),
           ]),
           el('div', { className: 'actions', style: 'margin:0;' }, [
+            ...(staleClaims.length > 0
+              ? [el('button', {
+                  type: 'button',
+                  className: 'btn btn-danger',
+                  text: 'Reap ' + staleClaims.length + ' Zombie Claim(s)',
+                  onClick: async () => {
+                    try {
+                      const res = await apiPost('/api/ReapClaims', { repo: state.repo });
+                      showToast('Reaped ' + res.reaped.length + ' expired claim(s)');
+                      await loadSnapshot();
+                    } catch (e) { showToast('Error: ' + e.message); }
+                  },
+                })]
+              : []),
             ...(nxt.taskId ? [el('button', { type: 'button', className: 'btn btn-primary', text: 'Inspect ' + nxt.taskId, onClick: () => { switchTab('tasks'); selectTask(nxt.taskId); } })] : []),
           ])
         );
@@ -617,7 +653,7 @@ export function renderWarRoomHtml(): string {
       );
 
       const tasks = snap.activeRepo.tasks || [];
-      renderTaskDagSvg(tasks);
+      renderTaskDagSvg(tasks, snap.activeRepo.wavePlan);
       const taskList = $('task-list');
       if (tasks.length === 0) {
         taskList.replaceChildren(el('p', { className: 'muted', text: 'No tasks yet. Use lt task create or lattice-spec.' }));
@@ -730,6 +766,7 @@ export function renderWarRoomHtml(): string {
       );
 
       const grads = snap.activeRepo.graduationCandidates || [];
+      const vacCands = snap.activeRepo.vaccineCandidates || [];
       $('grad-box').replaceChildren(
         grads.length === 0
           ? el('p', { className: 'muted', text: 'No recurring vaccines ready for graduation (>= 3 hits).' })
@@ -752,7 +789,19 @@ export function renderWarRoomHtml(): string {
                   }
                 },
               }),
-            ])
+            ]),
+        ...(vacCands.length > 0
+          ? [
+              el('h3', { text: 'Cured Doom-Loop Vaccine Candidates (' + vacCands.length + ')', style: 'margin:14px 0 6px;font-size:13px;' }),
+              ...vacCands.map((vc) =>
+                el('div', { className: 'task-item', style: 'cursor:default;' }, [
+                  el('span', { className: 'pill pill-warn', text: vc.failCount + 'x cured' }),
+                  el('strong', { text: vc.errorFingerprint }),
+                  el('div', { className: 'repo-meta', text: (vc.command || 'recurring error') + (vc.taskId ? ' · task ' + vc.taskId : '') }),
+                ])
+              ),
+            ]
+          : [])
       );
 
       const facts = snap.activeRepo.facts || [];
@@ -835,6 +884,21 @@ export function renderWarRoomHtml(): string {
                 } catch (e) { showToast('Error: ' + e.message); }
               },
             }),
+            ...(['claimed', 'in_progress', 'rework', 'gated'].includes(detail.task.status)
+              ? [el('button', {
+                  type: 'button',
+                  className: 'btn',
+                  text: 'Release Claim',
+                  onClick: async () => {
+                    try {
+                      await apiPost('/api/ReleaseTask', { repo: state.repo, taskId });
+                      showToast('Released claim on ' + taskId);
+                      await loadSnapshot();
+                      await selectTask(taskId);
+                    } catch (e) { showToast('Error: ' + e.message); }
+                  },
+                })]
+              : []),
           ]),
           el('h3', { text: 'Intent Review Brief (lt explain)', style: 'margin:8px 0 4px;font-size:13px;' }),
           el('pre', { className: 'box', text: detail.explain.markdown }),
@@ -920,6 +984,7 @@ export function renderWarRoomHtml(): string {
           ...res.hits.slice(0, 10).map((h) =>
             el('div', { className: 'task-item', style: 'cursor:default;' }, [
               el('span', { className: 'pill', text: h.source }),
+              ...(h.matchMode ? [el('span', { className: 'pill pill-ok', text: h.matchMode.toUpperCase() })] : []),
               el('strong', { text: h.title }),
               el('div', { className: 'repo-meta', text: h.snippet }),
             ])

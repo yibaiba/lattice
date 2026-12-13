@@ -57,6 +57,13 @@ export const BudgetConfigSchema = z
     maxStopRetries: z.number().int().positive().default(3),
     maxSessionInjectBytes: z.number().int().positive().default(1600),
     maxVaccineInjectBytes: z.number().int().positive().default(800),
+    defaultClaimTtlSec: z.number().int().positive().default(1800),
+  })
+  .default({});
+
+export const MemoryConfigSchema = z
+  .object({
+    aliases: z.record(z.string(), z.array(z.string())).default({}),
   })
   .default({});
 
@@ -101,6 +108,7 @@ export const LatticeConfigSchema = z.object({
       }),
     )
     .default({}),
+  memory: MemoryConfigSchema,
   budget: BudgetConfigSchema,
 });
 export type LatticeConfig = z.infer<typeof LatticeConfigSchema>;

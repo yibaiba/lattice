@@ -1,0 +1,525 @@
+import fs from 'node:fs';
+import type { DatabaseSync } from 'node:sqlite';
+import { runDeterministicGate } from '../gates/runner.js';
+import type { GateReport, LatticeConfig, TaskRecord } from '../schema/index.js';
+import { getTaskById, listAllTasks } from '../store/index.js';
+import {
+  getCurrentBranch,
+  getHeadSha,
+  nowIso,
+  resolveRepoPaths,
+  type RepoPaths,
+} from '../util/index.js';
+import { createManagedWorktree } from '../workspace/worktree.js';
+import { computeExecutionWaves, type ExecutionWavePlan } from './dag.js';
+import {
+  claimTask,
+  completeStep,
+  reapStaleClaims,
+  releaseTask,
+  submitTask,
+  type StaleClaimInfo,
+} from './machine.js';
+import { runMergeQueue, type MergeQueueReport } from './merge-queue.js';
+import {
+  resolveRelayDriver,
+  runCrossModelRelayAsync,
+  type RelayResult,
+  type RelayTarget,
+} from './relay.js';
+
+export interface RunWaveOptions {
+  target: RelayTarget;
+  reviewTarget?: RelayTarget;
+  actor?: string;
+  concurrency?: number;
+  maxWaves?: number;
+  autoMerge?: boolean;
+  timeoutSec?: number;
+  commandOverride?: string;
+  reviewCommandOverride?: string;
+  autoCompleteSteps?: boolean;
+  dryRun?: boolean;
+}
+
+export interface WaveTaskRunOutcome {
+  taskId: string;
+  title: string;
+  rigor: string;
+  worktreePath: string | null;
+  branch: string | null;
+  status: 'completed' | 'gate_failed' | 'review_rejected' | 'relay_failed' | 'error' | 'dry_run';
+  relayExitCode: number;
+  durationMs: number;
+  gatePassed?: boolean;
+  gateBlockingIssues?: number;
+  reviewDecision?: 'approve' | 'reject';
+  finalTaskStatus: string;
+  detail: string;
+}
+
+export interface WaveExecutionStep {
+  waveNumber: number;
+  taskIds: string[];
+  outcomes: WaveTaskRunOutcome[];
+  mergeReport?: MergeQueueReport;
+}
+
+export interface WaveRunSummary {
+  startedAt: string;
+  finishedAt: string;
+  dryRun: boolean;
+  target: RelayTarget;
+  reviewTarget?: RelayTarget;
+  concurrency: number;
+  autoMerge: boolean;
+  reapedStaleClaims: StaleClaimInfo[];
+  wavesExecuted: WaveExecutionStep[];
+  remainingPending: number;
+  stoppedReason: string;
+}
+
+function controlPlanePathsForWorktree(mainPaths: RepoPaths, wtPaths: RepoPaths): RepoPaths {
+  return {
+    ...wtPaths,
+    latticeDir: mainPaths.latticeDir,
+    specsDir: mainPaths.specsDir,
+    changesDir: mainPaths.changesDir,
+    streamPath: mainPaths.streamPath,
+    stateDbPath: mainPaths.stateDbPath,
+    localDir: mainPaths.localDir,
+    localIdentityPath: mainPaths.localIdentityPath,
+  };
+}
+
+function saveWaveStatusSnapshot(db: DatabaseSync, snapshot: Record<string, unknown>): void {
+  try {
+    db.prepare(
+      `INSERT OR REPLACE INTO runtime_counters(scope_key, value_int, value_text, updated_at)
+       VALUES (?, ?, ?, ?)`,
+    ).run('wave_run:latest', 1, JSON.stringify(snapshot), nowIso());
+  } catch {
+    // Non-fatal telemetry write
+  }
+}
+
+export function getLatestWaveRun(db: DatabaseSync): Record<string, unknown> | null {
+  try {
+    const row = db
+      .prepare('SELECT value_text FROM runtime_counters WHERE scope_key = ?')
+      .get('wave_run:latest') as { value_text: string } | undefined;
+    if (!row?.value_text) return null;
+    return JSON.parse(row.value_text) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+export function planExecutionWaves(
+  db: DatabaseSync,
+  opts: { includeDraft?: boolean; maxConcurrency?: number } = {},
+): ExecutionWavePlan {
+  return computeExecutionWaves(listAllTasks(db), opts);
+}
+
+/**
+ * Conflict-Aware Parallel DAG Wave Runner (`lt wave run`):
+ * 1. Reaps any expired zombie claims before dispatching.
+ * 2. Computes conflict-free parallel batches via `computeExecutionWaves` (`dependsOn` + `globsMightOverlap`).
+ * 3. Spawns each task in Wave 1 concurrently across isolated Git worktrees using async headless relay.
+ * 4. Runs deterministic gate (and optional cross-model review for L2) inside each worktree, isolating
+ *    individual task failures so healthy siblings finish cleanly.
+ * 5. When `--auto-merge` is enabled, drains completed tasks through the serial anti-regression Merge Queue
+ *    and automatically advances to Wave 2, Wave 3, ... until the DAG completes or blocks.
+ */
+export async function runExecutionWave(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  opts: RunWaveOptions,
+): Promise<WaveRunSummary> {
+  const startedAt = nowIso();
+  const concurrency = Math.max(1, opts.concurrency ?? 3);
+  const autoMerge = Boolean(opts.autoMerge);
+  const maxWaves = Math.max(1, opts.maxWaves ?? (autoMerge ? 20 : 1));
+  const actor = opts.actor ?? `wave-${opts.target}`;
+  const autoCompleteSteps = opts.autoCompleteSteps ?? true;
+  const targetModelFamily = resolveRelayDriver(opts.target, '').modelFamily;
+
+  const reapRes = reapStaleClaims(db, paths, config, {
+    actor: 'lattice-wave-reaper',
+    dryRun: opts.dryRun,
+  });
+
+  const wavesExecuted: WaveExecutionStep[] = [];
+  let stoppedReason = 'all_done';
+
+  for (let waveNum = 1; waveNum <= maxWaves; waveNum++) {
+    const wavePlan = computeExecutionWaves(listAllTasks(db), {
+      includeDraft: false,
+      maxConcurrency: concurrency,
+    });
+
+    if (!wavePlan.valid) {
+      stoppedReason = `dag_cycle: ${wavePlan.cycles.map((c) => c.join(' -> ')).join('; ')}`;
+      break;
+    }
+
+    const firstWave = wavePlan.waves[0];
+    const runnable = firstWave ? firstWave.tasks.filter((t) => t.runnableNow) : [];
+
+    if (runnable.length === 0) {
+      stoppedReason =
+        wavePlan.totalPending === 0
+          ? 'all_done'
+          : 'no_runnable_tasks (waiting on active/draft/blocked)';
+      break;
+    }
+
+    saveWaveStatusSnapshot(db, {
+      state: opts.dryRun ? 'dry_run' : 'running',
+      waveNumber: waveNum,
+      taskIds: runnable.map((t) => t.id),
+      target: opts.target,
+      startedAt,
+      updatedAt: nowIso(),
+    });
+
+    if (opts.dryRun) {
+      wavesExecuted.push({
+        waveNumber: waveNum,
+        taskIds: runnable.map((t) => t.id),
+        outcomes: runnable.map((t) => ({
+          taskId: t.id,
+          title: t.title,
+          rigor: t.rigor,
+          worktreePath: null,
+          branch: `feat/${t.id}`,
+          status: 'dry_run',
+          relayExitCode: 0,
+          durationMs: 0,
+          finalTaskStatus: t.status,
+          detail: `Would claim, create isolated worktree, run ${opts.target} implementer, and gate`,
+        })),
+      });
+      stoppedReason = 'dry_run';
+      break;
+    }
+
+    // Prepare isolated worktrees & claim each runnable task sequentially (fast SQLite/git ops)
+    const prepared: Array<{
+      task: TaskRecord;
+      wtPath: string;
+      branch: string;
+      wtControlPaths: RepoPaths;
+    }> = [];
+    const prepErrors: WaveTaskRunOutcome[] = [];
+
+    for (const entry of runnable) {
+      const task = getTaskById(db, entry.id);
+      if (!task) continue;
+      try {
+        let wtPath = task.worktreePath;
+        let branch = task.branch ?? `feat/${task.id.replace(/[^a-zA-Z0-9._-]/g, '-')}`;
+        if (paths.isGitRepo) {
+          if (!wtPath || wtPath === paths.mainRepoRoot || !fs.existsSync(wtPath)) {
+            const wt = createManagedWorktree(db, paths, config, {
+              taskId: task.id,
+              role: 'implementer',
+              actor,
+              branch,
+            });
+            wtPath = wt.path;
+            branch = wt.branch;
+          }
+        } else {
+          wtPath = paths.worktreeRoot;
+        }
+
+        const claimed = claimTask(db, paths, config, {
+          taskId: task.id,
+          actor,
+          modelFamily: targetModelFamily,
+          branch,
+          worktreePath: wtPath,
+          baseSha: paths.isGitRepo ? getHeadSha(wtPath) : undefined,
+        });
+
+        const wtPaths = resolveRepoPaths(wtPath);
+        prepared.push({
+          task: claimed.task,
+          wtPath,
+          branch,
+          wtControlPaths: controlPlanePathsForWorktree(paths, wtPaths),
+        });
+      } catch (err) {
+        prepErrors.push({
+          taskId: entry.id,
+          title: entry.title,
+          rigor: entry.rigor,
+          worktreePath: null,
+          branch: null,
+          status: 'error',
+          relayExitCode: 1,
+          durationMs: 0,
+          finalTaskStatus: task.status,
+          detail: `Failed to prepare worktree/claim: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+
+    // Dispatch all prepared tasks concurrently across isolated worktrees!
+    const relaySettled = await Promise.all(
+      prepared.map(async (item) => {
+        try {
+          const res = await runCrossModelRelayAsync(db, paths, config, {
+            taskId: item.task.id,
+            target: opts.target,
+            mode: 'implement',
+            actor,
+            timeoutSec: opts.timeoutSec ?? 180,
+            commandOverride: opts.commandOverride,
+            cwdOverride: item.wtPath,
+          });
+          return { item, res, err: null as unknown };
+        } catch (err) {
+          return { item, res: null as RelayResult | null, err };
+        }
+      }),
+    );
+
+    const outcomes: WaveTaskRunOutcome[] = [...prepErrors];
+
+    // Post-process each completed worker sequentially (deterministic gate, optional review, submit)
+    for (const { item, res, err } of relaySettled) {
+      if (err || !res) {
+        releaseTask(db, paths, config, {
+          taskId: item.task.id,
+          actor,
+          role: 'admin',
+          reason: `wave worker crashed: ${err instanceof Error ? err.message : String(err)}`,
+          force: true,
+        });
+        outcomes.push({
+          taskId: item.task.id,
+          title: item.task.title,
+          rigor: item.task.rigor,
+          worktreePath: item.wtPath,
+          branch: item.branch,
+          status: 'error',
+          relayExitCode: 1,
+          durationMs: 0,
+          finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
+          detail: `Relay threw error: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        continue;
+      }
+
+      if (res.exitCode !== 0) {
+        outcomes.push({
+          taskId: item.task.id,
+          title: item.task.title,
+          rigor: item.task.rigor,
+          worktreePath: item.wtPath,
+          branch: item.branch,
+          status: 'relay_failed',
+          relayExitCode: res.exitCode,
+          durationMs: res.durationMs,
+          finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
+          detail: `Implementer '${opts.target}' exited ${res.exitCode}: ${res.rawOutput.slice(0, 200)}`,
+        });
+        continue;
+      }
+
+      // Deterministic Gate inside the worker worktree
+      let gateReport: GateReport | null = null;
+      if (item.task.rigor !== 'L0') {
+        gateReport = runDeterministicGate(db, item.wtControlPaths, config, {
+          taskId: item.task.id,
+          actor,
+        });
+        if (!gateReport.passed) {
+          const blockers = gateReport.issues.filter((i) => i.severity === 'block');
+          outcomes.push({
+            taskId: item.task.id,
+            title: item.task.title,
+            rigor: item.task.rigor,
+            worktreePath: item.wtPath,
+            branch: item.branch,
+            status: 'gate_failed',
+            relayExitCode: res.exitCode,
+            durationMs: res.durationMs,
+            gatePassed: false,
+            gateBlockingIssues: blockers.length,
+            finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
+            detail: `Gate failed (${blockers.length} blockers): ${blockers
+              .slice(0, 2)
+              .map((b) => `[${b.ruleId}] ${b.message}`)
+              .join('; ')}`,
+          });
+          continue;
+        }
+      }
+
+      // Auto-complete remaining micro-steps after gate passed (recording current commit SHA)
+      if (autoCompleteSteps) {
+        const latestTask = getTaskById(db, item.task.id);
+        if (latestTask) {
+          for (const st of latestTask.steps) {
+            if (!st.done) {
+              completeStep(db, item.wtControlPaths, config, latestTask.id, st.id, actor);
+            }
+          }
+        }
+      }
+
+      // Submit task
+      let submitted: TaskRecord;
+      try {
+        submitted = submitTask(db, item.wtControlPaths, config, {
+          taskId: item.task.id,
+          actor,
+        });
+      } catch (subErr) {
+        outcomes.push({
+          taskId: item.task.id,
+          title: item.task.title,
+          rigor: item.task.rigor,
+          worktreePath: item.wtPath,
+          branch: item.branch,
+          status: 'error',
+          relayExitCode: res.exitCode,
+          durationMs: res.durationMs,
+          gatePassed: gateReport?.passed,
+          finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
+          detail: `Submit failed: ${subErr instanceof Error ? subErr.message : String(subErr)}`,
+        });
+        continue;
+      }
+
+      // Optional cross-model review relay for L2 tasks
+      let reviewDecision: 'approve' | 'reject' | undefined;
+      if (submitted.status === 'reviewing' && opts.reviewTarget) {
+        try {
+          const revRes = await runCrossModelRelayAsync(db, paths, config, {
+            taskId: item.task.id,
+            target: opts.reviewTarget,
+            mode: 'review',
+            actor: `wave-reviewer-${opts.reviewTarget}`,
+            timeoutSec: opts.timeoutSec ?? 120,
+            commandOverride: opts.reviewCommandOverride,
+            cwdOverride: item.wtPath,
+          });
+          reviewDecision = revRes.verdict?.decision;
+          if (reviewDecision === 'reject') {
+            outcomes.push({
+              taskId: item.task.id,
+              title: item.task.title,
+              rigor: item.task.rigor,
+              worktreePath: item.wtPath,
+              branch: item.branch,
+              status: 'review_rejected',
+              relayExitCode: res.exitCode,
+              durationMs: res.durationMs + revRes.durationMs,
+              gatePassed: gateReport?.passed ?? true,
+              reviewDecision: 'reject',
+              finalTaskStatus: getTaskById(db, item.task.id)?.status ?? submitted.status,
+              detail: `Rejected by ${opts.reviewTarget}: ${revRes.verdict?.summary ?? 'see verdict'}`,
+            });
+            continue;
+          }
+        } catch (revErr) {
+          outcomes.push({
+            taskId: item.task.id,
+            title: item.task.title,
+            rigor: item.task.rigor,
+            worktreePath: item.wtPath,
+            branch: item.branch,
+            status: 'error',
+            relayExitCode: res.exitCode,
+            durationMs: res.durationMs,
+            gatePassed: gateReport?.passed ?? true,
+            finalTaskStatus: getTaskById(db, item.task.id)?.status ?? submitted.status,
+            detail: `Review relay failed: ${revErr instanceof Error ? revErr.message : String(revErr)}`,
+          });
+          continue;
+        }
+      }
+
+      outcomes.push({
+        taskId: item.task.id,
+        title: item.task.title,
+        rigor: item.task.rigor,
+        worktreePath: item.wtPath,
+        branch: item.branch,
+        status: 'completed',
+        relayExitCode: res.exitCode,
+        durationMs: res.durationMs,
+        gatePassed: gateReport?.passed ?? true,
+        reviewDecision,
+        finalTaskStatus: getTaskById(db, item.task.id)?.status ?? submitted.status,
+        detail: `Completed and passed gate (${getTaskById(db, item.task.id)?.status ?? submitted.status})`,
+      });
+    }
+
+    let mergeReport: MergeQueueReport | undefined;
+    if (autoMerge && paths.isGitRepo) {
+      const mergeIds = outcomes
+        .filter(
+          (o) =>
+            o.status === 'completed' &&
+            (o.finalTaskStatus === 'done' || o.finalTaskStatus === 'merge_ready'),
+        )
+        .map((o) => o.taskId);
+      if (mergeIds.length > 0) {
+        const targetBranch = getCurrentBranch(paths.mainRepoRoot);
+        mergeReport = runMergeQueue(db, paths, config, {
+          taskIds: mergeIds,
+          targetBranch,
+          actor: `${actor}-merger`,
+          cleanup: true,
+        });
+      }
+    }
+
+    wavesExecuted.push({
+      waveNumber: waveNum,
+      taskIds: runnable.map((t) => t.id),
+      outcomes,
+      mergeReport,
+    });
+
+    const anySucceeded = outcomes.some((o) => o.status === 'completed');
+    if (!autoMerge) {
+      stoppedReason = 'wave_completed_awaiting_merge';
+      break;
+    }
+    if (!anySucceeded || (mergeReport && mergeReport.mergedCount === 0)) {
+      stoppedReason = 'no_progress_in_wave';
+      break;
+    }
+  }
+
+  const finalPlan = computeExecutionWaves(listAllTasks(db), { includeDraft: true });
+  const finishedAt = nowIso();
+  const summary: WaveRunSummary = {
+    startedAt,
+    finishedAt,
+    dryRun: Boolean(opts.dryRun),
+    target: opts.target,
+    reviewTarget: opts.reviewTarget,
+    concurrency,
+    autoMerge,
+    reapedStaleClaims: reapRes.reaped,
+    wavesExecuted,
+    remainingPending: finalPlan.totalPending,
+    stoppedReason,
+  };
+
+  saveWaveStatusSnapshot(db, {
+    state: 'finished',
+    ...summary,
+  });
+
+  return summary;
+}

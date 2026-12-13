@@ -35,6 +35,7 @@ Use this skill whenever designing a feature, refactoring a module, bootstrapping
      - 2–8 atomic sequential \`steps\`.
      - Concrete \`acs\` with objective runnable \`verify\` commands whenever possible.
      - Structured OpenSpec \`deltaMarkdown\` using \`### ADDED\` / \`### MODIFIED\` / \`### REMOVED\` with \`#### REQ-<DOMAIN>-NN: <title>\` and **Given / When / Then** scenarios (verify any \`MODIFIED\`/\`REMOVED\` \`REQ-*\` exists in the Living Spec).
+   - **Multi-task DAG plan**: when breaking work into 2+ coordinated tasks, author a declarative YAML plan and validate/create atomically via \`lt plan apply <plan.yaml>\` (or \`task(action="plan", planYaml="...")\`), which rejects dependency cycles and previews conflict-free parallel waves.
    - If you directly edit \`.lattice/specs/changes/<taskId>.md\` on disk while drafting, ALWAYS run \`spec(action="sync", taskId=...)\` to refresh SQLite and \`specHash\`.
 4. **Mechanically Validate & Lock**
    - Run \`spec(action="validate", taskId=...)\` (checks schema, anti-laziness placeholders, AC verifiability, Delta consistency against Living Specs, and \`ground\` symbol/path existence). Fix every \`block\` issue.
@@ -63,6 +64,7 @@ Follow this disciplined loop for any feature, refactor, or bugfix:
    - If the same error occurs twice, STOP blind edits: check \`memory(action="search")\` for vaccines, inspect real symbols with \`ground(action="slice")\`, or inspect/restore via \`checkpoint(action="diff"|"rollback")\`. Record the root cause with \`memory(action="save_lesson")\` once fixed.
 4. **Gate & Finish**
    - Run \`gate(action="run")\` until green on current \`HEAD\`, then \`task(action="submit")\` (or \`directPush: true\` for cross-machine audit).
+   - **Multi-task Parallel Waves**: inspect conflict-free waves via \`lt wave plan\` (or \`task(action="waves")\`), dispatch parallel isolated worktrees via \`lt wave run --target <client> --auto-merge\`, drain finished branches safely via \`lt merge-queue\`, and gracefully return stalled work via \`lt task release <id>\` / \`lt task reap\`.
    - Call \`handoff(action="finish")\` to save a clean session breakpoint and \`task(action="archive")\` once done/merged to fold delta specs into \`.lattice/specs/\`.
 `;
 

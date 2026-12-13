@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import { buildTaskExplainBrief } from '../context/explain.js';
 import { buildHandoffPacket } from '../context/handoff.js';
@@ -192,6 +192,207 @@ function invokeHeadlessAgent(
   const exitCode = res.status ?? (res.signal ? 124 : 1);
 
   return { exitCode, output, durationMs, modelFamily: driver.modelFamily };
+}
+
+function invokeHeadlessAgentAsync(
+  target: RelayTarget,
+  prompt: string,
+  cwd: string,
+  timeoutSec: number,
+  commandOverride?: string,
+  extraEnv?: Record<string, string>,
+): Promise<{ exitCode: number; output: string; durationMs: number; modelFamily: ModelFamily }> {
+  const driver = resolveRelayDriver(target, prompt);
+  const envOverride = process.env[`LATTICE_RELAY_CMD_${target.toUpperCase()}`];
+  const shellCmd = commandOverride?.trim() || envOverride?.trim() || null;
+  const start = Date.now();
+  const maxBytes = 10 * 1024 * 1024;
+
+  return new Promise((resolve) => {
+    const env = {
+      ...process.env,
+      ...extraEnv,
+      LATTICE_RELAY_PROMPT: prompt,
+      LATTICE_RELAY_TARGET: target,
+    };
+
+    const child = shellCmd
+      ? spawn(shellCmd, { cwd, shell: true, stdio: ['pipe', 'pipe', 'pipe'], env })
+      : spawn(driver.command, driver.args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
+
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let totalBytes = 0;
+    let timedOut = false;
+    let settled = false;
+
+    const appendChunk = (arr: Buffer[], chunk: Buffer) => {
+      if (totalBytes >= maxBytes) return;
+      const remaining = maxBytes - totalBytes;
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      arr.push(slice);
+      totalBytes += slice.length;
+    };
+
+    child.stdout?.on('data', (c: Buffer) => appendChunk(outChunks, c));
+    child.stderr?.on('data', (c: Buffer) => appendChunk(errChunks, c));
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore
+      }
+      setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ignore
+        }
+      }, 2000).unref();
+    }, timeoutSec * 1000);
+
+    const finish = (code: number | null, errMsg?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const stdout = Buffer.concat(outChunks).toString('utf8');
+      const stderr = Buffer.concat(errChunks).toString('utf8');
+      const output = `${stdout}${stderr ? `\n${stderr}` : ''}${
+        errMsg ? `\n[Relay Error] ${errMsg}` : ''
+      }${timedOut ? `\n[Relay Timeout after ${timeoutSec}s]` : ''}`.trim();
+      resolve({
+        exitCode: timedOut ? 124 : (code ?? 1),
+        output,
+        durationMs: Date.now() - start,
+        modelFamily: driver.modelFamily,
+      });
+    };
+
+    child.on('error', (err) => finish(1, err.message));
+    child.on('close', (code) => finish(code));
+
+    try {
+      if (shellCmd) {
+        child.stdin?.write(prompt);
+      }
+      child.stdin?.end();
+    } catch {
+      // Ignore broken pipe if child exited early
+    }
+  });
+}
+
+function finalizeRelayOutcome(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  opts: RunRelayOptions,
+  prompt: string,
+  execRes: { exitCode: number; output: string; durationMs: number; modelFamily: ModelFamily },
+): RelayResult {
+  const actor = opts.actor ?? `relay-${opts.target}`;
+
+  if (opts.mode === 'diagnose' && execRes.exitCode === 0 && execRes.output) {
+    const ses = saveSessionMemory(db, paths, config, {
+      actor,
+      taskId: opts.taskId,
+      topicKey: `relay:diagnose:${opts.taskId}`,
+      summary: `[Relay/${opts.target}] ${execRes.output.slice(0, 600)}`,
+      nextStep: 'Apply relay diagnosis and re-run verification',
+    });
+    return {
+      taskId: opts.taskId,
+      target: opts.target,
+      mode: opts.mode,
+      modelFamily: execRes.modelFamily,
+      dryRun: false,
+      exitCode: execRes.exitCode,
+      durationMs: execRes.durationMs,
+      prompt,
+      rawOutput: execRes.output,
+      sessionId: ses.id,
+    };
+  }
+
+  if ((opts.mode === 'review' || opts.mode === 'verify') && execRes.exitCode === 0) {
+    const parsed = extractVerdictJson(execRes.output);
+    const recorded = recordVerdict(db, paths, config, {
+      taskId: opts.taskId,
+      kind: opts.mode,
+      decision: parsed.decision,
+      actor,
+      role: opts.mode === 'review' ? 'reviewer' : 'verifier',
+      modelFamily: execRes.modelFamily,
+      summary: parsed.summary || `Cross-model ${opts.mode} by ${opts.target}`,
+      findings: parsed.findings,
+    });
+    return {
+      taskId: opts.taskId,
+      target: opts.target,
+      mode: opts.mode,
+      modelFamily: execRes.modelFamily,
+      dryRun: false,
+      exitCode: execRes.exitCode,
+      durationMs: execRes.durationMs,
+      prompt,
+      rawOutput: execRes.output,
+      verdict: recorded.verdict,
+      escalated: recorded.escalated,
+    };
+  }
+
+  return {
+    taskId: opts.taskId,
+    target: opts.target,
+    mode: opts.mode,
+    modelFamily: execRes.modelFamily,
+    dryRun: false,
+    exitCode: execRes.exitCode,
+    durationMs: execRes.durationMs,
+    prompt,
+    rawOutput: execRes.output,
+  };
+}
+
+/**
+ * Asynchronous Cross-Model Headless Relay used by the parallel Wave Runner so multiple
+ * worktree agents execute concurrently across CPU cores without blocking the event loop.
+ */
+export async function runCrossModelRelayAsync(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  opts: RunRelayOptions,
+): Promise<RelayResult> {
+  const prompt = buildRelayPrompt(db, paths, config, opts.taskId, opts.mode);
+  const driver = resolveRelayDriver(opts.target, prompt);
+
+  if (opts.dryRun) {
+    return {
+      taskId: opts.taskId,
+      target: opts.target,
+      mode: opts.mode,
+      modelFamily: driver.modelFamily,
+      dryRun: true,
+      exitCode: 0,
+      durationMs: 0,
+      prompt,
+      rawOutput: '',
+    };
+  }
+
+  const execRes = await invokeHeadlessAgentAsync(
+    opts.target,
+    prompt,
+    opts.cwdOverride ?? paths.worktreeRoot,
+    opts.timeoutSec ?? 120,
+    opts.commandOverride,
+    { LATTICE_TASK_ID: opts.taskId },
+  );
+
+  return finalizeRelayOutcome(db, paths, config, opts, prompt, execRes);
 }
 
 /**

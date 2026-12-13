@@ -160,7 +160,71 @@ export function saveLesson(
     });
   }
 
+  // Clear matching doom-loop vaccine candidate once crystallized
+  if (lesson.errorFingerprint) {
+    try {
+      db.prepare('DELETE FROM runtime_counters WHERE scope_key = ?').run(
+        `vaccine_candidate:${lesson.errorFingerprint}`,
+      );
+    } catch {
+      // Non-fatal
+    }
+  }
+
   return lesson;
+}
+
+export interface VaccineCandidate {
+  errorFingerprint: string;
+  failCount: number;
+  taskId: string | null;
+  command: string;
+  curedAt: string;
+}
+
+export function listVaccineCandidates(db: DatabaseSync, limit = 10): VaccineCandidate[] {
+  const rows = db
+    .prepare(
+      `SELECT scope_key, value_int, value_text, updated_at
+       FROM runtime_counters
+       WHERE scope_key LIKE 'vaccine_candidate:%'
+       ORDER BY updated_at DESC LIMIT ?`,
+    )
+    .all(limit) as Array<{
+    scope_key: string;
+    value_int: number;
+    value_text: string;
+    updated_at: string;
+  }>;
+
+  const out: VaccineCandidate[] = [];
+  for (const r of rows) {
+    const fp = r.scope_key.slice('vaccine_candidate:'.length);
+    try {
+      const data = JSON.parse(r.value_text || '{}') as {
+        fp?: string;
+        taskId?: string | null;
+        command?: string;
+        curedAt?: string;
+      };
+      out.push({
+        errorFingerprint: data.fp || fp,
+        failCount: Number(r.value_int ?? 0),
+        taskId: data.taskId ?? null,
+        command: data.command ?? '',
+        curedAt: data.curedAt || r.updated_at,
+      });
+    } catch {
+      out.push({
+        errorFingerprint: fp,
+        failCount: Number(r.value_int ?? 0),
+        taskId: null,
+        command: '',
+        curedAt: r.updated_at,
+      });
+    }
+  }
+  return out;
 }
 
 export function recallRecentSessions(
@@ -285,16 +349,146 @@ export interface MemorySearchHit {
   id: string;
   title: string;
   snippet: string;
+  matchMode?: 'fts' | 'cjk' | 'alias';
+  score?: number;
 }
 
-function sanitizeFtsQuery(raw: string): string {
-  const tokens = raw
-    .replace(/["'*():^-]/g, ' ')
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0);
-  if (tokens.length === 0) return '';
-  return tokens.map((t) => `"${t}"`).join(' OR ');
+const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
+const ASCII_WORD_RE = /[a-zA-Z0-9_./:-]+/g;
+
+/**
+ * Compact zero-dependency bilingual engineering concept clusters for cross-language recall
+ * (e.g., querying "鉴权" recalls "JWT auth middleware", querying "concurrency" recalls "并发锁").
+ * Teams can extend this map via `memory.aliases` in `.lattice/lattice.yaml`.
+ */
+const BUILTIN_ALIAS_GROUPS: ReadonlyArray<readonly string[]> = [
+  ['鉴权', '认证', '登录', 'auth', 'authn', 'jwt', 'oauth', 'token', 'bearer'],
+  ['权限', '授权', '角色', 'rbac', 'acl', 'authz', 'permission', 'role'],
+  ['并发', '竞态', '互斥', '锁', 'concurrency', 'race', 'lock', 'mutex', 'lease', 'parallel'],
+  ['缓存', 'cache', 'redis', 'memo', 'invalidation'],
+  ['数据库', '迁移', '建表', 'database', 'db', 'sql', 'sqlite', 'postgres', 'migration', 'schema'],
+  ['循环依赖', '环依赖', '死锁', 'circular', 'cycle', 'deadlock'],
+  ['回滚', '撤回', '快照', 'rollback', 'revert', 'checkpoint', 'restore', 'fork'],
+  ['超时', '重试', '熔断', 'timeout', 'retry', 'circuit', 'breaker', 'backoff', 'ttl'],
+  ['门禁', '校验', '拦截', '守卫', 'gate', 'lint', 'guard', 'validate', 'boundary'],
+  ['测试', '单测', '变异', 'test', 'vitest', 'jest', 'pytest', 'mutation', 'tdd', 'spec'],
+  ['编排', '调度', '波次', '依赖', 'orchestration', 'dag', 'wave', 'schedule', 'pipeline', 'plan'],
+  ['合并', '冲突', '变基', 'merge', 'conflict', 'rebase', 'worktree'],
+  ['记忆', '疫苗', '复盘', 'memory', 'vaccine', 'lesson', 'autodream', 'recall'],
+  ['性能', '延迟', '优化', 'latency', 'perf', 'benchmark', 'bundle', 'fast'],
+  ['密钥', '脱敏', '安全', 'secret', 'security', 'entropy', 'sanitize', 'xss', 'csrf'],
+  ['日志', '追踪', '排查', 'log', 'trace', 'debug', 'diagnose', 'replay'],
+  ['接口', '契约', '协议', 'api', 'contract', 'http', 'sse', 'rpc', 'mcp'],
+  ['配置', '环境变量', 'config', 'yaml', 'env'],
+  ['报错', '异常', '崩溃', '指纹', 'error', 'exception', 'crash', 'fingerprint', 'doom'],
+  ['前端', '界面', '看板', '组件', 'ui', 'frontend', 'react', 'html', 'css', 'svg', 'warroom'],
+  ['规范', '活文档', 'openspec', 'living', 'spec', 'stale'],
+  ['提交', '分支', 'git', 'commit', 'branch', 'diff', 'sha'],
+  ['接力', '赛马', '交接', '子代理', 'relay', 'arena', 'handoff', 'subagent'],
+  ['心跳', '回收', '释放', '僵尸', 'heartbeat', 'reap', 'release', 'stale', 'claim'],
+  ['导入', '符号', '幻觉', 'import', 'symbol', 'hallucination', 'tsconfig', 'blast'],
+];
+
+function containsCjk(text: string): boolean {
+  CJK_RUN_RE.lastIndex = 0;
+  return CJK_RUN_RE.test(text);
+}
+
+function escapeLikePattern(term: string): string {
+  return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function sanitizeFtsTokens(tokens: string[]): string {
+  const cleaned = tokens
+    .map((t) => t.replace(/["'*():^]/g, ' ').trim())
+    .filter((t) => t.length > 0 && !containsCjk(t));
+  if (cleaned.length === 0) return '';
+  return [...new Set(cleaned)].map((t) => `"${t}"`).join(' OR ');
+}
+
+function extractQueryTerms(
+  raw: string,
+  config?: LatticeConfig,
+): {
+  rawLower: string;
+  asciiTerms: string[];
+  cjkTerms: string[];
+  aliasTerms: string[];
+} {
+  const trimmed = raw.trim();
+  const rawLower = trimmed.toLowerCase();
+
+  const asciiSet = new Set<string>();
+  for (const m of trimmed.matchAll(ASCII_WORD_RE)) {
+    const tok = m[0].toLowerCase();
+    if (tok.length >= 2 || trimmed.length <= 2) asciiSet.add(tok);
+  }
+
+  const cjkSet = new Set<string>();
+  for (const m of trimmed.matchAll(CJK_RUN_RE)) {
+    const run = m[0];
+    cjkSet.add(run);
+    // Split 4+ char CJK phrases into overlapping 2-char bigrams so partial CJK queries recall reliably
+    if (run.length >= 4) {
+      for (let i = 0; i <= run.length - 2 && cjkSet.size < 10; i++) {
+        cjkSet.add(run.slice(i, i + 2));
+      }
+    }
+  }
+
+  const baseTerms = new Set<string>([...asciiSet, ...cjkSet]);
+  const aliasSet = new Set<string>();
+
+  const applyCluster = (cluster: readonly string[]) => {
+    const lowerCluster = cluster.map((c) => c.toLowerCase().trim()).filter(Boolean);
+    const matched = lowerCluster.some((entry) => {
+      if (baseTerms.has(entry)) return true;
+      if (containsCjk(entry) && entry.length >= 2 && rawLower.includes(entry)) return true;
+      return false;
+    });
+    if (!matched) return;
+    for (const entry of lowerCluster) {
+      if (!baseTerms.has(entry) && aliasSet.size < 14) {
+        aliasSet.add(entry);
+      }
+    }
+  };
+
+  for (const group of BUILTIN_ALIAS_GROUPS) {
+    applyCluster(group);
+  }
+
+  const customAliases = config?.memory?.aliases;
+  if (customAliases) {
+    for (const [key, vals] of Object.entries(customAliases)) {
+      applyCluster([key, ...vals]);
+    }
+  }
+
+  return {
+    rawLower,
+    asciiTerms: [...asciiSet],
+    cjkTerms: [...cjkSet],
+    aliasTerms: [...aliasSet],
+  };
+}
+
+function buildSnippetAround(text: string, needles: string[], maxLen = 140): string {
+  const compact = text.replace(/\s+/g, ' ').trim();
+  if (compact.length <= maxLen) return compact;
+  const lower = compact.toLowerCase();
+  let matchIdx = -1;
+  for (const n of needles) {
+    const idx = lower.indexOf(n.toLowerCase());
+    if (idx >= 0) {
+      matchIdx = idx;
+      break;
+    }
+  }
+  if (matchIdx < 0) return compact.slice(0, maxLen) + '...';
+  const start = Math.max(0, matchIdx - Math.floor(maxLen / 3));
+  const end = Math.min(compact.length, start + maxLen);
+  return `${start > 0 ? '...' : ''}${compact.slice(start, end)}${end < compact.length ? '...' : ''}`;
 }
 
 export function searchMemory(
@@ -302,95 +496,286 @@ export function searchMemory(
   paths: RepoPaths,
   query: string,
   limit = 10,
+  config?: LatticeConfig,
 ): MemorySearchHit[] {
   indexLivingSpecs(db, paths);
-  const ftsQuery = sanitizeFtsQuery(query);
-  if (!ftsQuery) return [];
+  const { rawLower, asciiTerms, cjkTerms, aliasTerms } = extractQueryTerms(query, config);
+  if (!rawLower) return [];
 
-  const hits: MemorySearchHit[] = [];
-
-  try {
-    const sessRows = db
-      .prepare(
-        `SELECT s.id, s.summary, s.next_step, s.branch
-         FROM sessions_fts f
-         JOIN sessions s ON s.id = f.id
-         WHERE sessions_fts MATCH ? AND s.superseded_by IS NULL
-         LIMIT ?`,
-      )
-      .all(ftsQuery, limit) as Array<Record<string, unknown>>;
-    for (const r of sessRows) {
-      hits.push({
-        source: 'session',
-        id: String(r.id),
-        title: `session(${String(r.branch || 'main')})`,
-        snippet: `${String(r.summary)}${r.next_step ? ` -> Next: ${String(r.next_step)}` : ''}`,
-      });
+  const byKey = new Map<string, MemorySearchHit & { score: number }>();
+  const addHit = (hit: MemorySearchHit, score: number) => {
+    const key = `${hit.source}:${hit.id}`;
+    const prev = byKey.get(key);
+    if (!prev || score > prev.score) {
+      byKey.set(key, { ...hit, score });
     }
-  } catch {
-    // Fallback ignored
-  }
+  };
 
-  try {
-    const lessonRows = db
-      .prepare(
-        `SELECT l.id, l.trigger_text, l.rule_text, l.fix_pattern
-         FROM lessons_fts f
-         JOIN lessons l ON l.id = f.id
-         WHERE lessons_fts MATCH ? AND l.superseded_by IS NULL
-         LIMIT ?`,
-      )
-      .all(ftsQuery, limit) as Array<Record<string, unknown>>;
-    for (const r of lessonRows) {
-      hits.push({
-        source: 'lesson',
-        id: String(r.id),
-        title: String(r.trigger_text),
-        snippet: `${String(r.rule_text)}${r.fix_pattern ? ` | Fix: ${String(r.fix_pattern)}` : ''}`,
-      });
+  const runFtsChannel = (ftsQuery: string, mode: 'fts' | 'alias', baseScore: number) => {
+    if (!ftsQuery) return;
+    try {
+      const sessRows = db
+        .prepare(
+          `SELECT s.id, s.summary, s.next_step, s.branch
+           FROM sessions_fts f
+           JOIN sessions s ON s.id = f.id
+           WHERE sessions_fts MATCH ? AND s.superseded_by IS NULL
+           LIMIT ?`,
+        )
+        .all(ftsQuery, limit) as Array<Record<string, unknown>>;
+      for (const r of sessRows) {
+        addHit(
+          {
+            source: 'session',
+            id: String(r.id),
+            title: `session(${String(r.branch || 'main')})`,
+            snippet: `${String(r.summary)}${r.next_step ? ` -> Next: ${String(r.next_step)}` : ''}`,
+            matchMode: mode,
+          },
+          baseScore,
+        );
+      }
+    } catch {
+      // Fallback ignored
     }
-  } catch {
-    // Ignore
-  }
 
-  try {
-    const specRows = db
-      .prepare(
-        `SELECT rel_path, domain, snippet(specs_fts, 2, '[', ']', '...', 16) AS snip
-         FROM specs_fts
-         WHERE specs_fts MATCH ?
-         LIMIT ?`,
-      )
-      .all(ftsQuery, limit) as Array<Record<string, unknown>>;
-    for (const r of specRows) {
-      hits.push({
-        source: 'spec',
-        id: String(r.rel_path),
-        title: `spec:${String(r.domain)}`,
-        snippet: String(r.snip ?? ''),
-      });
+    try {
+      const lessonRows = db
+        .prepare(
+          `SELECT l.id, l.trigger_text, l.rule_text, l.fix_pattern, l.hit_count
+           FROM lessons_fts f
+           JOIN lessons l ON l.id = f.id
+           WHERE lessons_fts MATCH ? AND l.superseded_by IS NULL
+           LIMIT ?`,
+        )
+        .all(ftsQuery, limit) as Array<Record<string, unknown>>;
+      for (const r of lessonRows) {
+        const hitBoost = Math.min(15, Number(r.hit_count ?? 0) * 2);
+        addHit(
+          {
+            source: 'lesson',
+            id: String(r.id),
+            title: String(r.trigger_text),
+            snippet: `${String(r.rule_text)}${r.fix_pattern ? ` | Fix: ${String(r.fix_pattern)}` : ''}`,
+            matchMode: mode,
+          },
+          baseScore + 5 + hitBoost,
+        );
+      }
+    } catch {
+      // Ignore
     }
-  } catch {
-    // Ignore
+
+    try {
+      const specRows = db
+        .prepare(
+          `SELECT rel_path, domain, snippet(specs_fts, 2, '[', ']', '...', 16) AS snip
+           FROM specs_fts
+           WHERE specs_fts MATCH ?
+           LIMIT ?`,
+        )
+        .all(ftsQuery, limit) as Array<Record<string, unknown>>;
+      for (const r of specRows) {
+        addHit(
+          {
+            source: 'spec',
+            id: String(r.rel_path),
+            title: `spec:${String(r.domain)}`,
+            snippet: String(r.snip ?? ''),
+            matchMode: mode,
+          },
+          baseScore - 2,
+        );
+      }
+    } catch {
+      // Ignore
+    }
+  };
+
+  // Channel 1: Fast FTS5 for direct ASCII terms + expanded ASCII aliases
+  const directFts = sanitizeFtsTokens(asciiTerms);
+  if (directFts) {
+    runFtsChannel(directFts, 'fts', 100);
+  }
+  const aliasFts = sanitizeFtsTokens(aliasTerms);
+  if (aliasFts) {
+    runFtsChannel(aliasFts, 'alias', 68);
   }
 
-  // Also search current-state key/value facts
-  const like = `%${query.trim()}%`;
-  const stateRows = db
-    .prepare(
-      'SELECT topic_key, value FROM memory_state WHERE topic_key LIKE ? OR value LIKE ? LIMIT ?',
-    )
-    .all(like, like, limit) as Array<{ topic_key: string; value: string }>;
-  for (const r of stateRows) {
-    hits.push({
-      source: 'state',
-      id: r.topic_key,
-      title: `state:${r.topic_key}`,
-      snippet: r.value,
-    });
+  // Channel 2: CJK / Substring parameterized LIKE recall (zero-dependency fix for 2+ char CJK terms)
+  const likePrimaryTerms =
+    cjkTerms.length > 0
+      ? cjkTerms
+      : byKey.size < limit
+        ? [rawLower, ...asciiTerms].slice(0, 4)
+        : [];
+  const likeAliasTerms = aliasTerms.filter((t) => containsCjk(t)).slice(0, 6);
+
+  const runLikeChannel = (terms: string[], mode: 'fts' | 'cjk' | 'alias', baseScore: number) => {
+    if (terms.length === 0) return;
+    const patterns = terms.slice(0, 8).map((t) => `%${escapeLikePattern(t)}%`);
+
+    // Sessions LIKE recall
+    const sessWhere = patterns
+      .map(
+        () =>
+          `(summary LIKE ? ESCAPE '\\' OR decisions_json LIKE ? ESCAPE '\\' OR open_loops_json LIKE ? ESCAPE '\\' OR next_step LIKE ? ESCAPE '\\' OR COALESCE(topic_key, '') LIKE ? ESCAPE '\\')`,
+      )
+      .join(' OR ');
+    const sessArgs: Array<string | number> = [];
+    for (const pat of patterns) sessArgs.push(pat, pat, pat, pat, pat);
+    sessArgs.push(limit);
+    try {
+      const sessRows = db
+        .prepare(
+          `SELECT id, branch, summary, decisions_json, next_step
+           FROM sessions
+           WHERE superseded_by IS NULL AND (${sessWhere})
+           ORDER BY created_at DESC LIMIT ?`,
+        )
+        .all(...sessArgs) as Array<Record<string, unknown>>;
+      for (const r of sessRows) {
+        const summary = String(r.summary);
+        const exactBonus = summary.toLowerCase().includes(rawLower) ? 14 : 0;
+        addHit(
+          {
+            source: 'session',
+            id: String(r.id),
+            title: `session(${String(r.branch || 'main')})`,
+            snippet: buildSnippetAround(
+              `${summary}${r.next_step ? ` -> Next: ${String(r.next_step)}` : ''}`,
+              terms,
+            ),
+            matchMode: mode,
+          },
+          baseScore + exactBonus,
+        );
+      }
+    } catch {
+      // Ignore
+    }
+
+    // Lessons LIKE recall
+    const lessonWhere = patterns
+      .map(
+        () =>
+          `(trigger_text LIKE ? ESCAPE '\\' OR rule_text LIKE ? ESCAPE '\\' OR fix_pattern LIKE ? ESCAPE '\\' OR COALESCE(topic_key, '') LIKE ? ESCAPE '\\')`,
+      )
+      .join(' OR ');
+    const lessonArgs: Array<string | number> = [];
+    for (const pat of patterns) lessonArgs.push(pat, pat, pat, pat);
+    lessonArgs.push(limit);
+    try {
+      const lessonRows = db
+        .prepare(
+          `SELECT id, trigger_text, rule_text, fix_pattern, hit_count
+           FROM lessons
+           WHERE superseded_by IS NULL AND (${lessonWhere})
+           ORDER BY hit_count DESC, created_at DESC LIMIT ?`,
+        )
+        .all(...lessonArgs) as Array<Record<string, unknown>>;
+      for (const r of lessonRows) {
+        const trigger = String(r.trigger_text);
+        const rule = String(r.rule_text);
+        const fix = String(r.fix_pattern ?? '');
+        const titleBonus = trigger.toLowerCase().includes(rawLower) ? 16 : 0;
+        const hitBoost = Math.min(15, Number(r.hit_count ?? 0) * 2);
+        addHit(
+          {
+            source: 'lesson',
+            id: String(r.id),
+            title: trigger,
+            snippet: buildSnippetAround(`${rule}${fix ? ` | Fix: ${fix}` : ''}`, terms),
+            matchMode: mode,
+          },
+          baseScore + 5 + titleBonus + hitBoost,
+        );
+      }
+    } catch {
+      // Ignore
+    }
+
+    // Living specs LIKE recall (reads directly from specs_fts shadow table without disk I/O)
+    const specWhere = patterns
+      .map(() => `(domain LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')`)
+      .join(' OR ');
+    const specArgs: Array<string | number> = [];
+    for (const pat of patterns) specArgs.push(pat, pat);
+    specArgs.push(limit);
+    try {
+      const specRows = db
+        .prepare(
+          `SELECT rel_path, domain, body
+           FROM specs_fts
+           WHERE ${specWhere}
+           LIMIT ?`,
+        )
+        .all(...specArgs) as Array<Record<string, unknown>>;
+      for (const r of specRows) {
+        const domain = String(r.domain);
+        const body = String(r.body ?? '');
+        const domainBonus = domain.toLowerCase().includes(rawLower) ? 12 : 0;
+        addHit(
+          {
+            source: 'spec',
+            id: String(r.rel_path),
+            title: `spec:${domain}`,
+            snippet: buildSnippetAround(body, terms),
+            matchMode: mode,
+          },
+          baseScore - 2 + domainBonus,
+        );
+      }
+    } catch {
+      // Ignore
+    }
+  };
+
+  if (likePrimaryTerms.length > 0) {
+    runLikeChannel(likePrimaryTerms, containsCjk(query) ? 'cjk' : 'fts', 96);
+  }
+  if (likeAliasTerms.length > 0) {
+    runLikeChannel(likeAliasTerms, 'alias', 66);
   }
 
-  return hits.slice(0, limit);
+  // Channel 3: Current-state bi-temporal facts (direct + CJK + aliases)
+  const stateDirectTerms = [rawLower, ...cjkTerms, ...asciiTerms].slice(0, 6);
+  const stateAliasTerms = aliasTerms.slice(0, 8);
+  const queryStateFacts = (terms: string[], mode: 'fts' | 'cjk' | 'alias', baseScore: number) => {
+    if (terms.length === 0) return;
+    const patterns = terms.map((t) => `%${escapeLikePattern(t)}%`);
+    const where = patterns
+      .map(() => `(topic_key LIKE ? ESCAPE '\\' OR value LIKE ? ESCAPE '\\')`)
+      .join(' OR ');
+    const args: Array<string | number> = [];
+    for (const pat of patterns) args.push(pat, pat);
+    args.push(limit);
+    try {
+      const stateRows = db
+        .prepare(`SELECT topic_key, value FROM memory_state WHERE ${where} LIMIT ?`)
+        .all(...args) as Array<{ topic_key: string; value: string }>;
+      for (const r of stateRows) {
+        const keyBonus = r.topic_key.toLowerCase().includes(rawLower) ? 15 : 0;
+        addHit(
+          {
+            source: 'state',
+            id: r.topic_key,
+            title: `state:${r.topic_key}`,
+            snippet: r.value,
+            matchMode: mode,
+          },
+          baseScore + keyBonus,
+        );
+      }
+    } catch {
+      // Ignore
+    }
+  };
+
+  queryStateFacts(stateDirectTerms, containsCjk(query) ? 'cjk' : 'fts', 98);
+  queryStateFacts(stateAliasTerms, 'alias', 65);
+
+  return [...byKey.values()].sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
 export interface TimelineEntry {

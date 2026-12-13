@@ -108,6 +108,8 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
            status = ?,
            assignee = ?,
            assignee_model = ?,
+           claim_expires_at = ?,
+           last_heartbeat_at = ?,
            last_implementer = ?,
            last_implementer_model = ?,
            branch = COALESCE(?, branch),
@@ -120,6 +122,8 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
         String(p.status ?? 'in_progress'),
         evt.actor,
         typeof p.modelFamily === 'string' ? p.modelFamily : 'other',
+        typeof p.claimExpiresAt === 'string' ? p.claimExpiresAt : null,
+        evt.ts,
         evt.actor,
         typeof p.modelFamily === 'string' ? p.modelFamily : 'other',
         typeof p.branch === 'string' ? p.branch : null,
@@ -129,6 +133,23 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
         evt.ts,
         id,
       );
+      break;
+    }
+
+    case 'task.released': {
+      const id = String(evt.taskId ?? p.id ?? '');
+      if (!id) return;
+      // Intentionally preserve last_implementer & last_implementer_model so RBAC anti-self-review remains intact
+      db.prepare(
+        `UPDATE tasks SET
+           status = ?,
+           assignee = NULL,
+           assignee_model = NULL,
+           claim_expires_at = NULL,
+           last_heartbeat_at = NULL,
+           updated_at = ?
+         WHERE id = ?`,
+      ).run(String(p.status ?? 'open'), evt.ts, id);
       break;
     }
 
@@ -550,6 +571,8 @@ export function rowToTask(row: Record<string, unknown>): TaskRecord {
     },
     assignee: row.assignee ? String(row.assignee) : null,
     assigneeModel: row.assignee_model ? (String(row.assignee_model) as ModelFamily) : null,
+    claimExpiresAt: row.claim_expires_at ? String(row.claim_expires_at) : null,
+    lastHeartbeatAt: row.last_heartbeat_at ? String(row.last_heartbeat_at) : null,
     lastImplementer: row.last_implementer ? String(row.last_implementer) : null,
     lastImplementerModel: row.last_implementer_model
       ? (String(row.last_implementer_model) as ModelFamily)

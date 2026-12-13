@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { LatticeConfig, LocalIdentity, TaskRecord } from '../schema/index.js';
 import { indexSingleRepoFile } from '../context/repo-map.js';
+import { collectDependencyContext } from '../context/handoff.js';
 import { storeLogOutput } from '../context/log-sandbox.js';
 import {
   checkFileBoundaries,
@@ -30,7 +31,7 @@ import {
   shortHash,
   type RepoPaths,
 } from '../util/index.js';
-import { getNextStep, resolveActiveTask } from '../workflow/index.js';
+import { getNextStep, heartbeatTask, resolveActiveTask } from '../workflow/index.js';
 import { listCheckpoints } from '../workspace/checkpoint.js';
 import { getActiveLease } from '../workspace/lock.js';
 import { findFileReservationCollision } from '../workspace/worktree.js';
@@ -302,6 +303,18 @@ function handleSessionStart(
     if (implRefs.length > 0) {
       lines.push(`ReadSlices: ${implRefs.slice(0, 5).join(', ')} (use lt slice / ground)`);
     }
+    if (task.dependsOn.length > 0) {
+      const upstream = collectDependencyContext(db, task, 3);
+      if (upstream.length > 0) {
+        const compactUp = upstream
+          .map(
+            (u) =>
+              `${u.taskId}: ${u.summary}${u.decisions.length > 0 ? ` [${u.decisions.slice(0, 2).join('; ')}]` : ''}`,
+          )
+          .join(' | ');
+        lines.push(`Upstream: ${compactUp}`);
+      }
+    }
   } else {
     lines.push(
       `Repo: ${path.basename(paths.mainRepoRoot)} | Branch: ${branch || 'n/a'} | No active task`,
@@ -365,8 +378,9 @@ function handlePreTool(
 ): HookDecision {
   const tool = input.toolName ?? '';
 
-  // Track tool call budget if task is active
+  // Track tool call budget & silently renew claim heartbeat if task is active
   if (task) {
+    heartbeatTask(db, task.id, config.budget.defaultClaimTtlSec);
     const budgetKey = `budget:${task.id}`;
     const cur = getCounter(db, budgetKey);
     const nextCount = cur.count + 1;
@@ -648,8 +662,34 @@ function handlePostTool(
         );
       }
     } else {
-      // Clear error streak on success
-      setCounter(db, `err_streak:${task?.id ?? 'repo'}`, 0, '');
+      // Clear error streak on success; if a recurring Doom-Loop error was just cured, surface a Vaccine Candidate
+      const streakKey = `err_streak:${task?.id ?? 'repo'}`;
+      const prev = getCounter(db, streakKey);
+      if (prev.count >= config.budget.maxConsecutiveSameError && prev.text) {
+        const existingVaccine = db
+          .prepare(
+            'SELECT id FROM lessons WHERE error_fingerprint = ? AND superseded_by IS NULL LIMIT 1',
+          )
+          .get(prev.text) as { id: string } | undefined;
+        if (!existingVaccine) {
+          const cmdHint = (input.command ?? 'shell').slice(0, 80);
+          notices.push(
+            `[Vaccine Candidate] Resolved recurring error (${prev.text}, failed ${prev.count}x). Crystallize fix: lt mem lesson "<root cause>" --fingerprint ${prev.text} --trigger "${cmdHint}" --fix "<exact fix>"`,
+          );
+          setCounter(
+            db,
+            `vaccine_candidate:${prev.text}`,
+            prev.count,
+            JSON.stringify({
+              fp: prev.text,
+              taskId: task?.id ?? null,
+              command: cmdHint,
+              curedAt: nowIso(),
+            }),
+          );
+        }
+      }
+      setCounter(db, streakKey, 0, '');
     }
   }
 
@@ -693,6 +733,15 @@ function handleSubagentStart(
     task.denyGlobs.length > 0 ? `Deny: ${task.denyGlobs.join(', ')}` : '',
     refs.length > 0 ? `ContextSlices: ${refs.slice(0, 6).join(', ')}` : '',
   ].filter(Boolean);
+
+  if (task.dependsOn.length > 0) {
+    const upstream = collectDependencyContext(db, task, 2);
+    for (const u of upstream) {
+      lines.push(
+        `Upstream(${u.taskId}): ${u.summary}${u.decisions.length > 0 ? ` | Decisions: ${u.decisions.slice(0, 2).join('; ')}` : ''}`,
+      );
+    }
+  }
 
   // Inject matching vaccines for task's primary allowed path
   const firstAllow = task.allowGlobs[0]?.replace(/\*+$/, 'index.ts');
