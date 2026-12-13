@@ -24,6 +24,7 @@
     "@lattice/adapters": "workspace:*",
     "@lattice/core": "workspace:*",
     "@lattice/mcp": "workspace:*",
+    "@lattice/ui": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.12.0",
     "@types/node": "^24.0.0",
     "esbuild": "^0.28.2",

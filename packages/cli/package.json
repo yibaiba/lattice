@@ -17,6 +17,7 @@
     "@lattice/adapters": "workspace:*",
     "@lattice/core": "workspace:*",
     "@lattice/mcp": "workspace:*",
+    "@lattice/ui": "workspace:*",
     "commander": "^13.1.0"
   }
 }

@@ -4,6 +4,7 @@
     { "path": "packages/core" },
     { "path": "packages/adapters" },
     { "path": "packages/mcp" },
+    { "path": "packages/ui" },
     { "path": "packages/cli" }
   ]
 }

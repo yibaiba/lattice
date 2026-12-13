@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import { Command } from 'commander';
 import {
+  applyRulePackToRepo,
   initProject,
+  listAvailableRulePacks,
   uninstallProject,
   upgradeProject,
   type AdapterTarget,
@@ -89,6 +91,7 @@ import {
   type TaskStatus,
 } from '@lattice/core';
 import { startLatticeMcpStdio } from '@lattice/mcp';
+import { startWarRoomServer } from '@lattice/ui';
 
 function printOut(data: unknown, asJson: boolean, humanText?: string): void {
   if (asJson) {
@@ -159,6 +162,10 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--opencode', 'Configure OpenCode')
     .option('--pi', 'Configure Pi coding agent (.pi/extensions, skills, mcp)')
     .option('--all', 'Configure all supported clients')
+    .option(
+      '--pack <name...>',
+      'Apply team rule packs (e.g. ts-esm-strict, nestjs-layered, python-pytest)',
+    )
     .action((opts) => {
       const res = initProject({
         cwd: globalCwd(),
@@ -170,6 +177,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
         actor: opts.user as string | undefined,
         modelFamily: opts.model as ModelFamily | undefined,
         commandBin: opts.bin as string | undefined,
+        packs: opts.pack as string[] | undefined,
       });
       printOut(
         res,
@@ -1815,6 +1823,53 @@ export async function runMainCli(argv: string[]): Promise<void> {
       } finally {
         db.close();
       }
+    });
+
+  const packCmd = program
+    .command('pack')
+    .description('Manage reusable declarative Team Rule Packs (builtin, repo, or global)');
+
+  packCmd.command('list').action(() => {
+    const paths = resolveRepoPaths(globalCwd());
+    const packs = listAvailableRulePacks(paths);
+    printOut(
+      packs,
+      globalJson(),
+      packs
+        .map((p) => `${p.name.padEnd(18)} [${p.source}] (${p.ruleCount} rules) — ${p.description}`)
+        .join('\n'),
+    );
+  });
+
+  packCmd.command('apply <nameOrPath>').action((nameOrPath: string) => {
+    const paths = resolveRepoPaths(globalCwd());
+    const res = applyRulePackToRepo(paths, nameOrPath);
+    printOut(
+      res,
+      globalJson(),
+      `Applied rule pack '${res.pack.name}' (+${res.addedRules.length} rules, +${res.addedForbiddenPaths.length} forbidden paths)`,
+    );
+  });
+
+  program
+    .command('ui')
+    .description('Start zero-dependency local Lattice War Room Control Plane (127.0.0.1 + SSE)')
+    .option('--port <n>', 'Local HTTP port', '4173')
+    .option('--host <addr>', 'Bind address (default loopback only)', '127.0.0.1')
+    .action(async (opts) => {
+      const handle = await startWarRoomServer({
+        cwd: globalCwd(),
+        host: opts.host as string,
+        port: Number.parseInt(opts.port as string, 10),
+      });
+      process.stdout.write(`Lattice War Room listening on ${handle.url}\nPress Ctrl+C to stop.\n`);
+      await new Promise<void>((resolve) => {
+        const stop = () => {
+          void handle.close().finally(resolve);
+        };
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+      });
     });
 
   program

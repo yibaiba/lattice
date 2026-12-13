@@ -4,7 +4,12 @@
     "rootDir": "src",
     "outDir": "dist"
   },
-  "references": [{ "path": "../core" }, { "path": "../adapters" }, { "path": "../mcp" }],
+  "references": [
+    { "path": "../core" },
+    { "path": "../adapters" },
+    { "path": "../mcp" },
+    { "path": "../ui" }
+  ],
   "include": ["src/**/*.ts"],
   "exclude": ["src/**/*.test.ts"]
 }

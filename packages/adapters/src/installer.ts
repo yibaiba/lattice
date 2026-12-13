@@ -17,6 +17,7 @@ import {
   type SyncMode,
 } from '@lattice/core';
 import { buildAutoConfig, type DetectedRepoProfile } from './detect.js';
+import { mergeRulePackIntoConfig, resolveRulePack } from './packs.js';
 import { renderPiExtension } from './pi-extension.js';
 import {
   AGENTS_MD_SNIPPET,
@@ -40,6 +41,7 @@ export interface InitOptions {
   actor?: string;
   modelFamily?: ModelFamily;
   commandBin?: string;
+  packs?: string[];
 }
 
 export interface PlannedAction {
@@ -375,6 +377,31 @@ export function initProject(opts: InitOptions): InitResult {
     const auto = buildAutoConfig(paths.worktreeRoot, syncMode);
     configToWrite = auto.config;
     profile = auto.profile;
+  }
+
+  // Apply requested declarative Rule Packs (e.g. ts-esm-strict, nestjs-layered, python-pytest)
+  if (opts.packs && opts.packs.length > 0) {
+    const baseCfg = fs.existsSync(paths.configPath) ? loadConfig(paths) : configToWrite;
+    let current = baseCfg;
+    for (const packName of opts.packs) {
+      const pack = resolveRulePack(paths, packName);
+      if (!pack) {
+        throw new Error(
+          `Unknown rule pack: '${packName}'. Run 'lt pack list' to inspect available packs.`,
+        );
+      }
+      const merged = mergeRulePackIntoConfig(current, pack);
+      current = merged.config;
+      actions.push({
+        op: 'update',
+        path: paths.configPath,
+        detail: `Applied rule pack '${pack.name}' (+${merged.addedRules.length} rules)`,
+      });
+    }
+    configToWrite = current;
+    if (fs.existsSync(paths.configPath) && !dryRun) {
+      saveConfig(paths, configToWrite);
+    }
   }
 
   // 1. Minimal Git-tracked .lattice/ footprint (only 3 concepts + .gitattributes/.gitignore)

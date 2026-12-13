@@ -1,0 +1,756 @@
+/**
+ * Renders the zero-dependency local Lattice War Room Control Plane HTML page.
+ * Uses native CSS `color-scheme: light dark` + `light-dark()` tokens with fallbacks,
+ * native `<dialog>` modals via `showModal()`, and strict textContent DOM rendering (zero XSS sinks).
+ */
+export function renderWarRoomHtml(): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Lattice War Room</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg-light: #f6f7f9;
+      --bg-dark: #0d1117;
+      --panel-light: #ffffff;
+      --panel-dark: #161b22;
+      --border-light: #d0d7de;
+      --border-dark: #30363d;
+      --text-light: #1f2328;
+      --text-dark: #e6edf3;
+      --muted-light: #59636e;
+      --muted-dark: #8b949e;
+      --accent-light: #0969da;
+      --accent-dark: #58a6ff;
+      --ok-light: #1a7f37;
+      --ok-dark: #3fb950;
+      --warn-light: #9a6700;
+      --warn-dark: #d29922;
+      --bad-light: #cf222e;
+      --bad-dark: #f85149;
+
+      --bg: var(--bg-light);
+      --panel: var(--panel-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --ok: var(--ok-light);
+      --warn: var(--warn-light);
+      --bad: var(--bad-light);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --panel: var(--panel-dark);
+        --border: var(--border-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --ok: var(--ok-dark);
+        --warn: var(--warn-dark);
+        --bad: var(--bad-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --panel: light-dark(var(--panel-light), var(--panel-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --ok: light-dark(var(--ok-light), var(--ok-dark));
+        --warn: light-dark(var(--warn-light), var(--warn-dark));
+        --bad: light-dark(var(--bad-light), var(--bad-dark));
+      }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+    }
+    .shell {
+      display: grid;
+      grid-template-columns: 240px 1fr;
+      min-height: 100vh;
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+    .live-dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--ok);
+    }
+    .repo-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .repo-btn {
+      text-align: left;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .repo-btn[aria-current="true"] {
+      border-color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 12%, transparent);
+    }
+    .repo-meta {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    main {
+      padding: 20px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+      gap: 10px;
+    }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-val { font-size: 20px; font-weight: 700; margin-top: 2px; }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+    }
+    .tab-btn {
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      font-weight: 600;
+    }
+    .tab-btn[aria-selected="true"] {
+      color: var(--text);
+      border-color: var(--border);
+      background: var(--panel);
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: minmax(300px, 1fr) minmax(360px, 1.3fr);
+      gap: 16px;
+      align-items: start;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .card h2 {
+      margin: 0 0 10px;
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .task-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 8px;
+      cursor: pointer;
+      display: block;
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      color: var(--text);
+    }
+    .task-item[aria-selected="true"] {
+      border-color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 10%, transparent);
+    }
+    .pill {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      margin-right: 4px;
+    }
+    .pill-ok { color: var(--ok); border-color: var(--ok); }
+    .pill-warn { color: var(--warn); border-color: var(--warn); }
+    .pill-bad { color: var(--bad); border-color: var(--bad); }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 10px 0;
+    }
+    button.btn {
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button.btn-primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    button.btn-danger { color: var(--bad); border-color: var(--bad); }
+    pre.box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      max-height: 360px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    th, td {
+      text-align: left;
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .muted { color: var(--muted); }
+    .status-banner {
+      font-size: 12px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+    }
+    dialog {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      max-width: 480px;
+      width: 92vw;
+    }
+    dialog:modal { overscroll-behavior: contain; }
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.55);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+    dialog h1 { margin: 0 0 10px; font-size: 16px; }
+    dialog label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+    dialog input, dialog select, dialog textarea {
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+    }
+    .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+    .hidden { display: none; }
+    @media (max-width: 860px) {
+      .shell { grid-template-columns: 1fr; }
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside>
+      <div class="brand">
+        <span>Lattice War Room</span>
+        <span class="live-dot" id="sse-dot" title="Live SSE connected"></span>
+      </div>
+      <div class="muted" style="font-size:12px;">Registered Repositories</div>
+      <div class="repo-list" id="repo-list"></div>
+      <button type="button" class="btn" id="refresh-btn">Refresh Now</button>
+    </aside>
+
+    <main>
+      <div id="toast" class="status-banner hidden" role="status" aria-live="polite"></div>
+      <section class="kpis" id="kpis"></section>
+
+      <nav class="tabs" role="tablist" aria-label="War Room views">
+        <button type="button" class="tab-btn" data-tab="tasks" aria-selected="true">Tasks &amp; Audit</button>
+        <button type="button" class="tab-btn" data-tab="specs" aria-selected="false">Specs &amp; Worktrees</button>
+        <button type="button" class="tab-btn" data-tab="memory" aria-selected="false">Memory &amp; Model Radar</button>
+      </nav>
+
+      <section id="panel-tasks" class="grid-2">
+        <div class="card">
+          <h2>Tasks</h2>
+          <div id="task-list"></div>
+        </div>
+        <div class="card">
+          <h2>Intent Review &amp; Flight Replay</h2>
+          <div id="task-detail"><p class="muted">Select a task to inspect Explain Brief, Flight Replay, or record an Approve/Reject verdict.</p></div>
+        </div>
+      </section>
+
+      <section id="panel-specs" class="grid-2 hidden">
+        <div class="card">
+          <h2>Living &amp; Change Specs</h2>
+          <div id="specs-box"></div>
+        </div>
+        <div class="card">
+          <h2>Worktrees, Locks &amp; Checkpoints</h2>
+          <div id="ws-box"></div>
+        </div>
+      </section>
+
+      <section id="panel-memory" class="grid-2 hidden">
+        <div class="card">
+          <h2>Model Telemetry Radar</h2>
+          <div id="telemetry-box"></div>
+          <h2 style="margin-top:16px;">Vaccine Graduation Queue</h2>
+          <div id="grad-box"></div>
+        </div>
+        <div class="card">
+          <h2>Pinned Bi-Temporal Facts &amp; Doctor</h2>
+          <div id="facts-box"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="reject-dialog" aria-labelledby="reject-title">
+    <h1 id="reject-title">Record Rejection Verdict</h1>
+    <form method="dialog" id="reject-form">
+      <label for="reject-kind">Verdict Kind</label>
+      <select id="reject-kind">
+        <option value="review">review</option>
+        <option value="verify">verify</option>
+      </select>
+      <label for="reject-sev">Severity</label>
+      <select id="reject-sev">
+        <option value="major">major</option>
+        <option value="blocker">blocker</option>
+        <option value="minor">minor</option>
+        <option value="nit">nit</option>
+      </select>
+      <label for="reject-msg">Finding Reason</label>
+      <textarea id="reject-msg" rows="3" required placeholder="Describe concrete defect or missing AC..."></textarea>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="btn" autofocus>Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-danger">Submit Reject</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module">
+    const state = { repo: null, tab: 'tasks', selectedTaskId: null, snapshot: null, sse: null };
+
+    const $ = (id) => document.getElementById(id);
+    const el = (tag, attrs = {}, children = []) => {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'className') node.className = v;
+        else if (k === 'text') node.textContent = v;
+        else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
+        else node.setAttribute(k, String(v));
+      }
+      for (const c of children) {
+        node.append(typeof c === 'string' ? document.createTextNode(c) : c);
+      }
+      return node;
+    };
+
+    function showToast(msg) {
+      const t = $('toast');
+      t.textContent = msg;
+      t.classList.remove('hidden');
+      setTimeout(() => t.classList.add('hidden'), 4000);
+    }
+
+    async function apiGet(url) {
+      const r = await fetch(url);
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || 'Request failed');
+      return data;
+    }
+
+    async function apiPost(url, body) {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || 'Action failed');
+      return data;
+    }
+
+    function pillClass(status) {
+      if (['done', 'merged', 'archived', 'gated', 'merge_ready', 'FRESH', 'OK'].includes(status)) return 'pill pill-ok';
+      if (['escalated', 'rework', 'STALE', 'FAIL'].includes(status)) return 'pill pill-bad';
+      return 'pill pill-warn';
+    }
+
+    function renderSnapshot(snap) {
+      state.snapshot = snap;
+      if (!state.repo) state.repo = snap.activeRepo.repoRoot;
+
+      const repoList = $('repo-list');
+      repoList.replaceChildren(
+        ...snap.repos.map((r) =>
+          el('button', {
+            type: 'button',
+            className: 'repo-btn',
+            'aria-current': r.repoRoot === snap.activeRepo.repoRoot ? 'true' : 'false',
+            onClick: () => {
+              state.repo = r.repoRoot;
+              state.selectedTaskId = null;
+              loadSnapshot();
+              connectSse();
+            },
+          }, [
+            el('div', { text: r.repoName }),
+            el('div', { className: 'repo-meta', text: r.branch + ' · active:' + r.activeTasks + ' esc:' + r.escalatedTasks + ' stale:' + r.staleSpecs }),
+          ])
+        )
+      );
+
+      const st = snap.activeRepo.status;
+      const stats = snap.activeRepo.stats;
+      $('kpis').replaceChildren(
+        ...[
+          ['Active', String(st.activeTasks)],
+          ['Ready', String(st.readyTasks)],
+          ['Escalated', String(st.escalatedTasks)],
+          ['Gate Pass', stats.gatePassRate + '%'],
+          ['Hook Avg', stats.avgHookLatencyMs + 'ms'],
+          ['Saved Logs', Math.round(stats.savedLogBytes / 1024) + 'KB'],
+        ].map(([label, val]) =>
+          el('div', { className: 'kpi' }, [
+            el('div', { className: 'kpi-label', text: label }),
+            el('div', { className: 'kpi-val', text: val }),
+          ])
+        )
+      );
+
+      const tasks = snap.activeRepo.tasks || [];
+      const taskList = $('task-list');
+      if (tasks.length === 0) {
+        taskList.replaceChildren(el('p', { className: 'muted', text: 'No tasks yet. Use lt task create or lattice-spec.' }));
+      } else {
+        taskList.replaceChildren(
+          ...tasks.map((t) => {
+            const doneSteps = (t.steps || []).filter((s) => s.done).length;
+            return el('button', {
+              type: 'button',
+              className: 'task-item',
+              'aria-selected': t.id === state.selectedTaskId ? 'true' : 'false',
+              onClick: () => selectTask(t.id),
+            }, [
+              el('div', {}, [
+                el('span', { className: 'pill', text: t.rigor }),
+                el('span', { className: pillClass(t.status), text: t.status }),
+                el('strong', { text: t.title }),
+              ]),
+              el('div', {
+                className: 'repo-meta',
+                text: t.id + (t.assignee ? ' · @' + t.assignee : '') + (t.steps?.length ? ' · steps ' + doneSteps + '/' + t.steps.length : ''),
+              }),
+            ]);
+          })
+        );
+      }
+
+      // Specs & Worktrees
+      const specs = snap.activeRepo.specs;
+      const specsBox = $('specs-box');
+      specsBox.replaceChildren(
+        el('h3', { text: 'Living Specs (' + specs.living.length + ')', style: 'margin:0 0 6px;font-size:13px;' }),
+        specs.living.length === 0
+          ? el('p', { className: 'muted', text: 'None' })
+          : el('table', {}, [
+              el('thead', {}, [el('tr', {}, ['Domain', 'Status', 'Reqs', 'Commits'].map((h) => el('th', { text: h })))]),
+              el('tbody', {}, specs.living.map((s) =>
+                el('tr', {}, [
+                  el('td', { text: s.domain }),
+                  el('td', {}, [el('span', { className: pillClass(s.stale ? 'STALE' : 'FRESH'), text: s.stale ? 'STALE' : 'FRESH' })]),
+                  el('td', { text: String(s.requirementCount) }),
+                  el('td', { text: '+' + s.commitsSinceVerified + '/' + s.threshold }),
+                ])
+              )),
+            ]),
+        el('h3', { text: 'Active Change Specs (' + specs.changes.length + ')', style: 'margin:14px 0 6px;font-size:13px;' }),
+        specs.changes.length === 0
+          ? el('p', { className: 'muted', text: 'None' })
+          : el('table', {}, [
+              el('thead', {}, [el('tr', {}, ['Task', 'Status', 'Sync', 'Delta'].map((h) => el('th', { text: h })))]),
+              el('tbody', {}, specs.changes.map((c) =>
+                el('tr', {}, [
+                  el('td', { text: c.taskId }),
+                  el('td', { text: c.status }),
+                  el('td', { text: c.dirty ? 'DIRTY' : 'SYNCED' }),
+                  el('td', { text: '+' + c.deltaCounts.added + '/~' + c.deltaCounts.modified + '/-' + c.deltaCounts.removed }),
+                ])
+              )),
+            ])
+      );
+
+      const wsBox = $('ws-box');
+      wsBox.replaceChildren(
+        el('p', { className: 'muted', text: 'Worktrees: ' + snap.activeRepo.worktrees.length + ' · Leases: ' + snap.activeRepo.leases.length + ' · Checkpoints: ' + snap.activeRepo.checkpoints.length }),
+        ...snap.activeRepo.checkpoints.slice(0, 8).map((c) =>
+          el('div', { className: 'task-item', style: 'cursor:default;' }, [
+            el('div', { text: c.id + ' [' + c.label + '] tree=' + c.treeSha.slice(0, 8) }),
+            el('div', { className: 'actions' }, [
+              el('button', {
+                type: 'button',
+                className: 'btn',
+                text: 'Time-Travel Fork Here',
+                onClick: async () => {
+                  try {
+                    const res = await apiPost('/api/ForkCheckpoint', {
+                      repo: state.repo,
+                      checkpointId: c.id,
+                      reason: 'Forked via War Room UI',
+                    });
+                    showToast('Forked back to ' + res.rollback.target.id + ' (backup: ' + (res.rollback.safetyCheckpoint?.id || 'n/a') + ')');
+                    await loadSnapshot();
+                  } catch (e) {
+                    showToast('Error: ' + e.message);
+                  }
+                },
+              }),
+            ]),
+          ])
+        )
+      );
+
+      // Memory & Telemetry
+      const tel = snap.activeRepo.modelTelemetry || [];
+      $('telemetry-box').replaceChildren(
+        tel.length === 0
+          ? el('p', { className: 'muted', text: 'No hook telemetry recorded yet.' })
+          : el('table', {}, [
+              el('thead', {}, [el('tr', {}, ['Model', 'Hooks', 'Blocked', 'Halluc', 'Lazy', 'Tasks'].map((h) => el('th', { text: h })))]),
+              el('tbody', {}, tel.map((r) =>
+                el('tr', {}, [
+                  el('td', { text: r.modelFamily }),
+                  el('td', { text: String(r.totalHookEvents) }),
+                  el('td', { text: String(r.blockedCount) }),
+                  el('td', { text: String(r.hallucinationCount) }),
+                  el('td', { text: String(r.antiLazinessCount) }),
+                  el('td', { text: String(r.tasksHandled) }),
+                ])
+              )),
+            ])
+      );
+
+      const grads = snap.activeRepo.graduationCandidates || [];
+      $('grad-box').replaceChildren(
+        grads.length === 0
+          ? el('p', { className: 'muted', text: 'No recurring vaccines ready for graduation (>= 3 hits).' })
+          : el('div', {}, [
+              ...grads.map((g) => el('div', { className: 'task-item', style: 'cursor:default;' }, [
+                el('strong', { text: g.proposedRule.id + ' (' + g.proposedRule.action + ')' }),
+                el('div', { className: 'repo-meta', text: g.rationale + ' — ' + g.lesson.rule }),
+              ])),
+              el('button', {
+                type: 'button',
+                className: 'btn btn-primary',
+                text: 'Graduate All to lattice.yaml Hard Rules',
+                onClick: async () => {
+                  try {
+                    const res = await apiPost('/api/GraduateVaccines', { repo: state.repo, minHits: 3 });
+                    showToast('Graduated ' + res.graduated.length + ' rule(s) into lattice.yaml');
+                    await loadSnapshot();
+                  } catch (e) {
+                    showToast('Error: ' + e.message);
+                  }
+                },
+              }),
+            ])
+      );
+
+      const facts = snap.activeRepo.facts || [];
+      const doc = snap.activeRepo.doctor || [];
+      $('facts-box').replaceChildren(
+        facts.length === 0
+          ? el('p', { className: 'muted', text: 'No pinned bi-temporal facts yet.' })
+          : el('table', {}, [
+              el('thead', {}, [el('tr', {}, ['Key', 'Value', 'Actor'].map((h) => el('th', { text: h })))]),
+              el('tbody', {}, facts.map((f) => el('tr', {}, [el('td', { text: f.topicKey }), el('td', { text: f.value }), el('td', { text: '@' + f.actor })]))),
+            ]),
+        el('h3', { text: 'Doctor Checks', style: 'margin:14px 0 6px;font-size:13px;' }),
+        ...doc.map((d) =>
+          el('div', { style: 'margin-bottom:4px;' }, [
+            el('span', { className: pillClass(d.ok ? 'OK' : 'FAIL'), text: d.ok ? 'OK' : 'FAIL' }),
+            el('span', { text: d.name + ': ' + d.detail }),
+          ])
+        )
+      );
+    }
+
+    async function selectTask(taskId) {
+      state.selectedTaskId = taskId;
+      if (state.snapshot) renderSnapshot(state.snapshot);
+      try {
+        const detail = await apiGet('/api/GetTaskDetail?repo=' + encodeURIComponent(state.repo) + '&taskId=' + encodeURIComponent(taskId));
+        const box = $('task-detail');
+        box.replaceChildren(
+          el('div', { className: 'actions' }, [
+            el('button', {
+              type: 'button',
+              className: 'btn btn-primary',
+              text: 'Approve Review',
+              onClick: async () => {
+                try {
+                  await apiPost('/api/RecordVerdict', {
+                    repo: state.repo,
+                    taskId,
+                    kind: 'review',
+                    decision: 'approve',
+                    actor: 'war-room-admin',
+                    role: 'admin',
+                    summary: 'Approved via Lattice War Room',
+                  });
+                  showToast('Approved ' + taskId);
+                  await loadSnapshot();
+                  await selectTask(taskId);
+                } catch (e) { showToast('Error: ' + e.message); }
+              },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-danger',
+              text: 'Reject...',
+              onClick: () => openRejectDialog(taskId),
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn',
+              text: 'Archive & Merge Spec',
+              onClick: async () => {
+                try {
+                  await apiPost('/api/ArchiveTask', { repo: state.repo, taskId, force: false });
+                  showToast('Archived ' + taskId);
+                  await loadSnapshot();
+                } catch (e) { showToast('Error: ' + e.message); }
+              },
+            }),
+          ]),
+          el('h3', { text: 'Intent Review Brief (lt explain)', style: 'margin:8px 0 4px;font-size:13px;' }),
+          el('pre', { className: 'box', text: detail.explain.markdown }),
+          el('h3', { text: 'Flight Replay (' + detail.replay.anomalies.length + ' anomalies)', style: 'margin:10px 0 4px;font-size:13px;' }),
+          el('pre', { className: 'box', text: detail.replay.summaryText })
+        );
+      } catch (e) {
+        showToast('Error: ' + e.message);
+      }
+    }
+
+    function openRejectDialog(taskId) {
+      const dlg = $('reject-dialog');
+      $('reject-msg').value = '';
+      dlg.returnValue = '';
+      dlg.onclose = async () => {
+        const choice = dlg.returnValue;
+        dlg.returnValue = '';
+        if (choice !== 'confirm') return;
+        const msg = $('reject-msg').value.trim();
+        if (!msg) return;
+        try {
+          await apiPost('/api/RecordVerdict', {
+            repo: state.repo,
+            taskId,
+            kind: $('reject-kind').value,
+            decision: 'reject',
+            actor: 'war-room-admin',
+            role: 'admin',
+            summary: msg,
+            findings: [{ severity: $('reject-sev').value, message: msg }],
+          });
+          showToast('Recorded reject verdict on ' + taskId);
+          await loadSnapshot();
+          await selectTask(taskId);
+        } catch (e) { showToast('Error: ' + e.message); }
+      };
+      dlg.showModal();
+    }
+
+    async function loadSnapshot() {
+      const q = state.repo ? '?repo=' + encodeURIComponent(state.repo) : '';
+      const snap = await apiGet('/api/GetSnapshot' + q);
+      renderSnapshot(snap);
+    }
+
+    function connectSse() {
+      if (state.sse) state.sse.close();
+      const q = state.repo ? '?repo=' + encodeURIComponent(state.repo) : '';
+      const es = new EventSource('/api/SubscribeEvents' + q);
+      es.onmessage = () => { loadSnapshot().catch(() => {}); };
+      es.onerror = () => { $('sse-dot').style.background = 'var(--warn)'; };
+      es.onopen = () => { $('sse-dot').style.background = 'var(--ok)'; };
+      state.sse = es;
+    }
+
+    for (const btn of document.querySelectorAll('.tab-btn')) {
+      btn.addEventListener('click', () => {
+        state.tab = btn.dataset.tab;
+        for (const b of document.querySelectorAll('.tab-btn')) {
+          b.setAttribute('aria-selected', b.dataset.tab === state.tab ? 'true' : 'false');
+        }
+        $('panel-tasks').classList.toggle('hidden', state.tab !== 'tasks');
+        $('panel-specs').classList.toggle('hidden', state.tab !== 'specs');
+        $('panel-memory').classList.toggle('hidden', state.tab !== 'memory');
+      });
+    }
+
+    $('refresh-btn').addEventListener('click', () => loadSnapshot().catch((e) => showToast(e.message)));
+
+    loadSnapshot().then(() => connectSse()).catch((e) => showToast(e.message));
+  </script>
+</body>
+</html>
+`;
+}
