@@ -10,6 +10,8 @@ import {
   acquireLease,
   archiveTask,
   buildHandoffPacket,
+  buildTaskExplainBrief,
+  buildTaskReplay,
   checkStaleSpecs,
   claimTask,
   cleanManagedWorktree,
@@ -22,6 +24,7 @@ import {
   diffSinceCheckpoint,
   ensureSynced,
   finishSessionHandoff,
+  forkFromCheckpoint,
   getAllRegisteredRepoStats,
   getAllRegisteredRepoStatuses,
   getMemoryDetail,
@@ -651,7 +654,9 @@ export async function runMainCli(argv: string[]): Promise<void> {
   // --- gate / ground / submit / review / verify / archive ---
   program
     .command('gate [taskId]')
-    .description('Run 7-in-1 deterministic zero-token gate')
+    .description(
+      'Run 7-in-1 deterministic zero-token gate (with optional targeted diff mutation probe)',
+    )
     .option('--base <ref>', 'Base git ref')
     .option('--staged', 'Check staged files only (for pre-commit hook)', false)
     .option(
@@ -659,6 +664,13 @@ export async function runMainCli(argv: string[]): Promise<void> {
       'Skip long shell commands, run fast diff/secret/laziness/import checks',
       false,
     )
+    .option(
+      '--mutate',
+      'Run isolated targeted diff mutation probe to expose weak/fake tests',
+      false,
+    )
+    .option('--max-mutants <n>', 'Max mutants to probe', '5')
+    .option('--test-cmd <cmd>', 'Explicit test command for mutation probing')
     .action((taskId: string | undefined, opts) => {
       const { paths, config, identity, db } = openCtx(globalCwd());
       try {
@@ -668,6 +680,9 @@ export async function runMainCli(argv: string[]): Promise<void> {
           baseRef: opts.base as string | undefined,
           stagedOnly: Boolean(opts.staged),
           quick: Boolean(opts.quick),
+          mutate: Boolean(opts.mutate),
+          maxMutants: Number.parseInt(opts.maxMutants as string, 10),
+          testCommand: opts.testCmd as string | undefined,
           actor: identity.actor,
         });
         printOut(
@@ -1396,6 +1411,62 @@ export async function runMainCli(argv: string[]): Promise<void> {
       try {
         const res = diffSinceCheckpoint(db, paths, checkpointId);
         printOut(res, globalJson(), res.diff || '(no changes since checkpoint)');
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('explain [taskId]')
+    .description('Generate intent-level human review walkthrough / PR description')
+    .action((taskId?: string) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const id = taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
+        if (!id) throw new Error('No taskId specified and no active task found.');
+        const brief = buildTaskExplainBrief(db, paths, config, id);
+        printOut(brief, globalJson(), brief.markdown.trimEnd());
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('replay [taskId]')
+    .description('Flight Recorder timeline replay with automated anomaly detection')
+    .option('--limit <n>', 'Max timeline entries', '80')
+    .action((taskId: string | undefined, opts) => {
+      const { paths, identity, db } = openCtx(globalCwd());
+      try {
+        const id = taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
+        const replay = buildTaskReplay(db, id, Number.parseInt(opts.limit as string, 10));
+        printOut(replay, globalJson(), replay.summaryText);
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('fork <checkpointId>')
+    .description(
+      'Time-travel fork: reversibly rollback to checkpoint and crystallize a dead-end pitfall vaccine',
+    )
+    .requiredOption('--reason <text>', 'Why this branch/attempt was abandoned')
+    .option('--lesson <rule>', 'Explicit pitfall vaccine rule to avoid repeating this dead-end')
+    .action((checkpointId: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const res = forkFromCheckpoint(db, paths, config, {
+          checkpointId,
+          actor: identity.actor,
+          reason: opts.reason as string,
+          lessonRule: opts.lesson as string | undefined,
+        });
+        printOut(
+          res,
+          globalJson(),
+          `Forked back to ${res.rollback.target.id} (safety backup: ${res.rollback.safetyCheckpoint?.id ?? 'n/a'}, vaccine: ${res.lesson?.id ?? 'none'})`,
+        );
       } finally {
         db.close();
       }

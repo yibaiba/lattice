@@ -5,6 +5,8 @@ import {
   acquireLease,
   archiveTask,
   buildHandoffPacket,
+  buildTaskExplainBrief,
+  buildTaskReplay,
   checkStaleSpecs,
   claimTask,
   cleanManagedWorktree,
@@ -17,6 +19,7 @@ import {
   diffSinceCheckpoint,
   ensureSynced,
   finishSessionHandoff,
+  forkFromCheckpoint,
   getMemoryDetail,
   getMemoryTimeline,
   getReadyTasks,
@@ -47,6 +50,7 @@ import {
   rollbackToCheckpoint,
   runCapturedCommand,
   runDeterministicGate,
+  runTargetedMutationProbe,
   saveLesson,
   saveSessionMemory,
   saveStateFact,
@@ -249,13 +253,16 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
   // 2. gate
   server.tool(
     'gate',
-    'Run deterministic zero-token gates (boundary, anti-laziness, anti-fake-test, secrets, import probe, ACs) or pre-code grounding check',
+    'Run deterministic zero-token gates (boundary, anti-laziness, anti-fake-test, secrets, import probe, ACs), pre-code grounding, targeted diff mutation probe, or intent-level PR explain brief',
     {
-      action: z.enum(['run', 'ground']),
+      action: z.enum(['run', 'ground', 'mutate', 'explain']),
       taskId: z.string().optional(),
       baseRef: z.string().optional(),
       quick: z.boolean().optional(),
       stagedOnly: z.boolean().optional(),
+      mutate: z.boolean().optional(),
+      maxMutants: z.number().int().positive().optional(),
+      testCommand: z.string().optional(),
       manualEvidence: z.record(z.string()).optional(),
     },
     async (args) => {
@@ -268,12 +275,29 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
             if (!task) throw new Error(`Task not found: ${taskId}`);
             return okJson(verifyTaskGrounding(paths.worktreeRoot, task));
           }
+          if (args.action === 'mutate') {
+            return okJson(
+              runTargetedMutationProbe(db, paths, config, {
+                taskId,
+                baseRef: args.baseRef,
+                maxMutants: args.maxMutants,
+                testCommand: args.testCommand,
+              }),
+            );
+          }
+          if (args.action === 'explain') {
+            if (!taskId) throw new Error('taskId is required for gate(action="explain")');
+            return okJson(buildTaskExplainBrief(db, paths, config, taskId));
+          }
           return okJson(
             runDeterministicGate(db, paths, config, {
               taskId,
               baseRef: args.baseRef,
               quick: args.quick,
               stagedOnly: args.stagedOnly,
+              mutate: args.mutate,
+              maxMutants: args.maxMutants,
+              testCommand: args.testCommand,
               actor: identity.actor,
               manualEvidence: args.manualEvidence,
             }),
@@ -335,19 +359,23 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
   // 4. handoff
   server.tool(
     'handoff',
-    'Generate a <300-token cold-start handoff brief or finish a session with an automatic breakpoint',
+    'Generate a <300-token cold-start handoff brief, finish a session with breakpoint, or inspect chronological Flight Recorder replay with anomaly detection',
     {
-      action: z.enum(['get', 'finish']),
+      action: z.enum(['get', 'finish', 'replay']),
       taskId: z.string().optional(),
       summary: z.string().optional(),
       decisions: z.array(z.string()).optional(),
       openLoops: z.array(z.string()).optional(),
       nextStep: z.string().optional(),
+      limit: z.number().int().positive().optional(),
     },
     async (args) => {
       try {
         return withCtx(({ paths, config, identity, db }) => {
           const taskId = args.taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
+          if (args.action === 'replay') {
+            return okJson(buildTaskReplay(db, taskId, args.limit ?? 80));
+          }
           if (args.action === 'get') {
             if (!taskId) throw new Error('taskId is required for handoff(get)');
             return okJson(buildHandoffPacket(db, paths, taskId));
@@ -653,17 +681,19 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
   // 10. checkpoint
   server.tool(
     'checkpoint',
-    'Invisible Git shadow checkpoints: save, list, diff since checkpoint, or safely rollback (always reversible)',
+    'Invisible Git shadow checkpoints: save, list, diff since checkpoint, reversible rollback, or time-travel fork (rollback + dead-end pitfall vaccine)',
     {
-      action: z.enum(['save', 'list', 'diff', 'rollback']),
+      action: z.enum(['save', 'list', 'diff', 'rollback', 'fork']),
       taskId: z.string().optional(),
       label: z.string().optional(),
       checkpointId: z.string().optional(),
       apply: z.boolean().optional(),
+      reason: z.string().optional(),
+      lessonRule: z.string().optional(),
     },
     async (args) => {
       try {
-        return withCtx(({ paths, db }) => {
+        return withCtx(({ paths, config, identity, db }) => {
           if (args.action === 'save') {
             return okJson(createCheckpoint(db, paths, { taskId: args.taskId, label: args.label }));
           }
@@ -673,7 +703,18 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
           if (args.action === 'diff') {
             return okJson(diffSinceCheckpoint(db, paths, args.checkpointId));
           }
-          if (!args.checkpointId) throw new Error('checkpointId is required for rollback');
+          if (!args.checkpointId) throw new Error('checkpointId is required');
+          if (args.action === 'fork') {
+            if (!args.reason) throw new Error('reason is required for checkpoint(action="fork")');
+            return okJson(
+              forkFromCheckpoint(db, paths, config, {
+                checkpointId: args.checkpointId,
+                actor: identity.actor,
+                reason: args.reason,
+                lessonRule: args.lessonRule,
+              }),
+            );
+          }
           return okJson(rollbackToCheckpoint(db, paths, args.checkpointId, Boolean(args.apply)));
         });
       } catch (err) {

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
-import { normalizeErrorFingerprint, nowIso, shortId } from '../util/index.js';
+import { getHeadSha, normalizeErrorFingerprint, nowIso, shortId } from '../util/index.js';
 
 export interface ErrorDiagnostic {
   file?: string;
@@ -129,6 +129,7 @@ export function storeLogOutput(
     exitCode: number;
     durationMs: number;
     taskId?: string;
+    treeSha?: string | null;
   },
 ): LogDigest {
   const runId = shortId('run');
@@ -156,8 +157,8 @@ export function storeLogOutput(
 
   db.prepare(
     `INSERT INTO log_runs(
-      id, task_id, command, exit_code, duration_ms, total_lines, error_fingerprint, digest_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, task_id, command, exit_code, duration_ms, total_lines, error_fingerprint, tree_sha, digest_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     runId,
     opts.taskId ?? null,
@@ -166,6 +167,7 @@ export function storeLogOutput(
     opts.durationMs,
     lines.length,
     errorFingerprint,
+    opts.treeSha ?? null,
     JSON.stringify(digest),
     nowIso(),
   );
@@ -218,13 +220,67 @@ export function runCapturedCommand(
   }`;
   const exitCode = res.status ?? (res.signal ? 124 : 1);
 
+  let treeSha: string | null = null;
+  try {
+    treeSha = getHeadSha(opts.cwd);
+  } catch {
+    treeSha = null;
+  }
+
   return storeLogOutput(db, {
     command: opts.command,
     output: combined,
     exitCode,
     durationMs,
     taskId: opts.taskId,
+    treeSha,
   });
+}
+
+export interface TddProofResult {
+  satisfied: boolean;
+  redRunId: string | null;
+  greenRunId: string | null;
+  command: string | null;
+}
+
+/**
+ * Verifies mechanical TDD Red -> Green proof from captured `log_runs` for a task:
+ * an earlier failing test run (`exit_code !== 0`) followed by a later passing run (`exit_code === 0`).
+ */
+export function verifyTddRedGreenProof(db: DatabaseSync, taskId: string): TddProofResult {
+  const rows = db
+    .prepare(
+      `SELECT id, command, exit_code, created_at
+       FROM log_runs
+       WHERE task_id = ?
+       ORDER BY created_at ASC, rowid ASC`,
+    )
+    .all(taskId) as Array<{ id: string; command: string; exit_code: number; created_at: string }>;
+
+  const firstRedByCmd = new Map<string, string>();
+  for (const r of rows) {
+    const cmdKey = r.command.trim();
+    if (r.exit_code !== 0) {
+      if (!firstRedByCmd.has(cmdKey)) {
+        firstRedByCmd.set(cmdKey, r.id);
+      }
+    } else if (firstRedByCmd.has(cmdKey)) {
+      return {
+        satisfied: true,
+        redRunId: firstRedByCmd.get(cmdKey)!,
+        greenRunId: r.id,
+        command: cmdKey,
+      };
+    }
+  }
+
+  return {
+    satisfied: false,
+    redRunId: firstRedByCmd.size > 0 ? [...firstRedByCmd.values()][0]! : null,
+    greenRunId: null,
+    command: null,
+  };
 }
 
 export function searchLogRun(

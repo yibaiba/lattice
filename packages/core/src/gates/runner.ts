@@ -7,7 +7,8 @@ import {
   type TaskRecord,
 } from '../schema/index.js';
 import { findUnmodifiedDownstreamCallers } from '../context/blast.js';
-import { runCapturedCommand } from '../context/log-sandbox.js';
+import { runCapturedCommand, verifyTddRedGreenProof } from '../context/log-sandbox.js';
+import { runTargetedMutationProbe } from './mutate.js';
 import { appendEvent, getTaskById } from '../store/index.js';
 import {
   getAddedDiffLines,
@@ -29,6 +30,9 @@ export interface RunGateOptions {
   baseRef?: string;
   stagedOnly?: boolean;
   quick?: boolean;
+  mutate?: boolean;
+  maxMutants?: number;
+  testCommand?: string;
   actor: string;
   manualEvidence?: Record<string, string>;
 }
@@ -216,6 +220,38 @@ export function runDeterministicGate(
           logRunId: digest.runId,
         });
       }
+    }
+
+    // 9. Optional mechanical TDD Red -> Green proof for L2 tasks
+    if (task && task.rigor === 'L2' && config.gates.requireTddProofForL2) {
+      const tdd = verifyTddRedGreenProof(db, task.id);
+      if (!tdd.satisfied) {
+        issues.push({
+          gate: 'tdd',
+          ruleId: 'tdd-red-green-missing',
+          severity: 'block',
+          message:
+            'L2 TDD proof required: record at least one failing test run (RED) followed by a passing run (GREEN) via `lt run` / MCP `exec` for the same test command.',
+        });
+      }
+    }
+
+    // 10. Optional Targeted Diff Mutation Probe (--mutate or adaptiveHarness[modelFamily].mutateOnGate)
+    const shouldMutate =
+      Boolean(opts.mutate) ||
+      Boolean(
+        task?.assigneeModel &&
+        task.rigor === 'L2' &&
+        config.adaptiveHarness[task.assigneeModel]?.mutateOnGate,
+      );
+    if (shouldMutate && !issues.some((i) => i.severity === 'block')) {
+      const mut = runTargetedMutationProbe(db, paths, config, {
+        taskId: task?.id,
+        baseRef,
+        maxMutants: opts.maxMutants,
+        testCommand: opts.testCommand,
+      });
+      issues.push(...mut.issues);
     }
   }
 
