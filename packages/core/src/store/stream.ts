@@ -163,18 +163,30 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
       if (!id) return;
       db.prepare(
         `UPDATE tasks SET
+           title = COALESCE(?, title),
+           rigor = COALESCE(?, rigor),
+           domain = COALESCE(?, domain),
            spec_hash = COALESCE(?, spec_hash),
            allow_globs_json = COALESCE(?, allow_globs_json),
            deny_globs_json = COALESCE(?, deny_globs_json),
+           strict_boundary = COALESCE(?, strict_boundary),
+           allow_rules_json = COALESCE(?, allow_rules_json),
+           depends_on_json = COALESCE(?, depends_on_json),
            steps_json = COALESCE(?, steps_json),
            acs_json = COALESCE(?, acs_json),
            context_json = COALESCE(?, context_json),
            updated_at = ?
          WHERE id = ?`,
       ).run(
+        typeof p.title === 'string' ? p.title : null,
+        typeof p.rigor === 'string' ? p.rigor : null,
+        typeof p.domain === 'string' ? p.domain : null,
         typeof p.specHash === 'string' ? p.specHash : null,
         Array.isArray(p.allowGlobs) ? JSON.stringify(p.allowGlobs) : null,
         Array.isArray(p.denyGlobs) ? JSON.stringify(p.denyGlobs) : null,
+        typeof p.strictBoundary === 'boolean' ? (p.strictBoundary ? 1 : 0) : null,
+        Array.isArray(p.allowRules) ? JSON.stringify(p.allowRules) : null,
+        Array.isArray(p.dependsOn) ? JSON.stringify(p.dependsOn) : null,
         Array.isArray(p.steps) ? JSON.stringify(p.steps) : null,
         Array.isArray(p.acs) ? JSON.stringify(p.acs) : null,
         p.context && typeof p.context === 'object' ? JSON.stringify(p.context) : null,

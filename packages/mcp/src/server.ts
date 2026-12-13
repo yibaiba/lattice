@@ -22,14 +22,18 @@ import {
   getRepoStatus,
   getStateFactHistory,
   getTaskById,
+  initLivingSpec,
   listAllTasks,
   listCheckpoints,
   listLeases,
   listManagedWorktrees,
+  listSpecs,
   listStateFacts,
   loadConfig,
   loadLocalIdentity,
+  markSpecVerified,
   openStateDb,
+  promoteChangeSpecToReady,
   queryRepoMap,
   readLogLines,
   recallRecentSessions,
@@ -47,9 +51,12 @@ import {
   saveStateFact,
   searchLogRun,
   searchMemory,
+  showSpec,
   sliceReference,
   submitTask,
+  syncChangeSpec,
   transitionTask,
+  validateChangeSpec,
   verifyTaskGrounding,
 } from '@lattice/core';
 
@@ -67,7 +74,7 @@ function errText(err: unknown) {
 }
 
 /**
- * Creates the Lattice MCP Server with exactly 10 high-signal orthogonal tools and 3 read-only resources.
+ * Creates the Lattice MCP Server with 11 high-signal orthogonal tools and 3 read-only resources.
  */
 export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
   const server = new McpServer({
@@ -130,6 +137,17 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
           }),
         )
         .optional(),
+      goal: z.string().optional(),
+      nonGoals: z.array(z.string()).optional(),
+      deltaMarkdown: z.string().optional(),
+      context: z
+        .object({
+          common: z.array(z.string()).optional(),
+          implement: z.array(z.string()).optional(),
+          review: z.array(z.string()).optional(),
+          debug: z.array(z.string()).optional(),
+        })
+        .optional(),
       stepId: z.string().optional(),
       status: z.string().optional(),
       directPush: z.boolean().optional(),
@@ -158,6 +176,10 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
                   dependsOn: args.dependsOn,
                   steps: args.steps,
                   acs: args.acs,
+                  goal: args.goal,
+                  nonGoals: args.nonGoals,
+                  deltaMarkdown: args.deltaMarkdown,
+                  context: args.context,
                   actor,
                   role: args.role,
                 }),
@@ -642,6 +664,121 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
           }
           if (!args.checkpointId) throw new Error('checkpointId is required for rollback');
           return okJson(rollbackToCheckpoint(db, paths, args.checkpointId, Boolean(args.apply)));
+        });
+      } catch (err) {
+        return errText(err);
+      }
+    },
+  );
+
+  // 11. spec
+  server.tool(
+    'spec',
+    'OpenSpec Living Specs & Change Spec authoring lifecycle: init baseline living spec, list, show, sync disk edits (RBAC-checked), validate (anti-laziness + anti-hallucination), ready (atomic sync+validate+lock), stale, verify_fresh',
+    {
+      action: z.enum([
+        'init',
+        'list',
+        'show',
+        'sync',
+        'validate',
+        'ready',
+        'stale',
+        'verify_fresh',
+      ]),
+      domain: z.string().optional(),
+      target: z.string().optional(),
+      taskId: z.string().optional(),
+      title: z.string().optional(),
+      summary: z.string().optional(),
+      tracks: z.array(z.string()).optional(),
+      staleThresholdCommits: z.number().int().positive().optional(),
+      requirements: z
+        .array(
+          z.object({
+            id: z.string().optional(),
+            title: z.string(),
+            body: z.string().optional(),
+          }),
+        )
+        .optional(),
+      overwrite: z.boolean().optional(),
+      actor: z.string().optional(),
+      role: z
+        .enum(['architect', 'implementer', 'reviewer', 'verifier', 'merger', 'admin'])
+        .optional(),
+      force: z.boolean().optional(),
+    },
+    async (args) => {
+      try {
+        return withCtx(({ paths, config, identity, db }) => {
+          const actor = args.actor ?? identity.actor;
+          switch (args.action) {
+            case 'init': {
+              if (!args.domain) throw new Error('domain is required for spec(action="init")');
+              return okJson(
+                initLivingSpec(db, paths, {
+                  domain: args.domain,
+                  title: args.title,
+                  summary: args.summary,
+                  tracks: args.tracks,
+                  staleThresholdCommits: args.staleThresholdCommits,
+                  requirements: args.requirements,
+                  overwrite: args.overwrite,
+                }),
+              );
+            }
+            case 'list':
+              return okJson(listSpecs(db, paths));
+            case 'show': {
+              const target = args.target ?? args.taskId ?? args.domain;
+              if (!target) {
+                throw new Error('target, taskId, or domain is required for spec(action="show")');
+              }
+              const doc = showSpec(db, paths, target);
+              if (!doc) throw new Error(`Spec not found: ${target}`);
+              return okJson(doc);
+            }
+            case 'sync': {
+              const id = args.taskId ?? args.target;
+              if (!id) throw new Error('taskId is required for spec(action="sync")');
+              return okJson(
+                syncChangeSpec(db, paths, config, {
+                  taskId: id,
+                  actor,
+                  role: args.role,
+                  force: args.force,
+                }),
+              );
+            }
+            case 'validate': {
+              const id = args.taskId ?? args.target ?? resolveActiveTask(db, paths, actor)?.id;
+              if (!id) throw new Error('taskId is required for spec(action="validate")');
+              return okJson(validateChangeSpec(db, paths, id));
+            }
+            case 'ready': {
+              const id = args.taskId ?? args.target;
+              if (!id) throw new Error('taskId is required for spec(action="ready")');
+              return okJson(
+                promoteChangeSpecToReady(db, paths, config, {
+                  taskId: id,
+                  actor,
+                  role: args.role,
+                }),
+              );
+            }
+            case 'stale':
+              return okJson(checkStaleSpecs(db, paths));
+            case 'verify_fresh': {
+              const target = args.domain ?? args.target;
+              if (!target) {
+                throw new Error('domain or target is required for spec(action="verify_fresh")');
+              }
+              const sha = markSpecVerified(paths, target);
+              if (!sha) throw new Error(`Living spec not found: ${target}`);
+              return okJson({ domain: target, verifiedAtSha: sha });
+            }
+          }
         });
       } catch (err) {
         return errText(err);

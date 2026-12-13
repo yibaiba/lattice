@@ -67,6 +67,7 @@ describe('Antigravity (AGY) Native Plugin & Protojson Hooks + Gemini CLI PreComp
     expect(fs.existsSync(path.join(pluginDir, 'plugin.json'))).toBe(true);
     expect(fs.existsSync(path.join(pluginDir, 'mcp_config.json'))).toBe(true);
     expect(fs.existsSync(path.join(pluginDir, 'hooks.json'))).toBe(true);
+    expect(fs.existsSync(path.join(pluginDir, 'skills', 'lattice-spec', 'SKILL.md'))).toBe(true);
     expect(fs.existsSync(path.join(pluginDir, 'skills', 'lattice-dev', 'SKILL.md'))).toBe(true);
     expect(fs.existsSync(path.join(pluginDir, 'skills', 'lattice-audit', 'SKILL.md'))).toBe(true);
 

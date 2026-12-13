@@ -350,6 +350,57 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
         return { content: [{ type: 'text', text: res.output || '(empty)' }], isError: !res.ok };
       },
     });
+
+    pi.registerTool({
+      name: 'lattice_spec',
+      label: 'Lattice Spec',
+      description:
+        'OpenSpec Living Specs & Change Spec lifecycle: list, show, init baseline living spec, sync disk edits, validate (anti-laziness + grounding), ready (sync+validate+lock), or check stale.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'show', 'init', 'sync', 'validate', 'ready', 'stale'],
+          },
+          target: { type: 'string' },
+          domain: { type: 'string' },
+          taskId: { type: 'string' },
+          tracks: { type: 'array', items: { type: 'string' } },
+          summary: { type: 'string' },
+        },
+        required: ['action'],
+      },
+      async execute(_id, params, _signal, _onUpdate, ctx) {
+        const cwd = ctx?.cwd ?? process.cwd();
+        const act = String(params.action ?? 'list');
+        let cliArgs: string[] = ['--json', 'spec', 'list'];
+        if (act === 'show') {
+          cliArgs = ['--json', 'spec', 'show', String(params.target ?? params.taskId ?? params.domain ?? '')];
+        } else if (act === 'init') {
+          const tracks = Array.isArray(params.tracks) ? (params.tracks as string[]) : [];
+          cliArgs = [
+            '--json',
+            'spec',
+            'init',
+            String(params.domain ?? params.target ?? ''),
+            ...(params.summary ? ['--summary', String(params.summary)] : []),
+            ...(tracks.length > 0 ? ['--tracks', ...tracks] : []),
+          ];
+        } else if (act === 'sync') {
+          cliArgs = ['--json', 'spec', 'sync', String(params.taskId ?? params.target ?? '')];
+        } else if (act === 'validate') {
+          const id = params.taskId ?? params.target;
+          cliArgs = ['--json', 'spec', 'validate', ...(id ? [String(id)] : [])];
+        } else if (act === 'ready') {
+          cliArgs = ['--json', 'spec', 'ready', String(params.taskId ?? params.target ?? '')];
+        } else if (act === 'stale') {
+          cliArgs = ['--json', 'spec', 'stale'];
+        }
+        const res = runLatticeCli(cliArgs, cwd);
+        return { content: [{ type: 'text', text: res.output || '(empty)' }], isError: !res.ok };
+      },
+    });
   }
 
   // 7. Native Pi TUI slash commands
@@ -408,6 +459,14 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
       handler: (_args, ctx) => {
         const res = runLatticeCli(['mem', 'compact'], ctx?.cwd ?? process.cwd());
         ctx?.ui?.notify?.(res.output || 'Compacted memory', res.ok ? 'info' : 'error');
+      },
+    });
+    pi.registerCommand('lattice-spec', {
+      description: 'Inspect or validate OpenSpec Living/Change specs (\`list\` | \`show <id>\` | \`validate <id>\` | \`sync <id>\` | \`ready <id>\`)',
+      handler: (args, ctx) => {
+        const parts = args.trim() ? args.trim().split(/\\s+/) : ['list'];
+        const res = runLatticeCli(['spec', ...parts], ctx?.cwd ?? process.cwd());
+        ctx?.ui?.notify?.(res.output || 'No specs found', res.ok ? 'info' : 'warning');
       },
     });
   }

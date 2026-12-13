@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { Command } from 'commander';
 import {
   initProject,
@@ -29,15 +30,18 @@ import {
   getRepoStatus,
   getStateFactHistory,
   getTaskById,
+  initLivingSpec,
   listAllTasks,
   listCheckpoints,
   listLeases,
   listManagedWorktrees,
+  listSpecs,
   listStateFacts,
   loadConfig,
   loadLocalIdentity,
   markSpecVerified,
   openStateDb,
+  promoteChangeSpecToReady,
   queryRepoMap,
   readLogLines,
   recallRecentSessions,
@@ -57,9 +61,12 @@ import {
   saveStateFact,
   searchLogRun,
   searchMemory,
+  showSpec,
   sliceReference,
   submitTask,
+  syncChangeSpec,
   transitionTask,
+  validateChangeSpec,
   verifyTaskGrounding,
   type HookClient,
   type ModelFamily,
@@ -209,12 +216,20 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--id <id>', 'Custom task ID')
     .option('--rigor <level>', 'Rigor level: L0|L1|L2')
     .option('--domain <name>', 'Living spec domain name')
+    .option('--goal <text>', 'Concrete desired outcome for ## Goal')
+    .option('--non-goal <item...>', 'Explicit out-of-scope items for ## Non-Goals')
+    .option('--delta <markdown>', 'OpenSpec ## Delta markdown content')
+    .option('--delta-file <path>', 'Read OpenSpec ## Delta markdown from file')
     .option('--allow <glob...>', 'Allowed path globs')
     .option('--deny <glob...>', 'Forbidden path globs')
     .option('--strict', 'Enforce allow globs as hard blocks', false)
     .option('--depends-on <id...>', 'Dependency task IDs')
     .option('--step <title...>', 'Atomic micro-steps')
     .option('--ac <spec...>', 'Acceptance criteria in "ID:text[::verifyCmd]" format')
+    .option('--context-common <ref...>', 'Shared context slice refs (file#symbol or file#heading)')
+    .option('--context-implement <ref...>', 'Implementer context slice refs')
+    .option('--context-review <ref...>', 'Reviewer context slice refs')
+    .option('--context-debug <ref...>', 'Debugger context slice refs')
     .option('--actor <actor>', 'Creator actor')
     .action((title: string, opts) => {
       const { paths, config, identity, db } = openCtx(globalCwd());
@@ -230,23 +245,35 @@ export async function runMainCli(argv: string[]): Promise<void> {
           id: `S${idx + 1}`,
           title: s,
         }));
+        const deltaMarkdown = opts.deltaFile
+          ? fs.readFileSync(opts.deltaFile as string, 'utf8')
+          : (opts.delta as string | undefined);
         const task = createTask(db, paths, config, {
           id: opts.id as string | undefined,
           title,
           rigor: opts.rigor as Rigor | undefined,
           domain: opts.domain as string | undefined,
+          goal: opts.goal as string | undefined,
+          nonGoals: opts.nonGoal as string[] | undefined,
+          deltaMarkdown,
           allow: opts.allow as string[] | undefined,
           deny: opts.deny as string[] | undefined,
           strictBoundary: Boolean(opts.strict),
           dependsOn: opts.dependsOn as string[] | undefined,
           steps,
           acs,
+          context: {
+            common: opts.contextCommon as string[] | undefined,
+            implement: opts.contextImplement as string[] | undefined,
+            review: opts.contextReview as string[] | undefined,
+            debug: opts.contextDebug as string[] | undefined,
+          },
           actor: (opts.actor as string | undefined) ?? identity.actor,
         });
         printOut(
           task,
           globalJson(),
-          `Created ${task.id} (${task.rigor}, ${task.status}): ${task.title}`,
+          `Created ${task.id} (${task.rigor}, ${task.status}): ${task.title}${task.specPath ? `\n  spec: ${task.specPath}` : ''}`,
         );
       } finally {
         db.close();
@@ -368,6 +395,210 @@ export async function runMainCli(argv: string[]): Promise<void> {
           opts.role as Role,
         );
         printOut(task, globalJson(), `Transitioned ${task.id} -> ${task.status}`);
+      } finally {
+        db.close();
+      }
+    });
+
+  // --- spec (OpenSpec Living Specs & Change Spec authoring lifecycle) ---
+  const specCmd = program
+    .command('spec')
+    .description(
+      'OpenSpec Living Specs & Change Spec authoring, sync, and anti-laziness validation',
+    );
+
+  specCmd
+    .command('init <domain>')
+    .description('Bootstrap a baseline Living Spec at .lattice/specs/<domain>.md')
+    .option('--title <title>', 'Human-readable spec title')
+    .option('--summary <text>', 'High-level domain overview')
+    .option('--tracks <glob...>', 'Code path globs tracked for staleness detection')
+    .option('--threshold <n>', 'Commit threshold before marking spec STALE', '10')
+    .option('--req <spec...>', 'Initial requirements in "REQ-ID:title" or "title" format')
+    .option('--overwrite', 'Overwrite existing living spec file', false)
+    .action((domain: string, opts) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const requirements = ((opts.req as string[] | undefined) ?? []).map((raw) => {
+          const idx = raw.indexOf(':');
+          if (idx > 0 && /^REQ-/i.test(raw.slice(0, idx).trim())) {
+            return { id: raw.slice(0, idx).trim(), title: raw.slice(idx + 1).trim() };
+          }
+          return { title: raw.trim() };
+        });
+        const res = initLivingSpec(db, paths, {
+          domain,
+          title: opts.title as string | undefined,
+          summary: opts.summary as string | undefined,
+          tracks: opts.tracks as string[] | undefined,
+          staleThresholdCommits: Number.parseInt(opts.threshold as string, 10),
+          requirements,
+          overwrite: Boolean(opts.overwrite),
+        });
+        printOut(
+          res,
+          globalJson(),
+          `${res.created ? 'Created' : 'Existing'} living spec ${res.relPath} (${res.requirementCount} req(s), verified@${res.verifiedAtSha.slice(0, 8)})`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  specCmd
+    .command('list')
+    .description('List all Living Specs (staleness & req count) and active Change Specs')
+    .action(() => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const res = listSpecs(db, paths);
+        const lines: string[] = [];
+        lines.push(`Living Specs (${res.living.length}):`);
+        if (res.living.length === 0) {
+          lines.push('  (none)');
+        } else {
+          for (const s of res.living) {
+            lines.push(
+              `  ${s.stale ? 'STALE' : 'FRESH'} ${s.domain} (${s.requirementCount} reqs, +${s.commitsSinceVerified}/${s.threshold} commits) -> ${s.relPath}`,
+            );
+          }
+        }
+        lines.push(`Active Change Specs (${res.changes.length}):`);
+        if (res.changes.length === 0) {
+          lines.push('  (none)');
+        } else {
+          for (const c of res.changes) {
+            lines.push(
+              `  ${c.taskId} [${c.rigor}/${c.status}]${c.dirty ? ' [DIRTY]' : ''} ${c.title} (steps=${c.stepCount}, acs=${c.acCount}, delta=+${c.deltaCounts.added}/~${c.deltaCounts.modified}/-${c.deltaCounts.removed})`,
+            );
+          }
+        }
+        printOut(res, globalJson(), lines.join('\n'));
+      } finally {
+        db.close();
+      }
+    });
+
+  specCmd
+    .command('show <target>')
+    .description('Display a Living Spec (by domain) or Change Spec (by taskId)')
+    .action((target: string) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const doc = showSpec(db, paths, target);
+        if (!doc) throw new Error(`Spec not found: ${target}`);
+        printOut(doc, globalJson(), doc.raw.trimEnd());
+      } finally {
+        db.close();
+      }
+    });
+
+  specCmd
+    .command('sync <taskId>')
+    .description(
+      'Sync edits from .lattice/specs/changes/<taskId>.md into SQLite & refresh specHash',
+    )
+    .option('--role <role>', 'Role performing sync (architect required after claim)', 'architect')
+    .option('--actor <actor>', 'Actor')
+    .option('--force', 'Override post-claim RBAC check', false)
+    .action((taskId: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const res = syncChangeSpec(db, paths, config, {
+          taskId,
+          actor: (opts.actor as string | undefined) ?? identity.actor,
+          role: opts.role as Role,
+          force: Boolean(opts.force),
+        });
+        printOut(
+          res,
+          globalJson(),
+          res.changed
+            ? `Synced spec ${res.task.id} (hash ${res.specHash.slice(0, 10)}, steps=${res.task.steps.length}, acs=${res.task.acs.length})`
+            : `Spec ${res.task.id} already in sync (${res.specHash.slice(0, 10)}).`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  specCmd
+    .command('validate [taskId]')
+    .description('Run zero-token anti-laziness & anti-hallucination spec validation + grounding')
+    .action((taskId?: string) => {
+      const { paths, identity, db } = openCtx(globalCwd());
+      try {
+        const id = taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
+        if (!id) throw new Error('taskId is required when no active task exists.');
+        const res = validateChangeSpec(db, paths, id);
+        printOut(
+          res,
+          globalJson(),
+          `${res.passed ? 'VALID' : 'INVALID'} spec ${res.taskId} (${res.rigor}, ${res.summary.blocks} block(s), ${res.summary.warns} warn(s), refs=${res.summary.checkedRefs})` +
+            (res.issues.length > 0
+              ? '\n' +
+                res.issues.map((i) => `  [${i.severity}] ${i.ruleId}: ${i.message}`).join('\n')
+              : ''),
+        );
+        if (!res.passed) process.exitCode = 1;
+      } finally {
+        db.close();
+      }
+    });
+
+  specCmd
+    .command('ready <taskId>')
+    .description('Atomically sync, strictly validate, and lock a change spec into ready status')
+    .option('--role <role>', 'Role', 'architect')
+    .option('--actor <actor>', 'Actor')
+    .action((taskId: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const res = promoteChangeSpecToReady(db, paths, config, {
+          taskId,
+          actor: (opts.actor as string | undefined) ?? identity.actor,
+          role: opts.role as Role,
+        });
+        printOut(
+          res,
+          globalJson(),
+          `Promoted ${res.task.id} -> ready (hash ${res.sync.specHash.slice(0, 10)}, ${res.validation.summary.warns} warn(s))`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  specCmd
+    .command('stale')
+    .description('Check living spec staleness or mark a living spec verified at HEAD')
+    .option('--verify <domain>', 'Mark living spec verified at current HEAD')
+    .action((opts) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        if (opts.verify) {
+          const sha = markSpecVerified(paths, opts.verify as string);
+          if (!sha) throw new Error(`Living spec not found: ${opts.verify}`);
+          printOut(
+            { domain: opts.verify, verifiedAtSha: sha },
+            globalJson(),
+            `Marked ${opts.verify} verified at ${sha.slice(0, 8)}`,
+          );
+          return;
+        }
+        const stale = checkStaleSpecs(db, paths);
+        printOut(
+          stale,
+          globalJson(),
+          stale.length === 0
+            ? 'No living specs.'
+            : stale
+                .map(
+                  (s) =>
+                    `${s.stale ? 'STALE' : 'FRESH'} ${s.domain} (+${s.commitsSinceVerified}/${s.threshold} commits)`,
+                )
+                .join('\n'),
+        );
       } finally {
         db.close();
       }
@@ -1247,7 +1478,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
 
   program
     .command('mcp')
-    .description('Start stdio MCP server (10 tools + 3 resources)')
+    .description('Start stdio MCP server (11 tools + 3 resources)')
     .action(async () => {
       await startLatticeMcpStdio(globalCwd());
     });

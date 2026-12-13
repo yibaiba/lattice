@@ -1,0 +1,752 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { verifyTaskGrounding } from '../gates/ground.js';
+import {
+  LivingSpecFrontmatterSchema,
+  type ChangeFrontmatter,
+  type GateIssue,
+  type Rigor,
+  type TaskRecord,
+  type TaskStatus,
+} from '../schema/index.js';
+import { getTaskById } from '../store/stream.js';
+import {
+  getHeadSha,
+  normalizeRelPath,
+  parseFrontmatter,
+  sha256,
+  stringifyFrontmatter,
+  type RepoPaths,
+} from '../util/index.js';
+import {
+  parseDeltaFromBody,
+  parseReqBlocks,
+  type DeltaBlock,
+  type ParsedDelta,
+} from './archive.js';
+import { getChangeFilePath, readChangeDocument } from './change.js';
+import { checkStaleSpecs, indexLivingSpecs, type StaleSpecReport } from './stale.js';
+
+export interface InitLivingSpecRequirement {
+  id?: string;
+  title: string;
+  body?: string;
+}
+
+export interface InitLivingSpecOptions {
+  domain: string;
+  title?: string;
+  summary?: string;
+  tracks?: string[];
+  staleThresholdCommits?: number;
+  requirements?: InitLivingSpecRequirement[];
+  overwrite?: boolean;
+}
+
+export interface InitLivingSpecResult {
+  domain: string;
+  filePath: string;
+  relPath: string;
+  created: boolean;
+  verifiedAtSha: string;
+  requirementCount: number;
+}
+
+export interface LivingSpecSummary extends StaleSpecReport {
+  requirementCount: number;
+  requirementIds: string[];
+}
+
+export interface ChangeSpecSummary {
+  taskId: string;
+  title: string;
+  rigor: Rigor;
+  domain: string | null;
+  status: TaskStatus | 'untracked';
+  relPath: string;
+  dirty: boolean;
+  stepCount: number;
+  acCount: number;
+  deltaCounts: { added: number; modified: number; removed: number };
+}
+
+export interface SpecListResult {
+  living: LivingSpecSummary[];
+  changes: ChangeSpecSummary[];
+}
+
+export interface ShowSpecResult {
+  kind: 'living' | 'change';
+  id: string;
+  relPath: string;
+  raw: string;
+  hash: string;
+  frontmatter: Record<string, unknown>;
+  requirements?: DeltaBlock[];
+  parsedDelta?: ParsedDelta;
+  taskStatus?: TaskStatus | 'untracked';
+  dirty?: boolean;
+}
+
+export interface SpecValidationResult {
+  passed: boolean;
+  taskId: string;
+  relPath: string;
+  rigor: Rigor;
+  dirty: boolean;
+  issues: GateIssue[];
+  summary: {
+    blocks: number;
+    warns: number;
+    checkedRefs: number;
+    stepCount: number;
+    acCount: number;
+    verifiableAcCount: number;
+    deltaCounts: { added: number; modified: number; removed: number };
+  };
+}
+
+const LAZY_PLACEHOLDER_RE =
+  /\b(?:TODO|TBD|FIXME|TBA|placeholder|fill\s+in\s+later|coming\s+soon)\b|\.\.\.(?:\s|$)/i;
+
+const VAGUE_AC_RE =
+  /^(?:works?(?:\s+as\s+expected)?|implement(?:ed)?|done|fixed?|ok|pass(?:es)?|good|tbd|todo)\.?$/i;
+
+function sanitizeDomain(domain: string): string {
+  const cleaned = domain.trim().replace(/[^a-zA-Z0-9._-]/g, '-');
+  if (!cleaned) {
+    throw new Error('Living spec domain cannot be empty.');
+  }
+  return cleaned;
+}
+
+function extractLivingRequirements(body: string): DeltaBlock[] {
+  const match = body.match(/^[\s\S]*?^##\s+Requirements\s*$([\s\S]*)$/im);
+  const section = match?.[1] ?? '';
+  return parseReqBlocks(section);
+}
+
+function extractMarkdownSection(body: string, headingName: string): string {
+  const lines = body.split(/\r?\n/);
+  let inside = false;
+  const captured: string[] = [];
+  const startRe = new RegExp(`^##\\s+${headingName}\\s*$`, 'i');
+  for (const line of lines) {
+    if (startRe.test(line)) {
+      inside = true;
+      continue;
+    }
+    if (inside && /^##\s+/.test(line)) {
+      break;
+    }
+    if (inside) captured.push(line);
+  }
+  return captured.join('\n').trim();
+}
+
+/**
+ * Bootstraps or updates a baseline OpenSpec Living Spec at `.lattice/specs/<domain>.md`
+ * and indexes it immediately into SQLite FTS5.
+ */
+export function initLivingSpec(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  opts: InitLivingSpecOptions,
+): InitLivingSpecResult {
+  const safeDomain = sanitizeDomain(opts.domain);
+  const absPath = path.join(paths.specsDir, `${safeDomain}.md`);
+  const relPath = normalizeRelPath(path.relative(paths.worktreeRoot, absPath));
+  const existed = fs.existsSync(absPath);
+
+  if (existed && !opts.overwrite) {
+    indexLivingSpecs(db, paths);
+    const existingRaw = fs.readFileSync(absPath, 'utf8');
+    const parsed = parseFrontmatter<Record<string, unknown>>(existingRaw);
+    const reqs = extractLivingRequirements(parsed.body);
+    return {
+      domain: safeDomain,
+      filePath: absPath,
+      relPath,
+      created: false,
+      verifiedAtSha:
+        typeof parsed.data.verifiedAtSha === 'string'
+          ? parsed.data.verifiedAtSha
+          : getHeadSha(paths.worktreeRoot),
+      requirementCount: reqs.length,
+    };
+  }
+
+  const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'UNBORN';
+  const domainTag = safeDomain
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+
+  const fm = LivingSpecFrontmatterSchema.parse({
+    domain: safeDomain,
+    tracks: opts.tracks ?? [],
+    verifiedAtSha: headSha,
+    staleThresholdCommits: opts.staleThresholdCommits ?? 10,
+  });
+
+  const reqs = opts.requirements ?? [];
+  const renderedReqs =
+    reqs.length > 0
+      ? reqs
+          .map((r, idx) => {
+            const reqId =
+              r.id?.trim() || `REQ-${domainTag || 'SPEC'}-${String(idx + 1).padStart(2, '0')}`;
+            const detail =
+              r.body?.trim() ||
+              `- **Given** precondition\n- **When** action occurs\n- **Then** expected invariant holds`;
+            return `### ${reqId}: ${r.title.trim()}\n${detail}`;
+          })
+          .join('\n\n')
+      : `*(none yet — merge changes via \`lt archive <taskId>\` or add \`### REQ-${domainTag || 'SPEC'}-01: <title>\` blocks)*`;
+
+  const title = opts.title?.trim() || `${safeDomain} Specification`;
+  const overviewBlock = opts.summary?.trim() ? `\n## Overview\n${opts.summary.trim()}\n` : '';
+  const body = `# ${title}\n${overviewBlock}\n## Requirements\n\n${renderedReqs}\n`;
+
+  const serialized = stringifyFrontmatter(fm as unknown as Record<string, unknown>, body);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  fs.writeFileSync(absPath, serialized, 'utf8');
+  indexLivingSpecs(db, paths);
+
+  return {
+    domain: safeDomain,
+    filePath: absPath,
+    relPath,
+    created: true,
+    verifiedAtSha: headSha,
+    requirementCount: reqs.length,
+  };
+}
+
+/**
+ * Lists all Living Specs (with staleness & requirement counts) and active Change Specs
+ * (with SQLite status, dirty/unsynced state, and delta counts).
+ */
+export function listSpecs(db: DatabaseSync, paths: RepoPaths): SpecListResult {
+  const staleReports = checkStaleSpecs(db, paths);
+  const living: LivingSpecSummary[] = staleReports.map((rep) => {
+    const abs = path.join(paths.worktreeRoot, rep.relPath);
+    let reqs: DeltaBlock[] = [];
+    if (fs.existsSync(abs)) {
+      const parsed = parseFrontmatter<Record<string, unknown>>(fs.readFileSync(abs, 'utf8'));
+      reqs = extractLivingRequirements(parsed.body);
+    }
+    return {
+      ...rep,
+      requirementCount: reqs.length,
+      requirementIds: reqs.map((r) => r.reqId),
+    };
+  });
+
+  const changes: ChangeSpecSummary[] = [];
+  if (fs.existsSync(paths.changesDir)) {
+    const files = fs
+      .readdirSync(paths.changesDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.endsWith('.md'))
+      .map((e) => path.join(paths.changesDir, e.name))
+      .sort();
+
+    for (const abs of files) {
+      const relPath = normalizeRelPath(path.relative(paths.worktreeRoot, abs));
+      const fallbackId = path.basename(abs, '.md');
+      try {
+        const doc = readChangeDocument(abs);
+        if (!doc) continue;
+        const task = getTaskById(db, doc.frontmatter.id);
+        const delta = parseDeltaFromBody(doc.body);
+        changes.push({
+          taskId: doc.frontmatter.id,
+          title: doc.frontmatter.title,
+          rigor: doc.frontmatter.rigor,
+          domain: doc.frontmatter.domain ?? null,
+          status: task?.status ?? 'untracked',
+          relPath,
+          dirty: Boolean(task && task.specHash && task.specHash !== doc.hash),
+          stepCount: doc.frontmatter.steps.length,
+          acCount: doc.frontmatter.acs.length,
+          deltaCounts: {
+            added: delta.added.length,
+            modified: delta.modified.length,
+            removed: delta.removed.length,
+          },
+        });
+      } catch {
+        const task = getTaskById(db, fallbackId);
+        changes.push({
+          taskId: fallbackId,
+          title: '(invalid frontmatter)',
+          rigor: task?.rigor ?? 'L1',
+          domain: task?.domain ?? null,
+          status: task?.status ?? 'untracked',
+          relPath,
+          dirty: true,
+          stepCount: 0,
+          acCount: 0,
+          deltaCounts: { added: 0, modified: 0, removed: 0 },
+        });
+      }
+    }
+  }
+
+  return { living, changes };
+}
+
+/**
+ * Loads a Living Spec (by domain) or Change Spec (by taskId) or direct relative markdown path.
+ */
+export function showSpec(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  target: string,
+): ShowSpecResult | null {
+  const trimmed = target.trim();
+  if (!trimmed) return null;
+
+  // 1. Check active change spec by task ID
+  const changePath = getChangeFilePath(paths, trimmed);
+  if (fs.existsSync(changePath)) {
+    const raw = fs.readFileSync(changePath, 'utf8');
+    const hash = sha256(raw);
+    const { data, body } = parseFrontmatter<Record<string, unknown>>(raw);
+    const task = getTaskById(db, trimmed);
+    return {
+      kind: 'change',
+      id: typeof data.id === 'string' ? data.id : trimmed,
+      relPath: normalizeRelPath(path.relative(paths.worktreeRoot, changePath)),
+      raw,
+      hash,
+      frontmatter: data,
+      parsedDelta: parseDeltaFromBody(body),
+      taskStatus: task?.status ?? 'untracked',
+      dirty: Boolean(task && task.specHash && task.specHash !== hash),
+    };
+  }
+
+  // 2. Check living spec by domain name
+  const safeDomain = trimmed.endsWith('.md') ? trimmed.slice(0, -3) : trimmed;
+  const livingPath = path.join(paths.specsDir, `${safeDomain}.md`);
+  if (fs.existsSync(livingPath)) {
+    const raw = fs.readFileSync(livingPath, 'utf8');
+    const { data, body } = parseFrontmatter<Record<string, unknown>>(raw);
+    return {
+      kind: 'living',
+      id: typeof data.domain === 'string' ? data.domain : safeDomain,
+      relPath: normalizeRelPath(path.relative(paths.worktreeRoot, livingPath)),
+      raw,
+      hash: sha256(raw),
+      frontmatter: data,
+      requirements: extractLivingRequirements(body),
+    };
+  }
+
+  // 3. Direct relative path inside repo
+  const direct = path.resolve(paths.worktreeRoot, trimmed);
+  if (fs.existsSync(direct) && fs.statSync(direct).isFile()) {
+    const raw = fs.readFileSync(direct, 'utf8');
+    const { data, body } = parseFrontmatter<Record<string, unknown>>(raw);
+    const relPath = normalizeRelPath(path.relative(paths.worktreeRoot, direct));
+    const isChange = relPath.startsWith('.lattice/specs/changes/');
+    const id = isChange
+      ? typeof data.id === 'string'
+        ? data.id
+        : path.basename(direct, '.md')
+      : typeof data.domain === 'string'
+        ? data.domain
+        : path.basename(direct, '.md');
+    const task = isChange ? getTaskById(db, id) : null;
+    return {
+      kind: isChange ? 'change' : 'living',
+      id,
+      relPath,
+      raw,
+      hash: sha256(raw),
+      frontmatter: data,
+      ...(isChange
+        ? {
+            parsedDelta: parseDeltaFromBody(body),
+            taskStatus: task?.status ?? 'untracked',
+            dirty: Boolean(task && task.specHash && task.specHash !== sha256(raw)),
+          }
+        : { requirements: extractLivingRequirements(body) }),
+    };
+  }
+
+  return null;
+}
+
+function buildTempTaskForGrounding(fm: ChangeFrontmatter, existing: TaskRecord | null): TaskRecord {
+  const now = new Date().toISOString();
+  return {
+    id: fm.id,
+    title: fm.title,
+    rigor: fm.rigor,
+    status: existing?.status ?? 'draft',
+    domain: fm.domain ?? null,
+    branch: existing?.branch ?? null,
+    worktreePath: existing?.worktreePath ?? null,
+    baseSha: existing?.baseSha ?? null,
+    headSha: existing?.headSha ?? null,
+    specPath: existing?.specPath ?? null,
+    specHash: existing?.specHash ?? null,
+    allowGlobs: fm.allow,
+    denyGlobs: fm.deny,
+    strictBoundary: fm.strictBoundary,
+    allowRules: fm.allowRules,
+    dependsOn: fm.dependsOn,
+    steps: fm.steps,
+    acs: fm.acs,
+    context: fm.context,
+    assignee: existing?.assignee ?? null,
+    assigneeModel: existing?.assigneeModel ?? null,
+    lastImplementer: existing?.lastImplementer ?? null,
+    lastImplementerModel: existing?.lastImplementerModel ?? null,
+    rejectCount: existing?.rejectCount ?? 0,
+    directPush: existing?.directPush ?? false,
+    lastGateSha: existing?.lastGateSha ?? null,
+    lastGatePassed: existing?.lastGatePassed ?? false,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: existing?.updatedAt ?? now,
+  };
+}
+
+/**
+ * Deterministic zero-token Spec Quality, Anti-Laziness & Anti-Hallucination Validator.
+ * Targets common LLM spec shortcuts: empty/placeholder Goals, missing scope or steps,
+ * untestable ACs, hallucinated MODIFIED/REMOVED REQ-IDs, and broken context references.
+ */
+export function validateChangeSpec(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  taskId: string,
+): SpecValidationResult {
+  const changePath = getChangeFilePath(paths, taskId);
+  const relPath = normalizeRelPath(path.relative(paths.worktreeRoot, changePath));
+  const existingTask = getTaskById(db, taskId);
+  const issues: GateIssue[] = [];
+
+  if (!fs.existsSync(changePath)) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-file-missing',
+      severity: 'block',
+      message: `Change spec file not found: ${relPath}`,
+      file: relPath,
+    });
+    return {
+      passed: false,
+      taskId,
+      relPath,
+      rigor: existingTask?.rigor ?? 'L1',
+      dirty: false,
+      issues,
+      summary: {
+        blocks: 1,
+        warns: 0,
+        checkedRefs: 0,
+        stepCount: 0,
+        acCount: 0,
+        verifiableAcCount: 0,
+        deltaCounts: { added: 0, modified: 0, removed: 0 },
+      },
+    };
+  }
+
+  let doc;
+  try {
+    doc = readChangeDocument(changePath);
+  } catch (err) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-frontmatter-invalid',
+      severity: 'block',
+      message: `Invalid change spec YAML frontmatter: ${err instanceof Error ? err.message : String(err)}`,
+      file: relPath,
+    });
+    return {
+      passed: false,
+      taskId,
+      relPath,
+      rigor: existingTask?.rigor ?? 'L1',
+      dirty: true,
+      issues,
+      summary: {
+        blocks: 1,
+        warns: 0,
+        checkedRefs: 0,
+        stepCount: 0,
+        acCount: 0,
+        verifiableAcCount: 0,
+        deltaCounts: { added: 0, modified: 0, removed: 0 },
+      },
+    };
+  }
+
+  if (!doc) {
+    throw new Error(`Unable to read change spec: ${relPath}`);
+  }
+
+  const fm = doc.frontmatter;
+  const isL2 = fm.rigor === 'L2';
+  const dirty = Boolean(existingTask?.specHash && existingTask.specHash !== doc.hash);
+
+  if (fm.id !== taskId) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-id-mismatch',
+      severity: 'block',
+      message: `Frontmatter id '${fm.id}' does not match filename taskId '${taskId}'.`,
+      file: relPath,
+    });
+  }
+
+  if (dirty) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-unsynced',
+      severity: 'warn',
+      message: `Spec file on disk differs from SQLite projection. Run 'lt spec sync ${taskId}' before claiming/gating.`,
+      file: relPath,
+    });
+  }
+
+  // 1. Goal & Non-Goals quality (anti-placeholder)
+  const goalText = extractMarkdownSection(doc.body, 'Goal');
+  if (!goalText || goalText.length < 8) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-empty-goal',
+      severity: isL2 ? 'block' : 'warn',
+      message: 'Section "## Goal" is empty or too short; explain concrete desired outcome.',
+      file: relPath,
+    });
+  } else if (LAZY_PLACEHOLDER_RE.test(goalText)) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-placeholder-text',
+      severity: 'block',
+      message: 'Section "## Goal" contains lazy placeholder text (TODO/TBD/...).',
+      file: relPath,
+    });
+  }
+
+  const nonGoalsText = extractMarkdownSection(doc.body, 'Non-Goals');
+  if (isL2 && (!nonGoalsText || /^\s*-\s*\(none specified\)\s*$/i.test(nonGoalsText))) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-missing-non-goals',
+      severity: 'warn',
+      message:
+        'L2 spec has no explicit "## Non-Goals"; declare out-of-scope boundaries to curb scope creep.',
+      file: relPath,
+    });
+  }
+
+  // 2. Scope globs
+  if (fm.rigor !== 'L0' && fm.allow.length === 0) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-missing-allow',
+      severity: isL2 ? 'block' : 'warn',
+      message: `Spec has no 'allow' path globs; declare target files/directories (e.g. "src/auth/**").`,
+      file: relPath,
+    });
+  }
+
+  // 3. Atomic micro-steps
+  if (fm.rigor !== 'L0' && fm.steps.length === 0) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-missing-steps',
+      severity: isL2 ? 'block' : 'warn',
+      message: 'Spec defines 0 atomic micro-steps; break work into verifiable sequential steps.',
+      file: relPath,
+    });
+  }
+  if (fm.steps.length > 12) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-steps-bloated',
+      severity: 'warn',
+      message: `Spec has ${fm.steps.length} steps (>12); consider splitting into dependent tasks.`,
+      file: relPath,
+    });
+  }
+  const seenStepIds = new Set<string>();
+  for (const step of fm.steps) {
+    if (seenStepIds.has(step.id)) {
+      issues.push({
+        gate: 'spec',
+        ruleId: 'spec-duplicate-step-id',
+        severity: 'block',
+        message: `Duplicate step id '${step.id}'.`,
+        file: relPath,
+      });
+    }
+    seenStepIds.add(step.id);
+    if (LAZY_PLACEHOLDER_RE.test(step.title)) {
+      issues.push({
+        gate: 'spec',
+        ruleId: 'spec-placeholder-text',
+        severity: 'block',
+        message: `Step ${step.id} contains lazy placeholder text: "${step.title}".`,
+        file: relPath,
+      });
+    }
+  }
+
+  // 4. Acceptance Criteria (AC) anti-laziness
+  let verifiableAcCount = 0;
+  if (fm.rigor !== 'L0' && fm.acs.length === 0) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-missing-acs',
+      severity: isL2 ? 'block' : 'warn',
+      message: 'Spec defines 0 acceptance criteria (acs); define concrete verifiable ACs.',
+      file: relPath,
+    });
+  }
+  const seenAcIds = new Set<string>();
+  for (const ac of fm.acs) {
+    if (seenAcIds.has(ac.id)) {
+      issues.push({
+        gate: 'spec',
+        ruleId: 'spec-duplicate-ac-id',
+        severity: 'block',
+        message: `Duplicate AC id '${ac.id}'.`,
+        file: relPath,
+      });
+    }
+    seenAcIds.add(ac.id);
+    if (LAZY_PLACEHOLDER_RE.test(ac.text) || VAGUE_AC_RE.test(ac.text.trim())) {
+      issues.push({
+        gate: 'spec',
+        ruleId: 'spec-vague-ac',
+        severity: 'block',
+        message: `AC '${ac.id}' is vague or placeholder text ("${ac.text}"). Specify concrete behavior.`,
+        file: relPath,
+      });
+    }
+    if ((ac.verify && ac.verify.trim().length > 0) || ac.kind === 'invariant') {
+      verifiableAcCount += 1;
+    }
+  }
+  if (fm.acs.length > 0 && verifiableAcCount === 0) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-ac-missing-verify',
+      severity: isL2 ? 'block' : 'warn',
+      message:
+        'None of the ACs specify a runnable `verify` command (or invariant). Add at least one deterministic verification command.',
+      file: relPath,
+    });
+  }
+
+  // 5. OpenSpec Delta hygiene & Living Spec cross-check
+  const delta = parseDeltaFromBody(doc.body);
+  const totalDelta = delta.added.length + delta.modified.length + delta.removed.length;
+  if (fm.domain && totalDelta === 0) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-empty-delta',
+      severity: isL2 ? 'block' : 'warn',
+      message: `Spec targets domain '${fm.domain}' but "## Delta" has no ADDED/MODIFIED/REMOVED requirement blocks.`,
+      file: relPath,
+    });
+  }
+
+  const allDeltaBlocks = [...delta.added, ...delta.modified];
+  for (const block of allDeltaBlocks) {
+    if (!/^REQ-[A-Za-z0-9_-]+$/.test(block.reqId)) {
+      issues.push({
+        gate: 'spec',
+        ruleId: 'spec-req-id-format',
+        severity: 'warn',
+        message: `Delta heading '${block.reqId}' should use a stable REQ-* ID (e.g. REQ-AUTH-01) for deterministic merging.`,
+        file: relPath,
+      });
+    }
+    if (!block.content || LAZY_PLACEHOLDER_RE.test(block.content)) {
+      issues.push({
+        gate: 'spec',
+        ruleId: 'spec-delta-empty-req',
+        severity: 'block',
+        message: `Delta requirement '${block.reqId}' has empty or placeholder content.`,
+        file: relPath,
+      });
+    }
+  }
+
+  // Anti-hallucination: MODIFIED / REMOVED REQ-IDs must exist in living spec if living spec exists
+  if (fm.domain && (delta.modified.length > 0 || delta.removed.length > 0)) {
+    const safeDomain = sanitizeDomain(fm.domain);
+    const livingPath = path.join(paths.specsDir, `${safeDomain}.md`);
+    if (fs.existsSync(livingPath)) {
+      const parsedLiving = parseFrontmatter<Record<string, unknown>>(
+        fs.readFileSync(livingPath, 'utf8'),
+      );
+      const existingReqIds = new Set(
+        extractLivingRequirements(parsedLiving.body).map((r) => r.reqId),
+      );
+      for (const mod of delta.modified) {
+        if (!existingReqIds.has(mod.reqId)) {
+          issues.push({
+            gate: 'spec',
+            ruleId: 'spec-delta-unknown-req',
+            severity: 'block',
+            message: `MODIFIED requirement '${mod.reqId}' does not exist in living spec '.lattice/specs/${safeDomain}.md'.`,
+            file: relPath,
+          });
+        }
+      }
+      for (const remId of delta.removed) {
+        if (!existingReqIds.has(remId)) {
+          issues.push({
+            gate: 'spec',
+            ruleId: 'spec-delta-unknown-req',
+            severity: 'block',
+            message: `REMOVED requirement '${remId}' does not exist in living spec '.lattice/specs/${safeDomain}.md'.`,
+            file: relPath,
+          });
+        }
+      }
+    }
+  }
+
+  // 6. Pre-code Anti-Hallucination Grounding on context manifest refs
+  const grounding = verifyTaskGrounding(
+    paths.worktreeRoot,
+    buildTempTaskForGrounding(fm, existingTask),
+  );
+  issues.push(...grounding.issues);
+
+  const blocks = issues.filter((i) => i.severity === 'block').length;
+  const warns = issues.filter((i) => i.severity === 'warn').length;
+
+  return {
+    passed: blocks === 0,
+    taskId,
+    relPath,
+    rigor: fm.rigor,
+    dirty,
+    issues,
+    summary: {
+      blocks,
+      warns,
+      checkedRefs: grounding.checkedRefs,
+      stepCount: fm.steps.length,
+      acCount: fm.acs.length,
+      verifiableAcCount,
+      deltaCounts: {
+        added: delta.added.length,
+        modified: delta.modified.length,
+        removed: delta.removed.length,
+      },
+    },
+  };
+}

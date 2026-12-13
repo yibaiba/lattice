@@ -18,6 +18,7 @@ import { buildAutoConfig, type DetectedRepoProfile } from './detect.js';
 import { renderPiExtension } from './pi-extension.js';
 import {
   AGENTS_MD_SNIPPET,
+  LATTICE_SPEC_SKILL_MD,
   LATTICE_DEV_SKILL_MD,
   LATTICE_AUDIT_SKILL_MD,
   LATTICE_MARKER_END,
@@ -446,6 +447,13 @@ export function initProject(opts: InitOptions): InitResult {
 
   if (needsAgentsSkills) {
     writeFileManaged(
+      path.join(paths.worktreeRoot, '.agents', 'skills', 'lattice-spec', 'SKILL.md'),
+      LATTICE_SPEC_SKILL_MD,
+      actions,
+      dryRun,
+      'Portable skill: lattice-spec',
+    );
+    writeFileManaged(
       path.join(paths.worktreeRoot, '.agents', 'skills', 'lattice-dev', 'SKILL.md'),
       LATTICE_DEV_SKILL_MD,
       actions,
@@ -462,6 +470,13 @@ export function initProject(opts: InitOptions): InitResult {
   }
 
   if (targetSet.has('claude')) {
+    writeFileManaged(
+      path.join(paths.worktreeRoot, '.claude', 'skills', 'lattice-spec', 'SKILL.md'),
+      LATTICE_SPEC_SKILL_MD,
+      actions,
+      dryRun,
+      'Claude skill: lattice-spec',
+    );
     writeFileManaged(
       path.join(paths.worktreeRoot, '.claude', 'skills', 'lattice-dev', 'SKILL.md'),
       LATTICE_DEV_SKILL_MD,
@@ -531,6 +546,13 @@ export function initProject(opts: InitOptions): InitResult {
       actions,
       dryRun,
       'Antigravity native protojson hooks (hooks.json)',
+    );
+    writeFileManaged(
+      path.join(pluginDir, 'skills', 'lattice-spec', 'SKILL.md'),
+      LATTICE_SPEC_SKILL_MD,
+      actions,
+      dryRun,
+      'Antigravity plugin skill: lattice-spec',
     );
     writeFileManaged(
       path.join(pluginDir, 'skills', 'lattice-dev', 'SKILL.md'),
@@ -618,6 +640,13 @@ export function initProject(opts: InitOptions): InitResult {
       actions,
       dryRun,
       'Pi native extension (hooks + TUI commands)',
+    );
+    writeFileManaged(
+      path.join(paths.worktreeRoot, '.pi', 'skills', 'lattice-spec', 'SKILL.md'),
+      LATTICE_SPEC_SKILL_MD,
+      actions,
+      dryRun,
+      'Pi skill: lattice-spec',
     );
     writeFileManaged(
       path.join(paths.worktreeRoot, '.pi', 'skills', 'lattice-dev', 'SKILL.md'),
@@ -716,10 +745,13 @@ export function uninstallProject(cwd: string, dryRun = false): PlannedAction[] {
 
   // 2. Remove managed skill directories
   const skillDirs = [
+    path.join(paths.worktreeRoot, '.agents', 'skills', 'lattice-spec'),
     path.join(paths.worktreeRoot, '.agents', 'skills', 'lattice-dev'),
     path.join(paths.worktreeRoot, '.agents', 'skills', 'lattice-audit'),
+    path.join(paths.worktreeRoot, '.claude', 'skills', 'lattice-spec'),
     path.join(paths.worktreeRoot, '.claude', 'skills', 'lattice-dev'),
     path.join(paths.worktreeRoot, '.claude', 'skills', 'lattice-audit'),
+    path.join(paths.worktreeRoot, '.pi', 'skills', 'lattice-spec'),
     path.join(paths.worktreeRoot, '.pi', 'skills', 'lattice-dev'),
     path.join(paths.worktreeRoot, '.pi', 'skills', 'lattice-audit'),
   ];

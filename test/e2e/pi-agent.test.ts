@@ -71,11 +71,13 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
     });
 
     const extPath = path.join(repo, '.pi', 'extensions', 'lattice.ts');
+    const specSkillPath = path.join(repo, '.pi', 'skills', 'lattice-spec', 'SKILL.md');
     const devSkillPath = path.join(repo, '.pi', 'skills', 'lattice-dev', 'SKILL.md');
     const auditSkillPath = path.join(repo, '.pi', 'skills', 'lattice-audit', 'SKILL.md');
     const mcpPath = path.join(repo, '.pi', 'mcp.json');
 
     expect(fs.existsSync(extPath)).toBe(true);
+    expect(fs.existsSync(specSkillPath)).toBe(true);
     expect(fs.existsSync(devSkillPath)).toBe(true);
     expect(fs.existsSync(auditSkillPath)).toBe(true);
     expect(fs.existsSync(mcpPath)).toBe(true);
@@ -167,13 +169,19 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
       'tool_call',
       'tool_result',
     ]);
-    expect([...tools.keys()].sort()).toEqual(['lattice_gate', 'lattice_ground', 'lattice_memory']);
+    expect([...tools.keys()].sort()).toEqual([
+      'lattice_gate',
+      'lattice_ground',
+      'lattice_memory',
+      'lattice_spec',
+    ]);
     expect([...commands.keys()].sort()).toEqual([
       'lattice-dream',
       'lattice-gate',
       'lattice-handoff',
       'lattice-mem',
       'lattice-remember',
+      'lattice-spec',
       'lattice-status',
     ]);
 
@@ -300,7 +308,21 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
     expect(statusToolRes.isError).toBe(false);
     expect(statusToolRes.content[0]?.text).toContain('"activeTasks": 1');
 
-    // 7. TUI slash commands `/lattice-status`, `/lattice-remember`, `/lattice-mem`, `/lattice-dream`
+    const specInitToolRes = await tools
+      .get('lattice_spec')!
+      .execute(
+        'tc-5',
+        { action: 'init', domain: 'auth', tracks: ['src/auth/**'], summary: 'Auth domain' },
+        undefined,
+        undefined,
+        mockCtx,
+      );
+    expect(specInitToolRes.isError).toBe(false);
+    expect(specInitToolRes.content[0]?.text).toContain('"domain": "auth"');
+
+    // 7. TUI slash commands `/lattice-status`, `/lattice-remember`, `/lattice-mem`, `/lattice-dream`, `/lattice-spec`
+    commands.get('lattice-spec')!('list', mockCtx);
+    expect(notifications.some((n) => n.message.includes('Living Specs (1):'))).toBe(true);
     commands.get('lattice-status')!('', mockCtx);
     expect(notifications.some((n) => n.message.includes('active=1'))).toBe(true);
 
@@ -318,6 +340,7 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
     // 7. Uninstall cleans up all `.pi/` managed artifacts without deleting `.pi/mcp.json` user fields
     uninstallProject(repo);
     expect(fs.existsSync(extPath)).toBe(false);
+    expect(fs.existsSync(specSkillPath)).toBe(false);
     expect(fs.existsSync(devSkillPath)).toBe(false);
     expect(fs.existsSync(auditSkillPath)).toBe(false);
     const mcpAfter = JSON.parse(fs.readFileSync(mcpPath, 'utf8')) as {

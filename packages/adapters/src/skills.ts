@@ -9,8 +9,37 @@ This repository uses **Lattice** for deterministic gates, memory, and multi-agen
 - Check ready/active work: \`lt task ready\` / \`lt status\` (or MCP \`task\`).
 - Follow micro-steps, never leave stubs/TODOs/skipped or tautological tests, and pass \`lt gate <id>\` before finishing.
 - On repeated identical errors, stop blind edits and use \`lt mem search\` / \`lt diff\` / \`lt rollback\`.
-- Skills: \`lattice-dev\` (plan, implement, debug, gate) and \`lattice-audit\` (independent review & verify).
+- Skills: \`lattice-spec\` (explore, draft & validate specs), \`lattice-dev\` (implement, debug, gate), and \`lattice-audit\` (independent review & verify).
 ${LATTICE_MARKER_END}`;
+
+export const LATTICE_SPEC_SKILL_MD = `---
+name: lattice-spec
+description: Explore real code, clarify ambiguous requirements, author grounded OpenSpec Living Specs and Change Specs (REQ-* deltas, atomic micro-steps, runnable ACs), and mechanically validate against hallucination and laziness before coding.
+---
+
+# Lattice Spec Authoring (OpenSpec + Anti-Hallucination)
+
+Use this skill whenever designing a feature, refactoring a module, bootstrapping domain specs, or refining a task proposal before implementation:
+
+1. **Explore & Ground First (Zero Guessing)**
+   - Inspect existing specs via \`spec(action="list")\` / \`spec(action="show")\` and recall durable project truths via \`memory(action="facts")\` and \`memory(action="search")\`.
+   - Run \`ground(action="map")\` and \`ground(action="slice", ref="file#symbol")\` to verify real file paths, exported symbols, and conventions BEFORE naming any file or API in a spec.
+2. **Clarify Before Drafting**
+   - If scope, edge cases, acceptance criteria, or architectural trade-offs are ambiguous, ask focused questions first instead of silently guessing or writing \`TODO\`/\`TBD\` placeholders.
+3. **Author Grounded Specs (Baseline Living Spec or Change Proposal)**
+   - **Existing undocumented module**: bootstrap its Living Spec baseline via \`spec(action="init", domain="...", tracks=["src/.../**"], requirements=[...])\`.
+   - **New change (L1 default, L2 for risky/cross-module/multi-agent work)**: call \`task(action="create", ...)\` with:
+     - Concrete \`goal\` and explicit \`nonGoals\` (never leave placeholders).
+     - Exact \`allow\` / \`deny\` path globs (\`strictBoundary: true\` for L2).
+     - Verified \`context\` role slices (\`common\`, \`implement\`, \`review\`, \`debug\`) referencing real \`file#symbol\` or \`file#heading\` locations.
+     - 2–8 atomic sequential \`steps\`.
+     - Concrete \`acs\` with objective runnable \`verify\` commands whenever possible.
+     - Structured OpenSpec \`deltaMarkdown\` using \`### ADDED\` / \`### MODIFIED\` / \`### REMOVED\` with \`#### REQ-<DOMAIN>-NN: <title>\` and **Given / When / Then** scenarios (verify any \`MODIFIED\`/\`REMOVED\` \`REQ-*\` exists in the Living Spec).
+   - If you directly edit \`.lattice/specs/changes/<taskId>.md\` on disk while drafting, ALWAYS run \`spec(action="sync", taskId=...)\` to refresh SQLite and \`specHash\`.
+4. **Mechanically Validate & Lock**
+   - Run \`spec(action="validate", taskId=...)\` (checks schema, anti-laziness placeholders, AC verifiability, Delta consistency against Living Specs, and \`ground\` symbol/path existence). Fix every \`block\` issue.
+   - For L2 changes, finalize via \`spec(action="ready", taskId=...)\` to atomically sync, validate, and lock the spec for implementation.
+`;
 
 export const LATTICE_DEV_SKILL_MD = `---
 name: lattice-dev
@@ -26,8 +55,8 @@ Follow this disciplined loop for any feature, refactor, or bugfix:
    - Recall relevant history via 3-layer progressive disclosure: \`memory(action="search")\` → \`memory(action="timeline")\` → \`memory(action="get")\`, and pin durable project truths with \`memory(action="set_fact")\`.
 2. **Right-Size Rigor (No Over-Ceremony)**
    - **L0 Quick**: tiny hotfix; skip spec creation, still run \`gate(action="run")\`.
-   - **L1 Change** (default): create change spec with \`allow/deny\` globs, atomic \`steps\`, and runnable \`acs\`; claim via \`task(action="claim")\`.
-   - **L2 Rigorous**: architect drafts change + delta requirements, verifies grounding (\`gate(action="ground")\`), transitions to \`ready\`, then implementer claims in an isolated worktree (\`wt(action="create")\`).
+   - **L1 Change** (default): draft & validate change spec (\`lattice-spec\`) with \`allow/deny\` globs, atomic \`steps\`, and runnable \`acs\`; claim via \`task(action="claim")\`.
+   - **L2 Rigorous**: architect authors change + OpenSpec delta (\`lattice-spec\`), locks via \`spec(action="ready")\`, then implementer claims in an isolated worktree (\`wt(action="create")\`).
 3. **Execute Micro-Steps Cleanly**
    - Work one step at a time (\`task(action="step")\`). Never write truncation placeholders (\`// ... existing code\`), unimplemented stubs, \`.skip()\` tests, or tautological assertions.
    - Run long builds/tests via \`exec(action="run")\` so full logs stay in SQLite FTS5 instead of polluting context.

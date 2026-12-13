@@ -293,6 +293,7 @@ describe('Memory AutoDream, Worktrees/Locks/Shadow Rollback, Adapters & Real Std
         'handoff',
         'lock',
         'memory',
+        'spec',
         'task',
         'verdict',
         'wt',

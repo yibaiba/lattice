@@ -18,7 +18,7 @@ export interface ParsedDelta {
   removed: string[];
 }
 
-function parseReqBlocks(sectionText: string): DeltaBlock[] {
+export function parseReqBlocks(sectionText: string): DeltaBlock[] {
   const blocks: DeltaBlock[] = [];
   const lines = sectionText.split(/\r?\n/);
   let current: { reqId: string; heading: string; lines: string[] } | null = null;

@@ -13,7 +13,14 @@ import {
   type VerdictFinding,
   type VerdictRecord,
 } from '../schema/index.js';
-import { mergeAndArchiveChangeSpec, writeChangeDocument } from '../specs/index.js';
+import {
+  getChangeFilePath,
+  mergeAndArchiveChangeSpec,
+  readChangeDocument,
+  validateChangeSpec,
+  writeChangeDocument,
+  type SpecValidationResult,
+} from '../specs/index.js';
 import { saveLesson } from '../memory/index.js';
 import { appendEvent, getTaskById, listAllTasks } from '../store/index.js';
 import {
@@ -28,6 +35,7 @@ import {
 
 const COMPLETED_STATUSES = new Set<TaskStatus>(['done', 'merged', 'archived']);
 const ACTIVE_STATUSES = new Set<TaskStatus>(['claimed', 'in_progress', 'rework', 'gated']);
+const DRAFT_EDITABLE_STATUSES = new Set<TaskStatus>(['draft', 'open', 'ready']);
 
 export interface CreateTaskParams {
   id?: string;
@@ -307,6 +315,155 @@ export function transitionTask(
     payload: { status: targetStatus, headSha },
   });
   return getTaskById(db, taskId)!;
+}
+
+export interface SyncChangeSpecParams {
+  taskId: string;
+  actor: string;
+  role?: Role;
+  force?: boolean;
+}
+
+export interface SyncChangeSpecResult {
+  task: TaskRecord;
+  changed: boolean;
+  previousHash: string | null;
+  specHash: string;
+}
+
+/**
+ * Parses edits made to `.lattice/specs/changes/<taskId>.md`, enforces RBAC anti-tamper
+ * after claim, and atomically updates SQLite projection + `specHash` via `task.spec_updated`.
+ */
+export function syncChangeSpec(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  params: SyncChangeSpecParams,
+): SyncChangeSpecResult {
+  const task = getTaskById(db, params.taskId);
+  if (!task) throw new Error(`Task not found: ${params.taskId}`);
+  if (task.rigor === 'L0') {
+    throw new Error(`L0 task ${task.id} has no change spec file to sync.`);
+  }
+
+  const role: Role = params.role ?? 'implementer';
+  if (
+    !DRAFT_EDITABLE_STATUSES.has(task.status) &&
+    role !== 'architect' &&
+    role !== 'admin' &&
+    !params.force
+  ) {
+    throw new Error(
+      `RBAC denied: cannot sync locked change spec for ${task.id} in status '${task.status}' as role '${role}'. Only architect or admin may amend a claimed/active spec.`,
+    );
+  }
+
+  const changePath = getChangeFilePath(paths, task.id);
+  const doc = readChangeDocument(changePath);
+  if (!doc) {
+    throw new Error(`Change spec file not found: ${changePath}`);
+  }
+  if (doc.frontmatter.id !== task.id) {
+    throw new Error(
+      `Change spec frontmatter id '${doc.frontmatter.id}' does not match taskId '${task.id}'.`,
+    );
+  }
+
+  const previousHash = task.specHash;
+  if (previousHash === doc.hash) {
+    return {
+      task,
+      changed: false,
+      previousHash,
+      specHash: doc.hash,
+    };
+  }
+
+  // Preserve completed step metadata when step IDs remain present
+  const prevStepsById = new Map(task.steps.map((s) => [s.id, s]));
+  const mergedSteps: TaskStep[] = doc.frontmatter.steps.map((s) => {
+    const prev = prevStepsById.get(s.id);
+    if (prev?.done) {
+      return {
+        ...s,
+        done: true,
+        completedAt: prev.completedAt,
+        commitSha: prev.commitSha,
+      };
+    }
+    return s;
+  });
+
+  appendEvent(db, paths.streamPath, config.syncMode, {
+    type: 'task.spec_updated',
+    taskId: task.id,
+    actor: params.actor,
+    role,
+    payload: {
+      title: doc.frontmatter.title,
+      rigor: doc.frontmatter.rigor,
+      domain: doc.frontmatter.domain ?? null,
+      specHash: doc.hash,
+      allowGlobs: doc.frontmatter.allow,
+      denyGlobs: doc.frontmatter.deny,
+      strictBoundary: doc.frontmatter.strictBoundary,
+      allowRules: doc.frontmatter.allowRules,
+      dependsOn: doc.frontmatter.dependsOn,
+      steps: mergedSteps,
+      acs: doc.frontmatter.acs,
+      context: doc.frontmatter.context,
+    },
+  });
+
+  return {
+    task: getTaskById(db, task.id)!,
+    changed: true,
+    previousHash,
+    specHash: doc.hash,
+  };
+}
+
+export interface PromoteSpecResult {
+  task: TaskRecord;
+  sync: SyncChangeSpecResult;
+  validation: SpecValidationResult;
+}
+
+/**
+ * Atomic Spec Finalization Gate: syncs disk edits -> runs deterministic anti-laziness &
+ * anti-hallucination spec validation -> locks & transitions task to `ready`.
+ */
+export function promoteChangeSpecToReady(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  params: { taskId: string; actor: string; role?: Role },
+): PromoteSpecResult {
+  const role: Role = params.role ?? 'architect';
+  const existing = getTaskById(db, params.taskId);
+  if (!existing) throw new Error(`Task not found: ${params.taskId}`);
+  if (existing.rigor === 'L2' && role !== 'architect' && role !== 'admin') {
+    throw new Error(`Only architect or admin can promote L2 spec ${params.taskId} to 'ready'.`);
+  }
+
+  const sync = syncChangeSpec(db, paths, config, {
+    taskId: params.taskId,
+    actor: params.actor,
+    role,
+  });
+
+  const validation = validateChangeSpec(db, paths, params.taskId);
+  if (!validation.passed) {
+    const blocking = validation.issues
+      .filter((i) => i.severity === 'block')
+      .map((i) => `[${i.ruleId}] ${i.message}`)
+      .join('; ');
+    throw new Error(`Spec validation failed for ${params.taskId}: ${blocking}`);
+  }
+
+  const task = transitionTask(db, paths, config, params.taskId, 'ready', params.actor, role);
+  return { task, sync, validation };
 }
 
 export function submitTask(
