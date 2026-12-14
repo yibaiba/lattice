@@ -132,8 +132,19 @@ export function resolveRepoPaths(startDir: string = process.cwd()): RepoPaths {
     ? fs.realpathSync(fast.mainRepoRoot)
     : fast.mainRepoRoot;
   const isLinkedWorktree = worktreeRoot !== mainRepoRoot;
-  const latticeDir = path.join(worktreeRoot, '.lattice');
+  // Share the single canonical `.lattice` control-plane (stream.jsonl + specs) in `mainRepoRoot`
+  // for linked worktrees so running `lt` inside a worktree never dirties `WT/.lattice/stream.jsonl`
+  // or splits events across ephemeral worktrees.
+  const controlRoot =
+    isLinkedWorktree && fs.existsSync(path.join(mainRepoRoot, '.lattice'))
+      ? mainRepoRoot
+      : worktreeRoot;
+  const latticeDir = path.join(controlRoot, '.lattice');
   const localDir = path.join(mainRepoRoot, '.lattice', '.local');
+  const wtConfigPath = path.join(worktreeRoot, '.lattice', 'lattice.yaml');
+  const configPath = fs.existsSync(wtConfigPath)
+    ? wtConfigPath
+    : path.join(latticeDir, 'lattice.yaml');
 
   return {
     worktreeRoot,
@@ -142,7 +153,7 @@ export function resolveRepoPaths(startDir: string = process.cwd()): RepoPaths {
     isLinkedWorktree,
     latticeDir,
     localDir,
-    configPath: path.join(latticeDir, 'lattice.yaml'),
+    configPath,
     specsDir: path.join(latticeDir, 'specs'),
     changesDir: path.join(latticeDir, 'specs', 'changes'),
     streamPath: path.join(latticeDir, 'stream.jsonl'),

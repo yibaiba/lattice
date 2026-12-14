@@ -9,7 +9,9 @@ try {
 }
 
 // Line-1 ultra-fast hook router: skips Commander, MCP SDK, and Adapters for minimal cold start.
-if (process.argv[2] === 'hook' && process.argv[3] && process.argv[3] !== 'test') {
+const isHookHelp =
+  process.argv[2] === 'hook' && (process.argv.includes('--help') || process.argv.includes('-h'));
+if (process.argv[2] === 'hook' && process.argv[3] && process.argv[3] !== 'test' && !isHookHelp) {
   const bundledUrl = new URL('./hook-fast.mjs', import.meta.url);
   if (fs.existsSync(bundledUrl)) {
     const mod = (await import(bundledUrl.href)) as {

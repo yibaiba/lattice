@@ -11,6 +11,7 @@ import {
   ensureSynced,
   forkFromCheckpoint,
   getAllRegisteredRepoStatuses,
+  getHeadSha,
   getLatestWaveRun,
   getModelTelemetryStats,
   getRepoStats,
@@ -35,6 +36,7 @@ import {
   releaseTask,
   repairRepoDoctor,
   resolveRepoPaths,
+  resolveTaskGitContext,
   runGit,
   runRepoDoctor,
   searchMemoryHybrid,
@@ -299,16 +301,27 @@ export async function startWarRoomServer(opts: {
             sendJson(res, 404, { error: `Task not found: ${taskId}` });
             return;
           }
-          const diffCwd =
-            task.worktreePath && fs.existsSync(task.worktreePath)
-              ? task.worktreePath
-              : paths.worktreeRoot;
-          const baseRef = task.baseSha && task.baseSha !== 'UNBORN' ? task.baseSha : 'HEAD';
-          const diffRes = paths.isGitRepo
-            ? runGit(diffCwd, ['diff', '-U3', baseRef, '--', '.', ':!.lattice'])
-            : { ok: false, stdout: '', stderr: '', code: 1 };
+          const gitCtx = resolveTaskGitContext(paths, task);
+          let diffRes = { ok: false, stdout: '', stderr: '', status: 1 };
+          if (paths.isGitRepo && gitCtx.touchedFiles.length > 0) {
+            const cwdHead = getHeadSha(gitCtx.gitCwd);
+            const useRange =
+              gitCtx.headSha !== 'NO_GIT' &&
+              gitCtx.headSha !== 'UNBORN' &&
+              gitCtx.headSha !== cwdHead;
+            diffRes = useRange
+              ? runGit(gitCtx.gitCwd, [
+                  'diff',
+                  '-U3',
+                  `${gitCtx.baseSha}..${gitCtx.headSha}`,
+                  '--',
+                  '.',
+                  ':!.lattice',
+                ])
+              : runGit(gitCtx.gitCwd, ['diff', '-U3', gitCtx.baseSha, '--', '.', ':!.lattice']);
+          }
           const files = diffRes.ok ? parseUnifiedDiff(diffRes.stdout) : [];
-          sendJson(res, 200, { taskId, baseRef, files });
+          sendJson(res, 200, { taskId, baseRef: gitCtx.baseSha, files });
         } finally {
           db.close();
         }

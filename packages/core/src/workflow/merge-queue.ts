@@ -239,17 +239,30 @@ export function runMergeQueue(
         // Always restore worktree to clean pre-rebase state!
         runGit(task.worktreePath, ['rebase', '--abort']);
         failedIds.add(task.id);
-        items.push({
-          taskId: task.id,
-          title: task.title,
-          branch,
-          worktreePath: task.worktreePath,
-          status: 'conflict',
-          conflictFiles,
-          detail: `Rebase onto '${targetBranch}' conflicted${
-            conflictFiles.length > 0 ? ` in: ${conflictFiles.join(', ')}` : ''
-          }. Aborted cleanly.`,
-        });
+        if (conflictFiles.length === 0) {
+          const reason = (rebaseRes.stderr || rebaseRes.stdout || 'unknown git rebase error')
+            .trim()
+            .replace(/\s+/g, ' ')
+            .slice(0, 240);
+          items.push({
+            taskId: task.id,
+            title: task.title,
+            branch,
+            worktreePath: task.worktreePath,
+            status: 'error',
+            detail: `Rebase onto '${targetBranch}' failed: ${reason}`,
+          });
+        } else {
+          items.push({
+            taskId: task.id,
+            title: task.title,
+            branch,
+            worktreePath: task.worktreePath,
+            status: 'conflict',
+            conflictFiles,
+            detail: `Rebase onto '${targetBranch}' conflicted in: ${conflictFiles.join(', ')}. Aborted cleanly.`,
+          });
+        }
         continue;
       }
 
@@ -390,7 +403,8 @@ export async function runMergeQueueAsync(
   config: LatticeConfig,
   opts: MergeQueueOptions = {},
 ): Promise<MergeQueueReport> {
-  if (!opts.resolveWith) {
+  const resolveWith = opts.resolveWith ?? (opts.resolveCommandOverride ? 'claude' : undefined);
+  if (!resolveWith) {
     return runMergeQueue(db, paths, config, opts);
   }
   if (!paths.isGitRepo) {
@@ -481,7 +495,7 @@ export async function runMergeQueueAsync(
         branch,
         worktreePath: task.worktreePath,
         status: 'dry_run',
-        detail: `Would rebase '${branch}' onto '${targetBranch}' (conflict resolver: ${opts.resolveWith}), re-run gate, and merge.`,
+        detail: `Would rebase '${branch}' onto '${targetBranch}' (conflict resolver: ${resolveWith}), re-run gate, and merge.`,
       });
       continue;
     }
@@ -523,7 +537,7 @@ export async function runMergeQueueAsync(
           try {
             const relRes = await runCrossModelRelayAsync(db, paths, config, {
               taskId: task.id,
-              target: opts.resolveWith,
+              target: resolveWith,
               mode: 'resolve_conflict',
               phase: 'resolve_conflict',
               actor: `${actor}-resolver`,
@@ -553,16 +567,32 @@ export async function runMergeQueueAsync(
         if (!resolvedOk) {
           runGit(task.worktreePath, ['rebase', '--abort']);
           failedIds.add(task.id);
-          items.push({
-            taskId: task.id,
-            title: task.title,
-            branch,
-            worktreePath: task.worktreePath,
-            status: 'conflict',
-            conflictFiles,
-            conflictResolved: false,
-            detail: `Rebase onto '${targetBranch}' conflicted in ${conflictFiles.join(', ') || 'unknown'} and auto-resolver (${opts.resolveWith}) could not cleanly resolve. Aborted safely.`,
-          });
+          if (conflictFiles.length === 0) {
+            const reason = (rebaseRes.stderr || rebaseRes.stdout || 'unknown git rebase error')
+              .trim()
+              .replace(/\s+/g, ' ')
+              .slice(0, 240);
+            items.push({
+              taskId: task.id,
+              title: task.title,
+              branch,
+              worktreePath: task.worktreePath,
+              status: 'error',
+              conflictResolved: false,
+              detail: `Rebase onto '${targetBranch}' failed: ${reason}`,
+            });
+          } else {
+            items.push({
+              taskId: task.id,
+              title: task.title,
+              branch,
+              worktreePath: task.worktreePath,
+              status: 'conflict',
+              conflictFiles,
+              conflictResolved: false,
+              detail: `Rebase onto '${targetBranch}' conflicted in ${conflictFiles.join(', ')} and auto-resolver (${resolveWith}) could not cleanly resolve. Aborted safely.`,
+            });
+          }
           continue;
         }
       }

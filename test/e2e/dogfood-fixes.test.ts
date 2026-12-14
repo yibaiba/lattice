@@ -23,6 +23,7 @@ import {
   resolveRepoPaths,
   runDeterministicGate,
   runExecutionWave,
+  runModelArenaAsync,
   scanContentForLaziness,
   submitTask,
   transitionTask,
@@ -609,6 +610,222 @@ Trailing section terminates Delta cleanly.
       expect(parsedDelta.removed).toEqual(['REQ-BILL-00']);
     } finally {
       db.close();
+    }
+  });
+
+  it('shares canonical streamPath across linked worktrees, supports --resolve-cmd without --resolve-with, anchors Arena baseRef to HEAD, supports lock --holder, and shows lt hook --help', async () => {
+    const repo = makeTempRepo('lattice-dogfood-deep-');
+    fs.writeFileSync(path.join(repo, 'src/shared.mjs'), "export const ITEMS = ['base'];\n");
+    git(repo, ['add', 'src/shared.mjs']);
+    git(repo, ['commit', '-m', 'add shared module']);
+
+    initProject({ cwd: repo, targets: ['claude'], gitHooks: false, auto: true, actor: 'alice' });
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'init lattice']);
+
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+
+    // 1. `lt hook --help` prints Usage help instead of empty fast-path `{}`
+    const hookHelp = spawnSync(process.execPath, [BIN_PATH, 'hook', '--help'], {
+      cwd: repo,
+      encoding: 'utf8',
+    });
+    expect(hookHelp.status).toBe(0);
+    expect(hookHelp.stdout).toContain('Usage: lattice hook');
+
+    // 2. `lt lock renew --holder` and `lt lock release --holder` succeed for non-default holder without --force
+    const acq = spawnSync(
+      process.execPath,
+      [BIN_PATH, '--cwd', repo, 'lock', 'acquire', 'db-mig', '--holder', 'agent-x', '--ttl', '60'],
+      { encoding: 'utf8' },
+    );
+    expect(acq.status).toBe(0);
+    const ren = spawnSync(
+      process.execPath,
+      [BIN_PATH, '--cwd', repo, 'lock', 'renew', 'db-mig', '--holder', 'agent-x', '--ttl', '120'],
+      { encoding: 'utf8' },
+    );
+    expect(ren.status).toBe(0);
+    const rel = spawnSync(
+      process.execPath,
+      [BIN_PATH, '--cwd', repo, 'lock', 'release', 'db-mig', '--holder', 'agent-x'],
+      { encoding: 'utf8' },
+    );
+    expect(rel.status).toBe(0);
+
+    // 3. Linked worktrees share canonical mainRepoRoot/.lattice/stream.jsonl -> never dirty worktree -> merge-queue works cleanly!
+    const db = openStateDb(paths.stateDbPath);
+    let wt1Path = '';
+    let wt2Path = '';
+    try {
+      createTask(db, paths, config, {
+        id: 'T-WT1',
+        title: 'Add alpha item',
+        rigor: 'L1',
+        allow: ['src/shared.mjs'],
+        steps: [{ id: 'S1', title: 'Add alpha' }],
+        actor: 'alice',
+      });
+      createTask(db, paths, config, {
+        id: 'T-WT2',
+        title: 'Add beta item',
+        rigor: 'L1',
+        allow: ['src/shared.mjs'],
+        steps: [{ id: 'S1', title: 'Add beta' }],
+        actor: 'alice',
+      });
+      git(repo, ['add', '-A']);
+      git(repo, ['commit', '-m', 'chore: add conflict worktree tasks']);
+
+      const wt1 = createManagedWorktree(db, paths, config, {
+        taskId: 'T-WT1',
+        branch: 'feat/T-WT1',
+        actor: 'dev-1',
+      });
+      const wt2 = createManagedWorktree(db, paths, config, {
+        taskId: 'T-WT2',
+        branch: 'feat/T-WT2',
+        actor: 'dev-2',
+      });
+      wt1Path = wt1.path;
+      wt2Path = wt2.path;
+
+      // Linked worktree resolves canonical mainRepoRoot streamPath
+      expect(resolveRepoPaths(wt1Path).streamPath).toBe(paths.streamPath);
+      expect(resolveRepoPaths(wt2Path).streamPath).toBe(paths.streamPath);
+    } finally {
+      db.close();
+    }
+
+    // Run real CLI commands from INSIDE each linked worktree!
+    const runInWt = (wtCwd: string, args: string[]) => {
+      const r = spawnSync(process.execPath, [BIN_PATH, ...args], {
+        cwd: wtCwd,
+        encoding: 'utf8',
+      });
+      expect(r.status, `${args.join(' ')} failed: ${r.stderr} ${r.stdout}`).toBe(0);
+    };
+
+    runInWt(wt1Path, ['task', 'claim', 'T-WT1', '--actor', 'dev-1']);
+    fs.writeFileSync(
+      path.join(wt1Path, 'src/shared.mjs'),
+      "export const ITEMS = ['base', 'alpha'];\n",
+    );
+    git(wt1Path, ['add', 'src/shared.mjs']);
+    git(wt1Path, ['commit', '-m', 'feat: alpha']);
+    runInWt(wt1Path, ['gate', 'T-WT1']);
+    runInWt(wt1Path, ['task', 'step', 'T-WT1', 'S1']);
+    runInWt(wt1Path, ['submit', 'T-WT1', '--actor', 'dev-1']);
+
+    runInWt(wt2Path, ['task', 'claim', 'T-WT2', '--actor', 'dev-2']);
+    fs.writeFileSync(
+      path.join(wt2Path, 'src/shared.mjs'),
+      "export const ITEMS = ['base', 'beta'];\n",
+    );
+    git(wt2Path, ['add', 'src/shared.mjs']);
+    git(wt2Path, ['commit', '-m', 'feat: beta']);
+    runInWt(wt2Path, ['gate', 'T-WT2']);
+    runInWt(wt2Path, ['task', 'step', 'T-WT2', 'S1']);
+    runInWt(wt2Path, ['submit', 'T-WT2', '--actor', 'dev-2']);
+
+    // Neither worktree should have a dirty .lattice/stream.jsonl!
+    expect(git(wt1Path, ['status', '--short'])).toBe('');
+    expect(git(wt2Path, ['status', '--short'])).toBe('');
+
+    // First merge-queue merges T-WT1 cleanly and cleanly reports conflict on T-WT2
+    const mq1 = spawnSync(process.execPath, [BIN_PATH, '--cwd', repo, '--json', 'merge-queue'], {
+      encoding: 'utf8',
+    });
+    expect(mq1.status).toBe(1);
+    const mq1Json = JSON.parse(mq1.stdout) as {
+      mergedCount: number;
+      failedCount: number;
+      items: Array<{ taskId: string; status: string; conflictFiles?: string[] }>;
+    };
+    expect(mq1Json.mergedCount).toBe(1);
+    expect(mq1Json.items.find((i) => i.taskId === 'T-WT1')?.status).toBe('merged');
+    const wt2Item = mq1Json.items.find((i) => i.taskId === 'T-WT2');
+    expect(wt2Item?.status).toBe('conflict');
+    expect(wt2Item?.conflictFiles).toContain('src/shared.mjs');
+
+    // Second merge-queue with --resolve-cmd ALONE (no --resolve-with!) resolves T-WT2 cleanly
+    const resolverScript = path.join(os.tmpdir(), `lattice-resolver-${Date.now()}.mjs`);
+    fs.writeFileSync(
+      resolverScript,
+      `import fs from 'node:fs';\nfs.writeFileSync('src/shared.mjs', "export const ITEMS = ['base', 'alpha', 'beta'];\\n");\n`,
+    );
+    try {
+      const mq2 = spawnSync(
+        process.execPath,
+        [
+          BIN_PATH,
+          '--cwd',
+          repo,
+          '--json',
+          'merge-queue',
+          '--task',
+          'T-WT2',
+          '--resolve-cmd',
+          `${JSON.stringify(process.execPath)} ${JSON.stringify(resolverScript)}`,
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(mq2.status, `mq2 failed: ${mq2.stderr} ${mq2.stdout}`).toBe(0);
+      const mq2Json = JSON.parse(mq2.stdout) as { mergedCount: number };
+      expect(mq2Json.mergedCount).toBe(1);
+      expect(fs.readFileSync(path.join(repo, 'src/shared.mjs'), 'utf8')).toContain("'beta'");
+    } finally {
+      fs.rmSync(resolverScript, { force: true });
+    }
+
+    // 4. Arena anchors baseRef to main HEAD (not stale task.baseSha from prior commits)
+    const db2 = openStateDb(paths.stateDbPath);
+    const arenaWorker = path.join(os.tmpdir(), `lattice-arena-worker-${Date.now()}.mjs`);
+    fs.writeFileSync(
+      arenaWorker,
+      `import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+fs.writeFileSync('src/arena.mjs', 'export const arenaOk = true;\\n');
+execFileSync('git', ['add', 'src/arena.mjs']);
+execFileSync('git', ['commit', '-m', 'feat: arena impl']);
+`,
+    );
+    try {
+      createTask(db2, paths, config, {
+        id: 'T-ARENA',
+        title: 'Strict boundary arena task',
+        rigor: 'L1',
+        allow: ['src/arena.mjs'],
+        strictBoundary: true,
+        steps: [{ id: 'S1', title: 'Write arena' }],
+        actor: 'alice',
+      });
+      // Commit a 30-line unrelated file on main AFTER creating T-ARENA!
+      fs.writeFileSync(
+        path.join(repo, 'src/unrelated.mjs'),
+        Array.from({ length: 30 }, (_, i) => `export const u${i} = ${i};`).join('\n') + '\n',
+      );
+      git(repo, ['add', '-A']);
+      git(repo, ['commit', '-m', 'chore: unrelated main work after T-ARENA created']);
+
+      const arenaRep = await runModelArenaAsync(db2, paths, config, {
+        taskId: 'T-ARENA',
+        candidates: [
+          {
+            name: 'claude',
+            target: 'claude',
+            commandOverride: `${JSON.stringify(process.execPath)} ${JSON.stringify(arenaWorker)}`,
+          },
+        ],
+      });
+      expect(arenaRep.winner).toBe('claude');
+      expect(arenaRep.candidates[0]!.gatePassed).toBe(true);
+      expect(arenaRep.candidates[0]!.touchedFiles).toBe(1);
+      expect(arenaRep.candidates[0]!.diffLines).toBeLessThan(10);
+    } finally {
+      fs.rmSync(arenaWorker, { force: true });
+      db2.close();
     }
   });
 });

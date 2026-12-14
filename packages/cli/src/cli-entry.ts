@@ -1896,13 +1896,14 @@ export async function runMainCli(argv: string[]): Promise<void> {
   lockCmd
     .command('renew <resource>')
     .option('--ttl <sec>', 'TTL seconds', '600')
+    .option('--holder <actor>', 'Holder actor')
     .action((resource: string, opts) => {
       const { identity, db } = openCtx(globalCwd());
       try {
         const lease = renewLease(
           db,
           resource,
-          identity.actor,
+          (opts.holder as string | undefined) ?? identity.actor,
           Number.parseInt(opts.ttl as string, 10),
         );
         printOut(lease, globalJson(), `Renewed '${resource}' until ${lease.expiresAt}`);
@@ -1912,11 +1913,17 @@ export async function runMainCli(argv: string[]): Promise<void> {
     });
   lockCmd
     .command('release <resource>')
+    .option('--holder <actor>', 'Holder actor')
     .option('--force', 'Force release', false)
     .action((resource: string, opts) => {
       const { identity, db } = openCtx(globalCwd());
       try {
-        const res = releaseLease(db, resource, identity.actor, Boolean(opts.force));
+        const res = releaseLease(
+          db,
+          resource,
+          (opts.holder as string | undefined) ?? identity.actor,
+          Boolean(opts.force),
+        );
         printOut(
           res,
           globalJson(),
@@ -2197,7 +2204,11 @@ export async function runMainCli(argv: string[]): Promise<void> {
     });
 
   // --- hook test / sync / status / stats / doctor / mcp ---
-  const hookCmd = program.command('hook').description('Hook utilities (dry-run test your rules)');
+  const hookCmd = program
+    .command('hook')
+    .description(
+      'Run native fast-path hook (`lt hook <event> --client <client>`) or dry-run test rules',
+    );
   hookCmd
     .command('test <event>')
     .option('-c, --client <client>', 'claude|gemini|codex|cursor|pi|antigravity', 'claude')

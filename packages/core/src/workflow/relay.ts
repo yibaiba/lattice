@@ -13,7 +13,14 @@ import type {
   VerdictRecord,
 } from '../schema/index.js';
 import { getMeta, getTaskById, setMeta } from '../store/index.js';
-import { getDiffFiles, nowIso, resolveRepoPaths, runGit, type RepoPaths } from '../util/index.js';
+import {
+  getDiffFiles,
+  getHeadSha,
+  nowIso,
+  resolveRepoPaths,
+  runGit,
+  type RepoPaths,
+} from '../util/index.js';
 import { cleanManagedWorktree, createManagedWorktree } from '../workspace/worktree.js';
 import { recordVerdict } from './machine.js';
 
@@ -727,7 +734,7 @@ export async function runModelArenaAsync(
 ): Promise<ArenaReport> {
   const task = getTaskById(db, opts.taskId);
   if (!task) throw new Error(`Task not found: ${opts.taskId}`);
-  const baseRef = task.baseSha ?? 'HEAD';
+  const baseRef = paths.isGitRepo ? getHeadSha(paths.mainRepoRoot) : (task.baseSha ?? 'HEAD');
   const concurrency = Math.max(1, opts.concurrency ?? opts.candidates.length);
 
   // 1. Prepare worktrees sequentially to avoid git ref/worktree lock contention
@@ -807,7 +814,7 @@ export function runModelArena(
 ): ArenaReport {
   const task = getTaskById(db, opts.taskId);
   if (!task) throw new Error(`Task not found: ${opts.taskId}`);
-  const baseRef = task.baseSha ?? 'HEAD';
+  const baseRef = paths.isGitRepo ? getHeadSha(paths.mainRepoRoot) : (task.baseSha ?? 'HEAD');
   const results: ArenaCandidateScore[] = [];
 
   for (const cand of opts.candidates) {
