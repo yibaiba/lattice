@@ -335,6 +335,69 @@ export function getTaskCostSummary(db: DatabaseSync, taskId: string): TaskCostSu
   }
 }
 
+const BLOAT_BOILERPLATE_PATTERNS: Array<{ label: string; re: RegExp }> = [
+  {
+    label: 'forced-response-summary',
+    re: /(?:always\s+(?:end|conclude|finish)\s+(?:every\s+)?(?:response|reply)\s+with\s+(?:a\s+)?summary|每次回复结尾.*总结)/i,
+  },
+  {
+    label: 'rigid-list-formatting',
+    re: /(?:always\s+(?:reply|respond|format)\s+(?:using|with|in)\s+bullet|必须用列表排版|每次回复必须使用列表)/i,
+  },
+];
+
+/**
+ * Checks root `AGENTS.md` / `CLAUDE.md` against GPT-6.3/frontier prompt hygiene best practices:
+ * keep root guidance concise (<150 non-empty lines, <8KB), avoid generic style/summary boilerplate
+ * that degrades frontier reasoning, and preserve security/permission rules intact.
+ */
+export function auditAgentsMdHygiene(repoRoot: string): DoctorCheck {
+  const candidates = ['AGENTS.md', 'CLAUDE.md'];
+  const issues: string[] = [];
+  const checked: string[] = [];
+
+  for (const name of candidates) {
+    const abs = path.join(repoRoot, name);
+    if (!fs.existsSync(abs)) continue;
+    let raw = '';
+    try {
+      raw = fs.readFileSync(abs, 'utf8');
+    } catch {
+      continue;
+    }
+    const nonEmptyLines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+    const bytes = Buffer.byteLength(raw, 'utf8');
+    checked.push(`${name}(${nonEmptyLines}L)`);
+
+    if (nonEmptyLines > 150 || bytes > 8192) {
+      issues.push(
+        `${name} is bloated (${nonEmptyLines} non-empty lines, ${(bytes / 1024).toFixed(1)}KB > 150L/8KB limit); move module rules to subdir AGENTS.md or deterministic Lattice rules/skills (keep security/permission rules intact)`,
+      );
+    }
+    for (const pat of BLOAT_BOILERPLATE_PATTERNS) {
+      if (pat.re.test(raw)) {
+        issues.push(
+          `${name} contains generic formatting boilerplate (${pat.label}) that can degrade frontier models; consider pruning`,
+        );
+      }
+    }
+  }
+
+  if (checked.length === 0) {
+    return {
+      name: 'agents-md-hygiene',
+      ok: true,
+      detail: 'No root AGENTS.md/CLAUDE.md found (clean)',
+    };
+  }
+  return {
+    name: 'agents-md-hygiene',
+    ok: issues.length === 0,
+    detail:
+      issues.length === 0 ? `Concise root instructions: ${checked.join(', ')}` : issues.join(' | '),
+  };
+}
+
 export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[] {
   const checks: DoctorCheck[] = [];
 
@@ -437,6 +500,9 @@ export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[]
         ? 'All checkpoint GC refs aligned with SQLite'
         : `${orphanCkptRefs.length} orphaned refs/lattice/checkpoints/* ref(s) (run lt ckpt prune or lt doctor --fix)`,
   });
+
+  // Check AGENTS.md / CLAUDE.md instruction hygiene (prevents frontier model degradation)
+  checks.push(auditAgentsMdHygiene(paths.worktreeRoot));
 
   return checks;
 }

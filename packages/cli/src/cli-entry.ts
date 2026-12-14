@@ -24,6 +24,7 @@ import {
   applyTaskPlan,
   archiveTask,
   buildHandoffPacket,
+  buildSurgicalBrief,
   buildTaskExplainBrief,
   buildTaskReplay,
   checkStaleSpecs,
@@ -43,6 +44,8 @@ import {
   forkFromCheckpoint,
   getAllRegisteredRepoStats,
   getAllRegisteredRepoStatuses,
+  getGlobalRoutingPath,
+  getLocalRoutingPath,
   getMemoryDetail,
   getMemoryTimeline,
   getModelTelemetryStats,
@@ -52,6 +55,8 @@ import {
   getRoleContextRefs,
   getStateFactHistory,
   getTaskById,
+  HarnessModeSchema,
+  HarnessProfileSchema,
   initLivingSpec,
   inoculateRepoFromBrain,
   isWorkingTreeClean,
@@ -63,6 +68,7 @@ import {
   listStateFacts,
   loadConfig,
   loadLocalIdentity,
+  loadRoutingFile,
   markSpecVerified,
   openStateDb,
   parseTaskPlanFile,
@@ -83,7 +89,10 @@ import {
   renderMemoryDigestMarkdown,
   renewLease,
   repairRepoDoctor,
+  resetRoutingFile,
   resolveActiveTask,
+  resolveEffectiveProfile,
+  resolveEffectiveRoute,
   resolveRepoPaths,
   rollbackToCheckpoint,
   runCapturedCommand,
@@ -97,6 +106,8 @@ import {
   runRepoDoctor,
   saveConfig,
   saveLesson,
+  saveLocalIdentity,
+  saveRoutingFile,
   saveSessionMemory,
   saveStateFact,
   searchLogRun,
@@ -109,6 +120,8 @@ import {
   validateChangeSpec,
   verifyTaskGrounding,
   type ExecutionWavePlan,
+  type HarnessMode,
+  type HarnessProfile,
   type HookClient,
   type ModelFamily,
   type RelayMode,
@@ -720,9 +733,96 @@ export async function runMainCli(argv: string[]): Promise<void> {
       }
     });
 
-  const waveCmd = program
-    .command('wave')
-    .description('Conflict-aware DAG parallel wave planner & async multi-worktree executor');
+  const attachWaveRunOptions = (cmd: Command): Command =>
+    cmd
+      .option(
+        '--target <client>',
+        'Default implementer CLI target override (auto-resolved from `lt route` if omitted)',
+      )
+      .option('--l1-target <client>', 'Implementer CLI target override for L1 tasks')
+      .option('--l2-target <client>', 'Implementer CLI target override for L2 tasks')
+      .option('--review-target <client>', 'Cross-model reviewer override for L2 tasks')
+      .option('--no-review', 'Disable automatic cross-model reviewer on L2 tasks')
+      .option('--concurrency <n>', 'Max concurrent worktrees per wave')
+      .option('--max-waves <n>', 'Max waves to advance automatically')
+      .option('--max-repair-rounds <n>', 'Max self-healing repair loops on gate/review failure')
+      .option('--mutate', 'Include isolated diff mutation probe in worker gate', false)
+      .option('--auto-merge', 'Drain passed tasks through serial merge-queue (default: on)')
+      .option('--no-merge', 'Leave passed task branches unmerged instead of running merge-queue')
+      .option('--timeout <sec>', 'Per-worker timeout seconds', '180')
+      .option('--cmd-override <cmd>', 'Custom shell command override for implementer worker')
+      .option('--review-cmd-override <cmd>', 'Custom shell command override for reviewer worker')
+      .option('--dry-run', 'Preview runnable wave without spawning workers', false);
+
+  const executeWaveRun = async (opts: Record<string, unknown>) => {
+    const { paths, config, identity, db } = openCtx(globalCwd());
+    try {
+      const detected = detectInstalledClients({ repoRoot: paths.mainRepoRoot });
+      const explicitAutoMerge =
+        opts.merge === false ? false : opts.autoMerge === true ? true : undefined;
+      const route = resolveEffectiveRoute(paths, config, detected, {
+        target: opts.target as string | undefined,
+        l1Target: opts.l1Target as string | undefined,
+        l2Target: opts.l2Target as string | undefined,
+        reviewTarget: opts.reviewTarget as string | undefined,
+        concurrency: opts.concurrency ? Number.parseInt(opts.concurrency as string, 10) : undefined,
+        autoMerge: explicitAutoMerge,
+        maxRepairRounds: opts.maxRepairRounds
+          ? Number.parseInt(opts.maxRepairRounds as string, 10)
+          : undefined,
+        localIdentityMode: identity.mode,
+      });
+
+      const res = await runExecutionWave(db, paths, config, {
+        target: route.defaultWorker as RelayTarget,
+        l1Target: route.l1Worker as RelayTarget,
+        l2Target: route.l2Worker as RelayTarget,
+        reviewTarget:
+          opts.review === false ? undefined : (route.reviewer as RelayTarget | undefined),
+        workerProfiles: route.workerProfiles,
+        actor: identity.actor,
+        concurrency: route.concurrency,
+        maxWaves: opts.maxWaves ? Number.parseInt(opts.maxWaves as string, 10) : undefined,
+        maxRepairRounds: route.maxRepairRounds,
+        mutate: Boolean(opts.mutate),
+        autoMerge: route.autoMerge,
+        timeoutSec: Number.parseInt((opts.timeout as string | undefined) ?? '180', 10),
+        commandOverride: opts.cmdOverride as string | undefined,
+        reviewCommandOverride: opts.reviewCmdOverride as string | undefined,
+        dryRun: Boolean(opts.dryRun),
+      });
+      const routeSummary =
+        route.l1Worker !== route.l2Worker
+          ? `L1=${route.l1Worker}, L2=${route.l2Worker}${route.reviewer && opts.review !== false ? `, review=${route.reviewer}` : ''}`
+          : `worker=${route.defaultWorker}${route.reviewer && opts.review !== false ? `, review=${route.reviewer}` : ''}`;
+      const human = [
+        `Wave Run (${res.dryRun ? 'DRY RUN' : res.stoppedReason}) [${routeSummary}, merge=${route.autoMerge ? 'auto' : 'off'}] — ${res.wavesExecuted.length} wave(s), remaining=${res.remainingPending}`,
+        ...res.wavesExecuted.flatMap((w) => [
+          `  Wave ${w.waveNumber}: ${w.taskIds.join(', ')}`,
+          ...w.outcomes.map(
+            (o) =>
+              `    [${o.status}] ${o.taskId} -> ${o.finalTaskStatus}${o.target ? ` (${o.target}${o.profile ? `/${o.profile}` : ''})` : ''}${o.repairAttempts > 0 ? ` (repairs=${o.repairAttempts})` : ''}${o.costUsd > 0 ? ` ($${o.costUsd.toFixed(4)})` : ''} — ${o.detail}`,
+          ),
+          ...(w.mergeReport
+            ? [
+                `    MergeQueue: merged=${w.mergeReport.mergedCount}/${w.mergeReport.queued}, failed=${w.mergeReport.failedCount}`,
+              ]
+            : []),
+        ]),
+      ].join('\n');
+      printOut({ ...res, route }, globalJson(), human);
+    } finally {
+      db.close();
+    }
+  };
+
+  const waveCmd = attachWaveRunOptions(
+    program
+      .command('wave')
+      .description(
+        'Zero-flag parallel DAG wave runner (uses `lt route` defaults + auto-merge; subcommands: plan, run)',
+      ),
+  ).action(executeWaveRun);
 
   waveCmd
     .command('plan')
@@ -745,61 +845,272 @@ export async function runMainCli(argv: string[]): Promise<void> {
       }
     });
 
-  waveCmd
-    .command('run')
-    .description('Dispatch conflict-free ready tasks concurrently across isolated worktrees')
+  attachWaveRunOptions(
+    waveCmd
+      .command('run')
+      .description('Dispatch conflict-free ready tasks concurrently across isolated worktrees'),
+  ).action(executeWaveRun);
+
+  program
+    .command('mode [level]')
+    .description('View or switch local adaptive harness mode: auto | quiet | strict')
     .option(
-      '--target <client>',
-      'Implementer CLI target: claude|codex|gemini|pi|opencode',
-      'claude',
-    )
-    .option('--review-target <client>', 'Optional cross-model reviewer for L2 tasks')
-    .option('--concurrency <n>', 'Max concurrent worktrees per wave', '3')
-    .option('--max-waves <n>', 'Max waves to advance automatically')
-    .option('--max-repair-rounds <n>', 'Max self-healing repair loops on gate/review failure', '2')
-    .option('--mutate', 'Include isolated diff mutation probe in worker gate', false)
-    .option(
-      '--auto-merge',
-      'Drain passed tasks through serial merge-queue and unlock next wave',
+      '--global',
+      'Store mode globally in ~/.lattice/routing.yaml instead of this repo',
       false,
     )
-    .option('--timeout <sec>', 'Per-worker timeout seconds', '180')
-    .option('--cmd-override <cmd>', 'Custom shell command override for implementer worker')
-    .option('--review-cmd-override <cmd>', 'Custom shell command override for reviewer worker')
-    .option('--dry-run', 'Preview runnable wave without spawning workers', false)
-    .action(async (opts) => {
-      const { paths, config, identity, db } = openCtx(globalCwd());
+    .action((level?: string, opts?: { global?: boolean }) => {
+      const cwd = globalCwd();
+      const paths = resolveRepoPaths(cwd);
+      const isGlobal = Boolean(opts?.global);
+
+      if (level) {
+        const parsed = HarnessModeSchema.safeParse(level.trim().toLowerCase());
+        if (!parsed.success) {
+          throw new Error(`Invalid mode '${level}'. Choose one of: auto, quiet, strict`);
+        }
+        const nextMode: HarnessMode = parsed.data;
+        if (isGlobal) {
+          const globalPath = getGlobalRoutingPath();
+          const cur = loadRoutingFile(globalPath) ?? {};
+          saveRoutingFile(globalPath, { ...cur, mode: nextMode });
+          printOut(
+            { scope: 'global', path: globalPath, mode: nextMode },
+            globalJson(),
+            `Global harness mode set to '${nextMode}' (${globalPath}).`,
+          );
+          return;
+        }
+        const identity = loadLocalIdentity(paths);
+        saveLocalIdentity(paths, { ...identity, mode: nextMode });
+        printOut(
+          { scope: 'repo-local', path: paths.localIdentityPath, mode: nextMode },
+          globalJson(),
+          `Repo-local harness mode set to '${nextMode}' (${paths.localIdentityPath}).`,
+        );
+        return;
+      }
+
+      const config = loadConfig(paths);
+      const identity = loadLocalIdentity(paths);
+      const db = openStateDb(paths.stateDbPath);
       try {
-        const res = await runExecutionWave(db, paths, config, {
-          target: opts.target as RelayTarget,
-          reviewTarget: opts.reviewTarget as RelayTarget | undefined,
-          actor: identity.actor,
-          concurrency: Number.parseInt(opts.concurrency as string, 10),
-          maxWaves: opts.maxWaves ? Number.parseInt(opts.maxWaves as string, 10) : undefined,
-          maxRepairRounds: Number.parseInt(opts.maxRepairRounds as string, 10),
-          mutate: Boolean(opts.mutate),
-          autoMerge: Boolean(opts.autoMerge),
-          timeoutSec: Number.parseInt(opts.timeout as string, 10),
-          commandOverride: opts.cmdOverride as string | undefined,
-          reviewCommandOverride: opts.reviewCmdOverride as string | undefined,
-          dryRun: Boolean(opts.dryRun),
+        const task = resolveActiveTask(db, paths, identity.actor);
+        const resolved = resolveEffectiveProfile(db, paths, config, identity, task, {
+          client: identity.client,
         });
         const human = [
-          `Wave Run (${res.dryRun ? 'DRY RUN' : res.stoppedReason}) — ${res.wavesExecuted.length} wave(s), remaining=${res.remainingPending}`,
-          ...res.wavesExecuted.flatMap((w) => [
-            `  Wave ${w.waveNumber}: ${w.taskIds.join(', ')}`,
-            ...w.outcomes.map(
-              (o) =>
-                `    [${o.status}] ${o.taskId} -> ${o.finalTaskStatus}${o.repairAttempts > 0 ? ` (repairs=${o.repairAttempts})` : ''}${o.costUsd > 0 ? ` ($${o.costUsd.toFixed(4)})` : ''} (${o.detail})`,
-            ),
-            ...(w.mergeReport
-              ? [
-                  `    MergeQueue: merged=${w.mergeReport.mergedCount}/${w.mergeReport.queued}, failed=${w.mergeReport.failedCount}`,
-                ]
-              : []),
-          ]),
+          `Harness Mode: ${resolved.mode} -> Effective Profile: ${resolved.profile} (${resolved.source})`,
+          `Model: ${resolved.modelId ?? '(auto/none)'} [family=${resolved.modelFamily}]`,
+          `AIMD: strikes=${resolved.aimd.strikes}, cleanStreak=${resolved.aimd.cleanStreak}, escalated=${resolved.aimd.escalated}`,
+          `Switch anytime: lt mode auto | lt mode quiet | lt mode strict (add --global for all repos)`,
         ].join('\n');
-        printOut(res, globalJson(), human);
+        printOut(resolved, globalJson(), human);
+      } finally {
+        db.close();
+      }
+    });
+
+  const formatRouteHuman = (r: ReturnType<typeof resolveEffectiveRoute>): string =>
+    [
+      `Lattice Execution Route (${r.sources.localExists ? 'repo-local' : r.sources.globalExists ? 'global' : 'auto-detected'}):`,
+      `  Mode:          ${r.mode}`,
+      `  Default/L1:    ${r.l1Worker} (profile=${r.workerProfiles[r.l1Worker] ?? 'balanced'})`,
+      `  L2 Worker:     ${r.l2Worker} (profile=${r.workerProfiles[r.l2Worker] ?? 'balanced'})`,
+      `  L2 Reviewer:   ${r.reviewer ?? '(none)'}`,
+      `  Wave Defaults: concurrency=${r.concurrency}, autoMerge=${r.autoMerge}, maxRepairRounds=${r.maxRepairRounds}`,
+      `  Detected CLIs: ${r.detectedHeadlessClients.length > 0 ? r.detectedHeadlessClients.join(', ') : '(none on PATH)'}`,
+      `  Global File:   ${r.sources.globalPath}${r.sources.globalExists ? '' : ' (not created yet)'}`,
+      ...(r.sources.localPath && r.sources.localExists
+        ? [`  Local Override:${r.sources.localPath}`]
+        : []),
+    ].join('\n');
+
+  const routeCmd = program
+    .command('route')
+    .description(
+      'Configure personal cross-repo worker/reviewer routing once (used by zero-flag `lt wave`)',
+    )
+    .action(async () => {
+      const cwd = globalCwd();
+      const paths = resolveRepoPaths(cwd);
+      const config = loadConfig(paths);
+      const identity = loadLocalIdentity(paths);
+      const detected = detectInstalledClients({ repoRoot: paths.mainRepoRoot });
+      const current = resolveEffectiveRoute(paths, config, detected, {
+        localIdentityMode: identity.mode,
+      });
+
+      const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY && !globalJson());
+      if (!interactive) {
+        printOut(current, globalJson(), formatRouteHuman(current));
+        return;
+      }
+
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        process.stdout.write(
+          `\nDetected headless CLIs: ${current.detectedHeadlessClients.join(', ') || 'none'}\n` +
+            `Configure global defaults in ${current.sources.globalPath} (press Enter to keep default):\n`,
+        );
+        const l1Ans = (await rl.question(`  L1 / default worker [${current.l1Worker}]: `)).trim();
+        const l2Ans = (
+          await rl.question(`  L2 core worker [${l1Ans || current.l2Worker}]: `)
+        ).trim();
+        const revDefault = current.reviewer ?? 'none';
+        const revAns = (await rl.question(`  L2 cross-model reviewer [${revDefault}]: `)).trim();
+
+        const l1Worker = l1Ans || current.l1Worker;
+        const l2Worker = l2Ans || l1Ans || current.l2Worker;
+        const reviewer = revAns.toLowerCase() === 'none' ? undefined : revAns || current.reviewer;
+
+        const globalPath = getGlobalRoutingPath();
+        const prev = loadRoutingFile(globalPath) ?? {};
+        saveRoutingFile(globalPath, {
+          ...prev,
+          defaultWorker: l1Worker,
+          l1Worker,
+          l2Worker,
+          reviewer,
+        });
+        const updated = resolveEffectiveRoute(paths, config, detected, {
+          localIdentityMode: identity.mode,
+        });
+        process.stdout.write(
+          '\nSaved global routing. Run `lt wave` in any repo with zero flags!\n',
+        );
+        printOut(updated, globalJson(), formatRouteHuman(updated));
+      } finally {
+        rl.close();
+      }
+    });
+
+  routeCmd
+    .command('show')
+    .description('Display resolved worker/reviewer routing without prompting')
+    .action(() => {
+      const cwd = globalCwd();
+      const paths = resolveRepoPaths(cwd);
+      const config = loadConfig(paths);
+      const identity = loadLocalIdentity(paths);
+      const detected = detectInstalledClients({ repoRoot: paths.mainRepoRoot });
+      const current = resolveEffectiveRoute(paths, config, detected, {
+        localIdentityMode: identity.mode,
+      });
+      printOut(current, globalJson(), formatRouteHuman(current));
+    });
+
+  routeCmd
+    .command('set')
+    .description('Set global (or --local) worker/reviewer routing non-interactively')
+    .option('--worker <client>', 'Default worker CLI target')
+    .option('--l1 <client>', 'Worker CLI target for L1 tasks (e.g. local/cheap worker)')
+    .option('--l2 <client>', 'Worker CLI target for L2 tasks (e.g. frontier worker)')
+    .option('--reviewer <client>', 'Cross-model reviewer for L2 tasks')
+    .option('--no-reviewer', 'Clear configured L2 reviewer')
+    .option('--profile <pair...>', 'Per-worker profile mapping (e.g. pi=guided codex=frontier)')
+    .option('--concurrency <n>', 'Default max concurrent worktrees per wave')
+    .option('--auto-merge', 'Enable auto-merge by default for `lt wave`')
+    .option('--no-auto-merge', 'Disable auto-merge by default for `lt wave`')
+    .option('--max-repair-rounds <n>', 'Default max repair rounds per wave task')
+    .option('--mode <mode>', 'Default harness mode (auto|quiet|strict)')
+    .option(
+      '--local',
+      'Save override to this repo (.lattice/.local/routing.yaml) instead of global',
+      false,
+    )
+    .action((opts) => {
+      const cwd = globalCwd();
+      const paths = resolveRepoPaths(cwd);
+      const targetPath = opts.local ? getLocalRoutingPath(paths) : getGlobalRoutingPath();
+      const prev = loadRoutingFile(targetPath) ?? { version: 1, workerProfiles: {}, drivers: {} };
+      const nextProfiles: Record<string, HarnessProfile> = { ...(prev.workerProfiles ?? {}) };
+
+      if (Array.isArray(opts.profile)) {
+        for (const rawPair of opts.profile as string[]) {
+          const [k, v] = rawPair.split('=').map((s) => s.trim());
+          const parsedP = HarnessProfileSchema.safeParse(v);
+          if (!k || !parsedP.success) {
+            throw new Error(
+              `Invalid --profile '${rawPair}'. Use <target>=frontier|balanced|guided (e.g. pi=guided).`,
+            );
+          }
+          nextProfiles[k] = parsedP.data;
+        }
+      }
+
+      const nextMode = opts.mode
+        ? HarnessModeSchema.parse(String(opts.mode).toLowerCase())
+        : prev.mode;
+      const saved = saveRoutingFile(targetPath, {
+        ...prev,
+        mode: nextMode,
+        defaultWorker: (opts.worker as string | undefined) ?? prev.defaultWorker,
+        l1Worker: (opts.l1 as string | undefined) ?? prev.l1Worker,
+        l2Worker: (opts.l2 as string | undefined) ?? prev.l2Worker,
+        reviewer:
+          opts.reviewer === false
+            ? undefined
+            : typeof opts.reviewer === 'string'
+              ? opts.reviewer
+              : prev.reviewer,
+        concurrency: opts.concurrency
+          ? Number.parseInt(opts.concurrency as string, 10)
+          : prev.concurrency,
+        autoMerge: typeof opts.autoMerge === 'boolean' ? opts.autoMerge : prev.autoMerge,
+        maxRepairRounds: opts.maxRepairRounds
+          ? Number.parseInt(opts.maxRepairRounds as string, 10)
+          : prev.maxRepairRounds,
+        workerProfiles: nextProfiles,
+      });
+
+      const config = loadConfig(paths);
+      const identity = loadLocalIdentity(paths);
+      const detected = detectInstalledClients({ repoRoot: paths.mainRepoRoot });
+      const resolved = resolveEffectiveRoute(paths, config, detected, {
+        localIdentityMode: identity.mode,
+      });
+      printOut(
+        { path: targetPath, saved, resolved },
+        globalJson(),
+        `Saved ${targetPath}\n${formatRouteHuman(resolved)}`,
+      );
+    });
+
+  routeCmd
+    .command('reset')
+    .description('Remove global (or --local) routing file and revert to zero-config auto-detection')
+    .option('--local', 'Reset repo-local .lattice/.local/routing.yaml instead of global', false)
+    .action((opts) => {
+      const paths = resolveRepoPaths(globalCwd());
+      const targetPath = opts.local ? getLocalRoutingPath(paths) : getGlobalRoutingPath();
+      const removed = resetRoutingFile(targetPath);
+      printOut(
+        { path: targetPath, removed },
+        globalJson(),
+        removed
+          ? `Removed ${targetPath} (reverted to auto-detection).`
+          : `No routing file found at ${targetPath}.`,
+      );
+    });
+
+  program
+    .command('brief [taskId]')
+    .description(
+      'Print compact open-book Surgical Briefing Pack (symbols + slices + vaccines + ACs)',
+    )
+    .option('--max-bytes <n>', 'Max UTF-8 byte cap for brief output', '4800')
+    .action((taskId?: string, opts?: { maxBytes?: string }) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const resolvedId = taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
+        if (!resolvedId) {
+          throw new Error('No taskId provided and no active task found.');
+        }
+        const packet = buildSurgicalBrief(db, paths, config, resolvedId, {
+          maxBytes: opts?.maxBytes ? Number.parseInt(opts.maxBytes, 10) : 4800,
+        });
+        printOut(packet, globalJson(), packet.compactText);
       } finally {
         db.close();
       }

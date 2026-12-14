@@ -76,7 +76,7 @@ Follow this disciplined loop for any feature, refactor, or bugfix (use \`lt next
    - If the same error occurs twice, STOP blind edits: check \`lt mem search <query>\` for vaccines, inspect real symbols via \`lt slice\`, or inspect/restore via \`lt diff\` / \`lt fork <ckpt>\` / \`lt rollback <ckpt> --apply\`. Record the root cause with \`lt mem lesson "<rule>" --trigger "..." --fix "..."\` once fixed.
 4. **Gate, Parallel Waves & Finish**
    - Run \`lt gate <id>\` (or \`lt gate <id> --mutate\` for diff mutation proofing) until green on current \`HEAD\`, then \`lt submit <id>\` (or \`--direct-push\` for cross-machine audit).
-   - **Multi-task Parallel Waves**: inspect conflict-free waves via \`lt wave plan\`, dispatch parallel isolated worktrees with self-healing repair loops via \`lt wave run --target <client> --max-repair-rounds 2 --auto-merge\`, drain finished branches via \`lt merge-queue [--resolve-with <client>]\`, prune old checkpoints via \`lt ckpt prune\`, and gracefully return stalled work via \`lt task release <id>\` / \`lt task reap\`.
+   - **Multi-task Parallel Waves**: configure machine routing once via \`lt route\` (auto-detects installed CLIs and supports L1/L2 model splitting), inspect conflict-free waves via \`lt wave plan\`, dispatch parallel isolated worktrees with self-healing repair loops and auto-merge via zero-flag \`lt wave\` (or \`lt wave --dry-run\` / \`lt wave --no-merge\`), toggle local strictness via \`lt mode auto|quiet|strict\`, preview an open-book briefing via \`lt brief <id>\`, drain finished branches via \`lt merge-queue [--resolve-with <client>]\`, prune old checkpoints via \`lt ckpt prune\`, and gracefully return stalled work via \`lt task release <id>\` / \`lt task reap\`.
    - Save a clean session breakpoint via \`lt finish --summary "..." --next "..."\` and fold delta specs into \`.lattice/specs/\` via \`lt archive <id>\` once done/merged.
 `;
 
@@ -95,6 +95,7 @@ Use this skill when acting as **reviewer** or **verifier** (distinct from the im
    - Verify the latest deterministic gate passed for the exact \`HEAD\` commit SHA.
 2. **Review Role (\`role="reviewer"\`)**
    - Check architecture boundaries, security (injection, authz, secret exposure), AC coverage, and code correctness.
+   - **Evidence Over Deference**: verify every claim directly against diffs, slices, and test output; never rubber-stamp or backtrack on a confirmed defect due to pushback, and never invent unverified nitpicks just to look thorough.
    - Record verdict via \`lt review <taskId> --approve --summary "..."\` or \`lt review <taskId> --reject --finding "major:file.ts:42:reason"\` (or delegate cross-model via \`lt relay <taskId> --to <client> --mode review\`).
 3. **Verify Role (\`role="verifier"\`)**
    - Confirm review is approved (or task is in \`audit_pending\` post-push audit mode).
@@ -154,7 +155,7 @@ Follow this disciplined loop for any feature, refactor, or bugfix:
    - If the same error occurs twice, STOP blind edits: check \`memory(action="search")\` for vaccines, inspect real symbols with \`ground(action="slice")\`, or inspect/restore via \`checkpoint(action="diff"|"rollback")\`. Record the root cause with \`memory(action="save_lesson")\` once fixed.
 4. **Gate & Finish**
    - Run \`gate(action="run")\` until green on current \`HEAD\`, then \`task(action="submit")\` (or \`directPush: true\` for cross-machine audit).
-   - **Multi-task Parallel Waves**: inspect conflict-free waves via \`lt wave plan\` (or \`task(action="waves")\`), dispatch parallel isolated worktrees with repair loops via \`lt wave run --target <client> --max-repair-rounds 2 --auto-merge\`, drain finished branches safely via \`lt merge-queue [--resolve-with <client>]\`, and gracefully return stalled work via \`lt task release <id>\` / \`lt task reap\`.
+   - **Multi-task Parallel Waves**: configure machine routing once via \`lt route\`, inspect conflict-free waves via \`lt wave plan\` (or \`task(action="waves")\`), dispatch parallel isolated worktrees with repair loops and auto-merge via zero-flag \`lt wave\` (or toggle strictness via \`lt mode auto|quiet|strict\`), drain finished branches safely via \`lt merge-queue [--resolve-with <client>]\`, and gracefully return stalled work via \`lt task release <id>\` / \`lt task reap\`.
    - Call \`handoff(action="finish")\` to save a clean session breakpoint and \`task(action="archive")\` once done/merged to fold delta specs into \`.lattice/specs/\`.
 `;
 
@@ -173,6 +174,7 @@ Use this skill when acting as **reviewer** or **verifier** (distinct from the im
    - Verify the latest deterministic gate passed for the exact \`HEAD\` commit SHA and inspect any \`// lattice-allow\` escapes reported by \`gate\`.
 2. **Review Role (\`role="reviewer"\`)**
    - Check architecture boundaries, security (injection, authz, secret exposure), AC coverage, and code correctness.
+   - **Evidence Over Deference**: verify every claim directly against diffs, slices, and test output; never rubber-stamp or backtrack on a confirmed defect due to pushback, and never invent unverified nitpicks just to look thorough.
    - Record verdict via \`verdict(action="review", decision="approve"|"reject", findings=[...])\`. Every \`reject\` MUST cite severity (\`blocker|major|minor|nit\`), AC/rule, and file:line.
 3. **Verify Role (\`role="verifier"\`)**
    - Confirm review is approved (or task is in \`audit_pending\` post-push audit mode).

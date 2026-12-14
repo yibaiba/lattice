@@ -1,0 +1,599 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { initProject, renderPiExtension } from '@lattice/adapters';
+import {
+  auditAgentsMdHygiene,
+  buildSurgicalBrief,
+  classifyModelToProfile,
+  createTask,
+  evaluateHookEvent,
+  loadConfig,
+  loadLocalIdentity,
+  normalizeHookStdin,
+  openStateDb,
+  promoteChangeSpecToReady,
+  readAimdState,
+  readCodexDefaultModel,
+  readLatestModelFromTranscript,
+  recordAimdClean,
+  resolveEffectiveProfile,
+  resolveEffectiveRoute,
+  resolveRepoPaths,
+  runDeterministicGate,
+  runExecutionWave,
+  runRepoDoctor,
+  saveConfig,
+  saveLesson,
+  saveRoutingFile,
+  type LatticeConfig,
+} from '@lattice/core';
+
+const CLI_BIN = path.resolve(process.cwd(), 'packages/cli/dist/bin.js');
+
+function git(cwd: string, args: string[]): void {
+  execFileSync('git', args, { cwd, stdio: 'pipe' });
+}
+
+function runCli(
+  cwd: string,
+  args: string[],
+  envExtra: Record<string, string> = {},
+): { status: number; stdout: string; stderr: string } {
+  const res = spawnSync(process.execPath, [CLI_BIN, ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, ...envExtra },
+    timeout: 30_000,
+  });
+  return {
+    status: res.status ?? 1,
+    stdout: res.stdout ?? '',
+    stderr: res.stderr ?? '',
+  };
+}
+
+function makeTempGitRepo(prefix = 'lattice-p6-'): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  git(dir, ['init', '-b', 'main']);
+  git(dir, ['config', 'user.email', 'test@lattice.dev']);
+  git(dir, ['config', 'user.name', 'Lattice Tester']);
+  fs.mkdirSync(path.join(dir, 'src/util'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'src/auth'), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, 'package.json'),
+    JSON.stringify({ name: 'p6-test', type: 'module', version: '1.0.0' }, null, 2),
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(dir, 'src/util/math.ts'),
+    'export function add(a: number, b: number): number {\n  return a + b;\n}\n',
+    'utf8',
+  );
+  fs.writeFileSync(
+    path.join(dir, 'src/auth/login.ts'),
+    'export function verifyLogin(token: string): boolean {\n  return token.length > 0;\n}\n',
+    'utf8',
+  );
+  git(dir, ['add', '.']);
+  git(dir, ['commit', '-m', 'init']);
+  return dir;
+}
+
+describe('Phase 4: Adaptive Profile, AIMD, Risk Floor, Routing & Zero-Flag Wave', () => {
+  const temps: string[] = [];
+
+  afterEach(() => {
+    while (temps.length > 0) {
+      const d = temps.pop();
+      if (d && fs.existsSync(d)) fs.rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  it('extracts models across clients, tail-reads transcript_path mid-session switches, and falls back safely', () => {
+    const repo = makeTempGitRepo();
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-home-'));
+    temps.push(repo, fakeHome);
+    initProject({ cwd: repo, targets: ['claude', 'codex', 'pi', 'cursor'], actor: 'dev' });
+
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    const identity = loadLocalIdentity(paths);
+    const db = openStateDb(paths.stateDbPath);
+
+    try {
+      // 1. Model classifier sanity (small/local checked before frontier)
+      expect(classifyModelToProfile('gpt-6.3-astra')).toBe('frontier');
+      expect(classifyModelToProfile('claude-opus-4-6')).toBe('frontier');
+      expect(classifyModelToProfile('gpt-6-mini')).toBe('guided');
+      expect(classifyModelToProfile('ollama/qwen2.5-coder:14b')).toBe('guided');
+      expect(classifyModelToProfile('custom-corp-coder')).toBeUndefined();
+
+      // 2. Cursor & Pi direct stdin model extraction (string + object forms)
+      const cursorIn = normalizeHookStdin(
+        'pre_tool',
+        'cursor',
+        JSON.stringify({ model: 'claude-opus-4', tool_name: 'edit_file', cwd: repo }),
+        repo,
+      );
+      expect(cursorIn.modelId).toBe('claude-opus-4');
+
+      const piObjIn = normalizeHookStdin(
+        'pre_tool',
+        'pi',
+        JSON.stringify({
+          model: { provider: 'ollama', id: 'qwen2.5-coder:14b' },
+          tool_name: 'write',
+          cwd: repo,
+        }),
+        repo,
+      );
+      expect(piObjIn.modelId).toBe('ollama/qwen2.5-coder:14b');
+
+      // 3. Claude SessionStart caches session_id -> model; transcript_path 4KB tail-read catches mid-session /model switch
+      const transcript = path.join(fakeHome, 'sess-1.jsonl');
+      fs.writeFileSync(
+        transcript,
+        `${JSON.stringify({ type: 'assistant', model: 'claude-sonnet-4' })}\n`,
+        'utf8',
+      );
+      const profStart = resolveEffectiveProfile(db, paths, config, identity, null, {
+        client: 'claude',
+        sessionId: 'sess-1',
+        modelId: 'claude-sonnet-4',
+        transcriptPath: transcript,
+      });
+      expect(profStart.profile).toBe('frontier');
+      expect(profStart.modelFamily).toBe('claude');
+
+      // Mid-session switch appended to transcript (even after large padding > 4KB)
+      fs.appendFileSync(transcript, `${'x'.repeat(5000)}\n`, 'utf8');
+      fs.appendFileSync(
+        transcript,
+        `${JSON.stringify({ type: 'assistant', model: 'claude-3-5-haiku' })}\n`,
+        'utf8',
+      );
+      expect(readLatestModelFromTranscript(transcript)).toBe('claude-3-5-haiku');
+      const profSwitched = resolveEffectiveProfile(db, paths, config, identity, null, {
+        client: 'claude',
+        sessionId: 'sess-1',
+        transcriptPath: transcript,
+      });
+      expect(profSwitched.profile).toBe('guided');
+
+      // 4. Codex safe config.toml fallback (only top-level `model = "..."`, ignores sections/secrets)
+      fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
+      fs.writeFileSync(
+        path.join(fakeHome, '.codex', 'config.toml'),
+        'model = "gpt-6.3-astra"\n[profiles.other]\nmodel = "ignored-in-section"\n',
+        'utf8',
+      );
+      expect(readCodexDefaultModel(fakeHome)).toBe('gpt-6.3-astra');
+      const codexProf = resolveEffectiveProfile(db, paths, config, identity, null, {
+        client: 'codex',
+        homeDir: fakeHome,
+      });
+      expect(codexProf.profile).toBe('frontier');
+      expect(codexProf.modelFamily).toBe('openai');
+
+      // 5. Antigravity "auto" is ignored cleanly -> balanced fallback
+      const agyProf = resolveEffectiveProfile(db, paths, config, identity, null, {
+        client: 'antigravity',
+        modelId: 'auto',
+      });
+      expect(agyProf.modelId).toBeUndefined();
+      expect(agyProf.profile).toBe('balanced');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('runs TCP AIMD escalation/relaxation, risk-floor protection, and preserves hard security blocks in quiet mode', () => {
+    const repo = makeTempGitRepo();
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-home-'));
+    temps.push(repo, fakeHome);
+    const prevHome = process.env.LATTICE_HOME;
+    process.env.LATTICE_HOME = fakeHome;
+
+    try {
+      initProject({ cwd: repo, targets: ['claude'], actor: 'dev' });
+      const paths = resolveRepoPaths(repo);
+      const config = loadConfig(paths);
+      const identity = loadLocalIdentity(paths);
+      const db = openStateDb(paths.stateDbPath);
+
+      try {
+        // 1. Frontier quiet mode suppresses noisy soft warn (todoInEdit) on non-sensitive file
+        const softTodo = evaluateHookEvent(db, paths, config, identity, {
+          event: 'pre_tool',
+          client: 'codex',
+          cwd: repo,
+          sessionId: 'aimd-sess',
+          modelId: 'gpt-6.3-astra',
+          toolName: 'Write',
+          filePath: 'src/util/math.ts',
+          content:
+            'export function add(a: number, b: number) {\n  // TODO: optimize later\n  return a + b;\n}\n',
+        });
+        expect(softTodo.decision).toBe('allow');
+        expect(softTodo.additionalContext ?? '').not.toContain('Anti-Laziness Warn');
+
+        // 2. Hard security & anti-laziness blocks stay 100% enforced even in quiet/frontier mode
+        const forcePush = evaluateHookEvent(
+          db,
+          paths,
+          config,
+          { ...identity, mode: 'quiet' },
+          {
+            event: 'pre_tool',
+            client: 'codex',
+            cwd: repo,
+            sessionId: 'aimd-sess',
+            modelId: 'gpt-6.3-astra',
+            toolName: 'Bash',
+            command: 'git push --force origin main',
+          },
+        );
+        expect(forcePush.decision).toBe('deny');
+        expect(forcePush.ruleId).toBe('no-force-push');
+
+        // 3. Risk floor: sensitive path `src/auth/login.ts` elevates frontier -> balanced so warnings stay active
+        const authTodo = evaluateHookEvent(db, paths, config, identity, {
+          event: 'pre_tool',
+          client: 'codex',
+          cwd: repo,
+          sessionId: 'risk-sess',
+          modelId: 'gpt-6.3-astra',
+          toolName: 'Write',
+          filePath: 'src/auth/login.ts',
+          content:
+            'export function verifyLogin(t: string) {\n  // TODO: add expiry\n  return t.length > 0;\n}\n',
+        });
+        expect(authTodo.decision).toBe('allow');
+        expect(authTodo.additionalContext ?? '').toContain('Anti-Laziness Warn');
+
+        // 4. High Blast Radius (>=5 callers in repo_edges) adds advisory even for frontier model
+        for (let i = 1; i <= 5; i++) {
+          db.prepare(
+            'INSERT OR REPLACE INTO repo_edges(from_file, to_file, symbols_json, kind) VALUES (?, ?, ?, ?)',
+          ).run(`src/caller${i}.ts`, 'src/util/math.ts', '["add"]', 'import');
+        }
+        const highBlastEdit = evaluateHookEvent(db, paths, config, identity, {
+          event: 'pre_tool',
+          client: 'codex',
+          cwd: repo,
+          sessionId: 'blast-sess',
+          modelId: 'gpt-6.3-astra',
+          toolName: 'Write',
+          filePath: 'src/util/math.ts',
+          content: 'export function add(a: number, b: number) { return a + b; }\n',
+        });
+        expect(highBlastEdit.additionalContext ?? '').toContain('High Blast Radius');
+
+        // 5. TCP AIMD escalation: 2 hallucination strikes on a frontier model auto-tighten to guided!
+        fs.writeFileSync(
+          path.join(repo, 'src/util/bad.ts'),
+          "import { nope } from './does-not-exist.js';\nexport const x = nope;\n",
+          'utf8',
+        );
+        evaluateHookEvent(db, paths, config, identity, {
+          event: 'post_tool',
+          client: 'codex',
+          cwd: repo,
+          sessionId: 'aimd-sess',
+          modelId: 'gpt-6.3-astra',
+          toolName: 'Write',
+          filePath: 'src/util/bad.ts',
+        });
+        const secondHit = evaluateHookEvent(db, paths, config, identity, {
+          event: 'post_tool',
+          client: 'codex',
+          cwd: repo,
+          sessionId: 'aimd-sess',
+          modelId: 'gpt-6.3-astra',
+          toolName: 'Write',
+          filePath: 'src/util/bad.ts',
+        });
+        expect(secondHit.additionalContext ?? '').toContain('Auto-tightened to guided mode');
+        expect(readAimdState(db, null, 'aimd-sess').escalated).toBe(true);
+
+        const sessStart = evaluateHookEvent(db, paths, config, identity, {
+          event: 'session_start',
+          client: 'codex',
+          cwd: repo,
+          sessionId: 'aimd-sess',
+          modelId: 'gpt-6.3-astra',
+        });
+        expect(sessStart.additionalContext ?? '').toContain('[Adaptive/guided');
+
+        // 6. Additive relaxation: 5 clean actions decay strike -> clears escalation back to frontier
+        recordAimdClean(db, { sessionId: 'aimd-sess', weight: 5 });
+        expect(readAimdState(db, null, 'aimd-sess').escalated).toBe(false);
+        const relaxed = resolveEffectiveProfile(db, paths, config, identity, null, {
+          client: 'codex',
+          sessionId: 'aimd-sess',
+          modelId: 'gpt-6.3-astra',
+        });
+        expect(relaxed.profile).toBe('frontier');
+      } finally {
+        db.close();
+      }
+    } finally {
+      if (prevHome === undefined) delete process.env.LATTICE_HOME;
+      else process.env.LATTICE_HOME = prevHome;
+    }
+  });
+
+  it('supports `lt mode`, `lt route` L1/L2 split, zero-flag `lt wave`, pre-baked surgical brief, and anti-sycophancy review', async () => {
+    const repo = makeTempGitRepo();
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-home-'));
+    temps.push(repo, fakeHome);
+    const prevHome = process.env.LATTICE_HOME;
+    process.env.LATTICE_HOME = fakeHome;
+
+    try {
+      initProject({ cwd: repo, targets: ['claude', 'codex', 'pi'], actor: 'dev' });
+      const paths = resolveRepoPaths(repo);
+      const cfg: LatticeConfig = loadConfig(paths);
+      cfg.gates.commands = [];
+      saveConfig(paths, cfg);
+
+      // 1. CLI `lt mode` toggle & readback
+      const mSet = runCli(repo, ['--json', 'mode', 'quiet'], { LATTICE_HOME: fakeHome });
+      expect(mSet.status).toBe(0);
+      expect(JSON.parse(mSet.stdout).mode).toBe('quiet');
+
+      const mRead = runCli(repo, ['--json', 'mode'], { LATTICE_HOME: fakeHome });
+      expect(mRead.status).toBe(0);
+      expect(JSON.parse(mRead.stdout).profile).toBe('frontier');
+
+      runCli(repo, ['mode', 'auto'], { LATTICE_HOME: fakeHome });
+
+      // 2. Zero-config auto-detection (before any routing.yaml exists) picks distinct-family reviewer
+      const autoRoute = resolveEffectiveRoute(undefined, cfg, ['codex', 'claude', 'pi']);
+      expect(autoRoute.defaultWorker).toBe('claude');
+      expect(autoRoute.reviewer).toBe('codex');
+      expect(autoRoute.autoMerge).toBe(true);
+
+      // 2b. CLI `lt route set` writes global `~/.lattice/routing.yaml` (isolated via LATTICE_HOME)
+      const rSet = runCli(
+        repo,
+        [
+          '--json',
+          'route',
+          'set',
+          '--l1',
+          'local-qwen',
+          '--l2',
+          'codex',
+          '--reviewer',
+          'claude',
+          '--profile',
+          'local-qwen=guided',
+          'codex=frontier',
+        ],
+        { LATTICE_HOME: fakeHome },
+      );
+      expect(rSet.status).toBe(0);
+      const rData = JSON.parse(rSet.stdout);
+      expect(rData.resolved.l1Worker).toBe('local-qwen');
+      expect(rData.resolved.l2Worker).toBe('codex');
+      expect(rData.resolved.reviewer).toBe('claude');
+      expect(rData.resolved.autoMerge).toBe(true);
+      expect(rData.resolved.workerProfiles['local-qwen']).toBe('guided');
+
+      // 3. Create L1 + L2 tasks + vaccine and verify `lt brief` + zero-flag `lt wave --dry-run`
+      const db = openStateDb(paths.stateDbPath);
+      try {
+        saveLesson(db, paths, cfg, {
+          actor: 'dev',
+          trigger: 'util math rounding',
+          rule: 'Always keep add() pure without side effects',
+          fixPattern: 'Return a + b directly',
+          pathGlobs: ['src/util/**'],
+        });
+
+        const tL1 = createTask(db, paths, cfg, {
+          id: 'T-L1',
+          title: 'Add subtract helper in util',
+          rigor: 'L1',
+          allow: ['src/util/**'],
+          steps: [{ id: 'S1', title: 'Add subtract export' }],
+          acs: [{ id: 'AC-1', text: 'subtract works', kind: 'functional' }],
+          context: { common: ['src/util/math.ts#add'], implement: [], review: [], debug: [] },
+          actor: 'architect',
+        });
+
+        const tL2 = createTask(db, paths, cfg, {
+          id: 'T-L2',
+          title: 'Harden auth token check',
+          rigor: 'L2',
+          allow: ['src/auth/**'],
+          goal: 'Reject blank and whitespace-only auth tokens cleanly',
+          steps: [{ id: 'S1', title: 'Reject whitespace tokens' }],
+          acs: [
+            {
+              id: 'AC-1',
+              text: 'Whitespace token rejected',
+              kind: 'security',
+              verify: 'node -e "process.exit(0)"',
+            },
+          ],
+          context: {
+            common: ['src/auth/login.ts#verifyLogin'],
+            implement: [],
+            review: [],
+            debug: [],
+          },
+          actor: 'architect',
+        });
+        promoteChangeSpecToReady(db, paths, cfg, { taskId: tL2.id, actor: 'architect' });
+
+        // Verify pre-baked surgical briefing pack
+        const brief = buildSurgicalBrief(db, paths, cfg, tL1.id);
+        expect(brief.compactText).toContain('[Lattice Surgical Brief (Open-Book Guided Pack)]');
+        expect(brief.compactText).toContain('src/util/math.ts');
+        expect(brief.compactText).toContain('Always keep add() pure');
+        expect(brief.compactText).toContain('export function add');
+
+        const briefCli = runCli(repo, ['brief', tL1.id], { LATTICE_HOME: fakeHome });
+        expect(briefCli.status).toBe(0);
+        expect(briefCli.stdout).toContain('Verified Symbols In Scope');
+
+        // Zero-flag `lt wave --dry-run --json` uses global route defaults & splits L1/L2!
+        const waveDry = runCli(repo, ['--json', 'wave', '--dry-run'], { LATTICE_HOME: fakeHome });
+        expect(waveDry.status).toBe(0);
+        const dryJson = JSON.parse(waveDry.stdout);
+        expect(dryJson.autoMerge).toBe(true);
+        const l1Dry = dryJson.wavesExecuted[0].outcomes.find(
+          (o: { taskId: string }) => o.taskId === 'T-L1',
+        );
+        const l2Dry = dryJson.wavesExecuted[0].outcomes.find(
+          (o: { taskId: string }) => o.taskId === 'T-L2',
+        );
+        expect(l1Dry.target).toBe('local-qwen');
+        expect(l1Dry.profile).toBe('guided');
+        expect(l2Dry.target).toBe('codex');
+        expect(l2Dry.profile).toBe('frontier');
+
+        // Real execution with mock drivers capturing LATTICE_PROFILE + prompt contents!
+        const captureDir = path.join(fakeHome, 'captures');
+        fs.mkdirSync(captureDir, { recursive: true });
+        const mockWorkerScript = path.join(fakeHome, 'mock-worker.mjs');
+        fs.writeFileSync(
+          mockWorkerScript,
+          `import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+const taskId = process.env.LATTICE_TASK_ID || 'unknown';
+const target = process.env.LATTICE_RELAY_TARGET || 'unknown';
+const profile = process.env.LATTICE_PROFILE || '';
+const prompt = process.env.LATTICE_RELAY_PROMPT || '';
+fs.writeFileSync(${JSON.stringify(captureDir)} + '/' + taskId + '.json', JSON.stringify({ taskId, target, profile, prompt }));
+if (taskId === 'T-L1') {
+  fs.appendFileSync(path.join(process.cwd(), 'src/util/math.ts'), 'export function sub(a: number, b: number) { return a - b; }\\n');
+} else {
+  fs.appendFileSync(path.join(process.cwd(), 'src/auth/login.ts'), 'export const AUTH_HARDENED = true;\\n');
+}
+execFileSync('git', ['add', '.'], { cwd: process.cwd() });
+execFileSync('git', ['commit', '-m', 'impl ' + taskId], { cwd: process.cwd() });
+`,
+          'utf8',
+        );
+        const mockReviewScript = path.join(fakeHome, 'mock-review.mjs');
+        fs.writeFileSync(
+          mockReviewScript,
+          `import fs from 'node:fs';
+const taskId = process.env.LATTICE_TASK_ID || 'unknown';
+const profile = process.env.LATTICE_PROFILE || '';
+const prompt = process.env.LATTICE_RELAY_PROMPT || '';
+fs.writeFileSync(${JSON.stringify(captureDir)} + '/' + taskId + '-review.json', JSON.stringify({ taskId, profile, prompt }));
+process.stdout.write(JSON.stringify({ decision: 'approve', summary: 'Verified diff cleanly', findings: [] }));
+`,
+          'utf8',
+        );
+
+        saveRoutingFile(path.join(fakeHome, 'routing.yaml'), {
+          version: 1,
+          l1Worker: 'local-qwen',
+          l2Worker: 'codex',
+          reviewer: 'claude',
+          workerProfiles: { 'local-qwen': 'guided', codex: 'frontier', claude: 'frontier' },
+          drivers: {
+            'local-qwen': {
+              command: process.execPath,
+              args: [mockWorkerScript],
+              modelFamily: 'other',
+              profile: 'guided',
+            },
+          },
+        });
+
+        const waveRes = await runExecutionWave(db, paths, cfg, {
+          target: 'codex',
+          l1Target: 'local-qwen',
+          l2Target: 'codex',
+          reviewTarget: 'claude',
+          workerProfiles: { 'local-qwen': 'guided', codex: 'frontier', claude: 'frontier' },
+          commandOverride: `${JSON.stringify(process.execPath)} ${JSON.stringify(mockWorkerScript)}`,
+          reviewCommandOverride: `${JSON.stringify(process.execPath)} ${JSON.stringify(mockReviewScript)}`,
+          autoMerge: true,
+        });
+
+        expect(waveRes.wavesExecuted.length).toBeGreaterThanOrEqual(1);
+        const capL1 = JSON.parse(fs.readFileSync(path.join(captureDir, 'T-L1.json'), 'utf8'));
+        const capL2 = JSON.parse(fs.readFileSync(path.join(captureDir, 'T-L2.json'), 'utf8'));
+        const capRev = JSON.parse(
+          fs.readFileSync(path.join(captureDir, 'T-L2-review.json'), 'utf8'),
+        );
+
+        expect(capL1.target).toBe('local-qwen');
+        expect(capL1.profile).toBe('guided');
+        expect(capL1.prompt).toContain('[Lattice Surgical Brief (Open-Book Guided Pack)]');
+
+        expect(capL2.target).toBe('codex');
+        expect(capL2.profile).toBe('frontier');
+        expect(capL2.prompt).not.toContain('[Lattice Surgical Brief (Open-Book Guided Pack)]');
+
+        expect(capRev.profile).toBe('frontier');
+        expect(capRev.prompt).toContain('[Audit Discipline - Evidence Over Deference]');
+      } finally {
+        db.close();
+      }
+    } finally {
+      if (prevHome === undefined) delete process.env.LATTICE_HOME;
+      else process.env.LATTICE_HOME = prevHome;
+    }
+  });
+
+  it('audits AGENTS.md bloat in `lt doctor` and forwards live `ctx.model` in Pi extension', () => {
+    const repo = makeTempGitRepo();
+    temps.push(repo);
+    initProject({ cwd: repo, targets: ['pi'], actor: 'dev' });
+
+    const paths = resolveRepoPaths(repo);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      // Freshly initialized AGENTS.md is lean (<15 lines) -> passes hygiene check
+      const cleanChecks = runRepoDoctor(db, paths);
+      const cleanHygiene = cleanChecks.find((c) => c.name === 'agents-md-hygiene');
+      expect(cleanHygiene?.ok).toBe(true);
+
+      // Bloated AGENTS.md (>150 non-empty lines + boilerplate summary mandate) -> warns cleanly
+      const bloatedLines = [
+        '# Bloated Rules',
+        'Always end every response with a summary and next steps.',
+        ...Array.from({ length: 165 }, (_, i) => `- Generic style rule #${i + 1}`),
+      ].join('\n');
+      fs.writeFileSync(path.join(repo, 'AGENTS.md'), bloatedLines, 'utf8');
+
+      const bloatedCheck = auditAgentsMdHygiene(repo);
+      expect(bloatedCheck.ok).toBe(false);
+      expect(bloatedCheck.detail).toContain('bloated');
+      expect(bloatedCheck.detail).toContain('forced-response-summary');
+
+      // Gate emits non-blocking mutation hint on high-risk path
+      fs.appendFileSync(path.join(repo, 'src/auth/login.ts'), '\nexport const v = 2;\n');
+      git(repo, ['add', '.']);
+      git(repo, ['commit', '-m', 'touch auth']);
+      const cfg = loadConfig(paths);
+      cfg.gates.commands = [];
+      const gate = runDeterministicGate(db, paths, cfg, {
+        baseRef: 'HEAD~1',
+        actor: 'dev',
+      });
+      expect(gate.passed).toBe(true);
+      expect(gate.issues.some((i) => i.ruleId === 'high-risk-mutate-hint')).toBe(true);
+
+      // Pi extension forwards live ctx.model & subscribes to model_select
+      const piCode = renderPiExtension('lattice');
+      expect(piCode).toContain("pi.on('model_select'");
+      expect(piCode).toContain('formatPiModel');
+      expect(piCode).toContain('withModel');
+    } finally {
+      db.close();
+    }
+  });
+});

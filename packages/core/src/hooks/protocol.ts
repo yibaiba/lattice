@@ -62,6 +62,20 @@ function pickStr(...vals: unknown[]): string | undefined {
   return undefined;
 }
 
+function pickModelId(parsed: Record<string, unknown>): string | undefined {
+  const raw = parsed.model ?? parsed.model_id ?? parsed.modelName ?? parsed.modelId;
+  if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim();
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const o = raw as Record<string, unknown>;
+    const provider = typeof o.provider === 'string' ? o.provider.trim() : '';
+    const id =
+      typeof o.id === 'string' ? o.id.trim() : typeof o.name === 'string' ? o.name.trim() : '';
+    if (provider && id) return `${provider}/${id}`;
+    if (id) return id;
+  }
+  return undefined;
+}
+
 /**
  * Permissive cross-client stdin JSON normalizer across Claude Code, Gemini CLI, Cursor, and Codex.
  */
@@ -175,6 +189,8 @@ export function normalizeHookStdin(
     client,
     cwd,
     sessionId: pickStr(parsed.session_id, parsed.sessionId),
+    modelId: pickModelId(parsed),
+    transcriptPath: pickStr(parsed.transcript_path, parsed.transcriptPath),
     toolName,
     filePath,
     content,

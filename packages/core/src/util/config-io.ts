@@ -4,6 +4,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import {
   ClientTypeSchema,
+  HarnessModeSchema,
   LatticeConfigSchema,
   LocalIdentitySchema,
   ModelFamilySchema,
@@ -42,6 +43,7 @@ export function loadLocalIdentity(paths: RepoPaths): LocalIdentity {
   const envActor = process.env.LATTICE_ACTOR?.trim();
   const envClient = process.env.LATTICE_CLIENT?.trim();
   const envModel = process.env.LATTICE_MODEL_FAMILY?.trim();
+  const envMode = process.env.LATTICE_MODE?.trim().toLowerCase();
 
   const fallbackActor = os.userInfo().username || 'dev';
   const merged = {
@@ -54,6 +56,10 @@ export function loadLocalIdentity(paths: RepoPaths): LocalIdentity {
       (envModel && ModelFamilySchema.safeParse(envModel).success ? envModel : undefined) ??
       fileData.modelFamily ??
       'other',
+    mode:
+      (envMode && HarnessModeSchema.safeParse(envMode).success ? envMode : undefined) ??
+      fileData.mode ??
+      'auto',
   };
   return LocalIdentitySchema.parse(merged);
 }

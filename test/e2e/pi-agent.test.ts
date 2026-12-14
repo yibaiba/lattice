@@ -178,6 +178,7 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
     expect([...listeners.keys()].sort()).toEqual([
       'agent_end',
       'before_agent_start',
+      'model_select',
       'session_before_compact',
       'session_before_tree',
       'session_compact',

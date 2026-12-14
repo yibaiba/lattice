@@ -1,12 +1,15 @@
 import { spawn, spawnSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
+import { buildSurgicalBrief } from '../context/brief.js';
 import { buildTaskExplainBrief } from '../context/explain.js';
 import { buildHandoffPacket } from '../context/handoff.js';
 import { runDeterministicGate } from '../gates/runner.js';
 import { runTargetedMutationProbe } from '../gates/mutate.js';
+import { classifyModelToProfile } from '../hooks/profile.js';
 import { matchVaccines, saveSessionMemory } from '../memory/index.js';
 import type {
   GateReport,
+  HarnessProfile,
   LatticeConfig,
   ModelFamily,
   VerdictFinding,
@@ -16,11 +19,13 @@ import { getMeta, getTaskById, setMeta } from '../store/index.js';
 import {
   getDiffFiles,
   getHeadSha,
+  loadRoutingConfig,
   nowIso,
   resolveRepoPaths,
   runGit,
   type RepoPaths,
 } from '../util/index.js';
+import { listCheckpoints } from '../workspace/checkpoint.js';
 import { cleanManagedWorktree, createManagedWorktree } from '../workspace/worktree.js';
 import { recordVerdict } from './machine.js';
 
@@ -37,6 +42,7 @@ export interface RelayCommandSpec {
   command: string;
   args: string[];
   modelFamily: ModelFamily;
+  profile?: HarnessProfile;
 }
 
 export interface RunRelayOptions {
@@ -45,6 +51,8 @@ export interface RunRelayOptions {
   mode: RelayMode;
   actor?: string;
   phase?: string;
+  profile?: HarnessProfile;
+  extraEnv?: Record<string, string>;
   timeoutSec?: number;
   /** Optional shell command override (receives prompt via stdin or LATTICE_RELAY_PROMPT env) */
   commandOverride?: string;
@@ -75,8 +83,10 @@ export function resolveRelayDriver(
   target: RelayTarget,
   prompt: string,
   config?: LatticeConfig,
+  paths?: RepoPaths,
 ): RelayCommandSpec {
-  const custom = config?.relay?.drivers?.[target];
+  const custom =
+    config?.relay?.drivers?.[target] ?? loadRoutingConfig(paths).routing.drivers?.[target];
   if (custom) {
     const hasPlaceholder = custom.args.some((a) => a.includes('{{prompt}}'));
     const args = hasPlaceholder
@@ -86,21 +96,47 @@ export function resolveRelayDriver(
       command: custom.command,
       args,
       modelFamily: custom.modelFamily,
+      profile: custom.profile,
     };
   }
   switch (target) {
     case 'claude':
-      return { command: 'claude', args: ['-p', prompt], modelFamily: 'claude' };
+      return {
+        command: 'claude',
+        args: ['-p', prompt],
+        modelFamily: 'claude',
+        profile: 'frontier',
+      };
     case 'codex':
-      return { command: 'codex', args: ['exec', prompt], modelFamily: 'openai' };
+      return {
+        command: 'codex',
+        args: ['exec', prompt],
+        modelFamily: 'openai',
+        profile: 'frontier',
+      };
     case 'gemini':
-      return { command: 'gemini', args: ['-p', prompt], modelFamily: 'gemini' };
+      return {
+        command: 'gemini',
+        args: ['-p', prompt],
+        modelFamily: 'gemini',
+        profile: 'balanced',
+      };
     case 'pi':
-      return { command: 'pi', args: ['-p', prompt], modelFamily: 'other' };
+      return { command: 'pi', args: ['-p', prompt], modelFamily: 'other', profile: 'balanced' };
     case 'opencode':
-      return { command: 'opencode', args: ['run', prompt], modelFamily: 'other' };
+      return {
+        command: 'opencode',
+        args: ['run', prompt],
+        modelFamily: 'other',
+        profile: 'balanced',
+      };
     default:
-      return { command: target, args: [prompt], modelFamily: 'other' };
+      return {
+        command: target,
+        args: [prompt],
+        modelFamily: 'other',
+        profile: classifyModelToProfile(target),
+      };
   }
 }
 
@@ -185,6 +221,7 @@ function buildRelayPrompt(
   taskId: string,
   mode: RelayMode,
   opts: {
+    profile?: HarnessProfile;
     repairFeedback?: string;
     conflictContext?: { targetBranch: string; conflictFiles: string[] };
   } = {},
@@ -201,16 +238,28 @@ function buildRelayPrompt(
     .get(taskId) as
     { id: string; command: string; exit_code: number; digest_json: string } | undefined;
 
-  const vaccines = task?.allowGlobs[0]
-    ? matchVaccines(db, paths, config, {
-        relPath: task.allowGlobs[0].replace(/\*+$/, 'index.ts'),
-        maxItems: 3,
-      })
-    : [];
+  const useSurgicalBrief = mode === 'implement' && opts.profile === 'guided';
+  const vaccines =
+    !useSurgicalBrief && task?.allowGlobs[0]
+      ? matchVaccines(db, paths, config, {
+          relPath: task.allowGlobs[0].replace(/\*+$/, 'index.ts'),
+          maxItems: 3,
+        })
+      : [];
 
-  const parts: string[] = [`[Lattice Cross-Model Relay: mode=${mode}]`, handoff.compactText];
+  const parts: string[] = [
+    `[Lattice Cross-Model Relay: mode=${mode}${opts.profile ? ` profile=${opts.profile}` : ''}]`,
+    handoff.compactText,
+  ];
 
-  if (vaccines.length > 0) {
+  if (useSurgicalBrief) {
+    try {
+      const surgical = buildSurgicalBrief(db, paths, config, taskId, { maxBytes: 4800 });
+      parts.push(surgical.compactText);
+    } catch {
+      // Fall back cleanly to handoff-only prompt
+    }
+  } else if (vaccines.length > 0) {
     parts.push(`Vaccines:\n${vaccines.map((v) => `- ${v.rule}`).join('\n')}`);
   }
 
@@ -221,8 +270,15 @@ function buildRelayPrompt(
   }
 
   if (opts.repairFeedback?.trim()) {
+    let ckptHint = '';
+    const lastGreen = listCheckpoints(db, taskId, 1)[0];
+    if (lastGreen && paths.isGitRepo) {
+      const stat = runGit(paths.worktreeRoot, ['diff', '--stat', lastGreen.headSha]);
+      const statLines = stat.ok ? stat.stdout.trim().split(/\r?\n/).slice(0, 6).join('\n') : '';
+      ckptHint = `\nLast Green Checkpoint: ${lastGreen.id} (restore cleanly if stuck: lt rollback ${lastGreen.id} --apply)${statLines ? `\nChanges since checkpoint:\n${statLines}` : ''}`;
+    }
     parts.push(
-      `[Repair Feedback - Fix These Exact Blockers]\n${opts.repairFeedback.trim()}\nUse 'lt slice <file#symbol>' / 'lt log read <runId>' to inspect before editing, then pass 'lt gate ${taskId}'.`,
+      `[Repair Feedback - Fix These Exact Blockers]\n${opts.repairFeedback.trim()}${ckptHint}\nUse 'lt slice <file#symbol>' / 'lt log read <runId>' to inspect before editing, then pass 'lt gate ${taskId}'.`,
     );
   }
 
@@ -233,6 +289,14 @@ function buildRelayPrompt(
   } else if (mode === 'review' || mode === 'verify') {
     const brief = buildTaskExplainBrief(db, paths, config, taskId);
     parts.push(brief.markdown);
+    parts.push(
+      [
+        '[Audit Discipline - Evidence Over Deference]',
+        '1. Verify every claim directly against actual diffs, slices, and gate/test output; never rubber-stamp or yield to pushback on a confirmed defect.',
+        '2. Do not invent unverified nitpicks to appear thorough: every reject finding MUST cite concrete file:line and failure mechanism.',
+        '3. Report objective status concisely.',
+      ].join('\n'),
+    );
     parts.push(
       `Respond ONLY with valid JSON: {"decision":"approve"|"reject","summary":"...","findings":[{"severity":"blocker|major|minor|nit","message":"...","file":"optional","line":1}]}`,
     );
@@ -299,13 +363,21 @@ function invokeHeadlessAgent(
   timeoutSec: number,
   config?: LatticeConfig,
   commandOverride?: string,
+  extraEnv?: Record<string, string>,
+  paths?: RepoPaths,
 ): { exitCode: number; output: string; durationMs: number; modelFamily: ModelFamily } {
-  const driver = resolveRelayDriver(target, prompt, config);
+  const driver = resolveRelayDriver(target, prompt, config, paths);
   const envOverride = process.env[`LATTICE_RELAY_CMD_${target.toUpperCase()}`];
   const shellCmd = commandOverride?.trim() || envOverride?.trim() || null;
 
   const start = Date.now();
   const execSpec = buildPlatformExec(driver.command, driver.args);
+  const env = {
+    ...process.env,
+    ...extraEnv,
+    LATTICE_RELAY_PROMPT: prompt,
+    LATTICE_RELAY_TARGET: target,
+  };
   const res = shellCmd
     ? spawnSync(shellCmd, {
         cwd,
@@ -314,7 +386,7 @@ function invokeHeadlessAgent(
         encoding: 'utf8',
         timeout: timeoutSec * 1000,
         maxBuffer: 10 * 1024 * 1024,
-        env: { ...process.env, LATTICE_RELAY_PROMPT: prompt, LATTICE_RELAY_TARGET: target },
+        env,
       })
     : spawnSync(execSpec.file, execSpec.args, {
         cwd,
@@ -322,6 +394,7 @@ function invokeHeadlessAgent(
         stdio: ['pipe', 'pipe', 'pipe'],
         timeout: timeoutSec * 1000,
         maxBuffer: 10 * 1024 * 1024,
+        env,
       });
 
   const durationMs = Date.now() - start;
@@ -342,8 +415,9 @@ function invokeHeadlessAgentAsync(
   commandOverride?: string,
   extraEnv?: Record<string, string>,
   onOutputChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void,
+  paths?: RepoPaths,
 ): Promise<{ exitCode: number; output: string; durationMs: number; modelFamily: ModelFamily }> {
-  const driver = resolveRelayDriver(target, prompt, config);
+  const driver = resolveRelayDriver(target, prompt, config, paths);
   const envOverride = process.env[`LATTICE_RELAY_CMD_${target.toUpperCase()}`];
   const shellCmd = commandOverride?.trim() || envOverride?.trim() || null;
   const start = Date.now();
@@ -528,11 +602,14 @@ export async function runCrossModelRelayAsync(
   config: LatticeConfig,
   opts: RunRelayOptions,
 ): Promise<RelayResult> {
+  const driverProbe = resolveRelayDriver(opts.target, '', config, paths);
+  const effectiveProfile = opts.profile ?? driverProbe.profile;
   const prompt = buildRelayPrompt(db, paths, config, opts.taskId, opts.mode, {
+    profile: effectiveProfile,
     repairFeedback: opts.repairFeedback,
     conflictContext: opts.conflictContext,
   });
-  const driver = resolveRelayDriver(opts.target, prompt, config);
+  const driver = resolveRelayDriver(opts.target, prompt, config, paths);
 
   if (opts.dryRun) {
     return {
@@ -555,8 +632,13 @@ export async function runCrossModelRelayAsync(
     opts.timeoutSec ?? 120,
     config,
     opts.commandOverride,
-    { LATTICE_TASK_ID: opts.taskId },
+    {
+      LATTICE_TASK_ID: opts.taskId,
+      ...(effectiveProfile ? { LATTICE_PROFILE: effectiveProfile } : {}),
+      ...(opts.extraEnv ?? {}),
+    },
     opts.onOutputChunk,
+    paths,
   );
 
   return finalizeRelayOutcome(db, paths, config, opts, prompt, execRes);
@@ -573,11 +655,14 @@ export function runCrossModelRelay(
   config: LatticeConfig,
   opts: RunRelayOptions,
 ): RelayResult {
+  const driverProbe = resolveRelayDriver(opts.target, '', config, paths);
+  const effectiveProfile = opts.profile ?? driverProbe.profile;
   const prompt = buildRelayPrompt(db, paths, config, opts.taskId, opts.mode, {
+    profile: effectiveProfile,
     repairFeedback: opts.repairFeedback,
     conflictContext: opts.conflictContext,
   });
-  const driver = resolveRelayDriver(opts.target, prompt, config);
+  const driver = resolveRelayDriver(opts.target, prompt, config, paths);
 
   if (opts.dryRun) {
     return {
@@ -600,6 +685,12 @@ export function runCrossModelRelay(
     opts.timeoutSec ?? 120,
     config,
     opts.commandOverride,
+    {
+      LATTICE_TASK_ID: opts.taskId,
+      ...(effectiveProfile ? { LATTICE_PROFILE: effectiveProfile } : {}),
+      ...(opts.extraEnv ?? {}),
+    },
+    paths,
   );
 
   return finalizeRelayOutcome(db, paths, config, opts, prompt, execRes);

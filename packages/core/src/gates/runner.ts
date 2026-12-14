@@ -21,6 +21,8 @@ import {
   type RepoPaths,
 } from '../util/index.js';
 import { createCheckpoint } from '../workspace/checkpoint.js';
+import { assessEditRisk, recordAimdClean, resolveEffectiveProfile } from '../hooks/profile.js';
+import { loadLocalIdentity } from '../util/config-io.js';
 import { scanLinesForLaziness } from './anti-laziness.js';
 import { checkFileBoundaries, checkSpecTamper, scanAddedLinesForSecrets } from './boundary.js';
 import { verifyTaskGrounding } from './ground.js';
@@ -238,14 +240,20 @@ export function runDeterministicGate(
       }
     }
 
-    // 10. Optional Targeted Diff Mutation Probe (--mutate or adaptiveHarness[modelFamily].mutateOnGate)
+    // 10. Optional Targeted Diff Mutation Probe (--mutate, adaptiveHarness, or guided profile)
+    const identity = loadLocalIdentity(paths);
+    const resolvedProfile = resolveEffectiveProfile(db, paths, config, identity, task, {
+      relPaths: touchedFiles,
+    });
+    const risk = assessEditRisk(db, touchedFiles, task);
     const shouldMutate =
       Boolean(opts.mutate) ||
       Boolean(
         task?.assigneeModel &&
         task.rigor === 'L2' &&
         config.adaptiveHarness[task.assigneeModel]?.mutateOnGate,
-      );
+      ) ||
+      Boolean(resolvedProfile.profile === 'guided' && task && task.rigor !== 'L0');
     if (shouldMutate && !issues.some((i) => i.severity === 'block')) {
       const mut = runTargetedMutationProbe(db, paths, config, {
         taskId: task?.id,
@@ -262,10 +270,26 @@ export function runDeterministicGate(
         sandboxStrategy: mut.sandboxStrategy,
         skippedReason: mut.skippedReason,
       };
+    } else if (
+      !shouldMutate &&
+      !issues.some((i) => i.severity === 'block') &&
+      (risk.highRiskPath || risk.highBlastCallers >= 5)
+    ) {
+      issues.push({
+        gate: 'mutation',
+        ruleId: 'high-risk-mutate-hint',
+        severity: 'warn',
+        message: risk.highRiskPath
+          ? "Touched high-risk path; consider running 'lt gate --mutate' for mutation proofing."
+          : `Touched high-blast file (${risk.highBlastCallers} downstream callers); consider 'lt gate --mutate'.`,
+      });
     }
   }
 
   const passed = !issues.some((i) => i.severity === 'block');
+  if (passed) {
+    recordAimdClean(db, { taskId: task?.id, weight: 5 });
+  }
   const report: GateReport = {
     id: shortId('gate'),
     taskId: task?.id,

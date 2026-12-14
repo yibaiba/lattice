@@ -34,8 +34,15 @@ interface PiContentPart {
   [k: string]: unknown;
 }
 
+interface PiModelRef {
+  provider?: string;
+  id?: string;
+  name?: string;
+}
+
 interface PiExtensionContext {
   cwd?: string;
+  model?: string | PiModelRef;
   ui?: {
     notify?: (message: string, level?: 'info' | 'warning' | 'error') => void;
   };
@@ -138,13 +145,39 @@ function extractTextContent(content: unknown): string {
   return '';
 }
 
+function formatPiModel(model?: string | PiModelRef): string | undefined {
+  if (!model) return undefined;
+  if (typeof model === 'string') return model.trim() || undefined;
+  const id = (model.id ?? model.name ?? '').trim();
+  const provider = (model.provider ?? '').trim();
+  if (provider && id) return \`\${provider}/\${id}\`;
+  return id || undefined;
+}
+
 export default function latticePiExtension(pi: PiExtensionAPI): void {
   let injectedThisSession = false;
+  let activeModel: string | undefined;
+
+  const currentModel = (ctx?: PiExtensionContext): string | undefined => {
+    const live = formatPiModel(ctx?.model);
+    if (live) activeModel = live;
+    return activeModel;
+  };
+
+  const withModel = (payload: Record<string, unknown>, ctx?: PiExtensionContext): Record<string, unknown> => {
+    const m = currentModel(ctx);
+    return m ? { ...payload, model: m } : payload;
+  };
+
+  pi.on('model_select', (event, ctx) => {
+    const m = formatPiModel((event.model as string | PiModelRef | undefined) ?? ctx?.model);
+    if (m) activeModel = m;
+  });
 
   const snapshotAndReset = (reason: string, ctx?: PiExtensionContext) => {
     injectedThisSession = false;
     const cwd = ctx?.cwd ?? process.cwd();
-    const res = callLatticeHook('pre_compact', { cwd, reason }, cwd);
+    const res = callLatticeHook('pre_compact', withModel({ cwd, reason }, ctx), cwd);
     pi.appendEntry?.('lattice-snapshot', {
       reason,
       summary: res.additionalContext ?? '',
@@ -160,7 +193,7 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
     if (injectedThisSession) return;
     injectedThisSession = true;
     const cwd = ctx?.cwd ?? process.cwd();
-    const res = callLatticeHook('session_start', { cwd }, cwd);
+    const res = callLatticeHook('session_start', withModel({ cwd }, ctx), cwd);
     if (!res.additionalContext) return;
     const currentPrompt = typeof event.systemPrompt === 'string' ? event.systemPrompt : '';
     return {
@@ -175,7 +208,7 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
     const cwd = ctx?.cwd ?? process.cwd();
     const toolName = String(event.toolName ?? event.tool_name ?? '');
     const input = (event.input ?? event.tool_input ?? {}) as Record<string, unknown>;
-    const res = callLatticeHook('pre_tool', { cwd, tool_name: toolName, tool_input: input }, cwd);
+    const res = callLatticeHook('pre_tool', withModel({ cwd, tool_name: toolName, tool_input: input }, ctx), cwd);
     if (res.block) {
       ctx?.ui?.notify?.(\`[Lattice] Blocked \${toolName}: \${res.reason ?? 'policy'}\`, 'warning');
       return { block: true, reason: res.reason ?? 'Blocked by Lattice policy' };
@@ -196,12 +229,15 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
 
     const res = callLatticeHook(
       'post_tool',
-      {
-        cwd,
-        tool_name: toolName,
-        tool_input: input,
-        tool_response: { stdout: textOut, exitCode },
-      },
+      withModel(
+        {
+          cwd,
+          tool_name: toolName,
+          tool_input: input,
+          tool_response: { stdout: textOut, exitCode },
+        },
+        ctx,
+      ),
       cwd,
     );
     if (!res.additionalContext) return undefined;
@@ -222,7 +258,7 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
   // 4. Anti-laziness Stop / Ralph Loop with 3x circuit breaker
   pi.on('agent_end', (_event, ctx) => {
     const cwd = ctx?.cwd ?? process.cwd();
-    const res = callLatticeHook('stop', { cwd }, cwd);
+    const res = callLatticeHook('stop', withModel({ cwd }, ctx), cwd);
     if (res.block && res.reason) {
       ctx?.ui?.notify?.('[Lattice] Stop gate triggered — continuing task', 'warning');
       if (typeof pi.sendUserMessage === 'function') {

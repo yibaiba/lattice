@@ -81,10 +81,17 @@ export const MemoryConfigSchema = z
   })
   .default({});
 
+export const HarnessProfileSchema = z.enum(['frontier', 'balanced', 'guided']);
+export type HarnessProfile = z.infer<typeof HarnessProfileSchema>;
+
+export const HarnessModeSchema = z.enum(['auto', 'quiet', 'strict']);
+export type HarnessMode = z.infer<typeof HarnessModeSchema>;
+
 export const RelayDriverConfigSchema = z.object({
   command: z.string().min(1),
   args: z.array(z.string()).default([]),
   modelFamily: z.enum(['claude', 'openai', 'gemini', 'other']).default('other'),
+  profile: HarnessProfileSchema.optional(),
 });
 export type RelayDriverConfig = z.infer<typeof RelayDriverConfigSchema>;
 
@@ -160,8 +167,24 @@ export const LocalIdentitySchema = z.object({
   actor: z.string().min(1).default('dev'),
   client: ClientTypeSchema.default('cli'),
   modelFamily: ModelFamilySchema.default('other'),
+  mode: HarnessModeSchema.optional(),
 });
 export type LocalIdentity = z.infer<typeof LocalIdentitySchema>;
+
+export const RoutingConfigSchema = z.object({
+  version: z.number().int().positive().default(1),
+  mode: HarnessModeSchema.optional(),
+  defaultWorker: z.string().min(1).optional(),
+  l1Worker: z.string().min(1).optional(),
+  l2Worker: z.string().min(1).optional(),
+  reviewer: z.string().min(1).optional(),
+  concurrency: z.number().int().positive().optional(),
+  autoMerge: z.boolean().optional(),
+  maxRepairRounds: z.number().int().min(0).optional(),
+  workerProfiles: z.record(z.string(), HarnessProfileSchema).default({}),
+  drivers: z.record(z.string(), RelayDriverConfigSchema).default({}),
+});
+export type RoutingConfig = z.infer<typeof RoutingConfigSchema>;
 
 export function defaultConfig(overrides: Partial<LatticeConfig> = {}): LatticeConfig {
   return LatticeConfigSchema.parse(overrides);

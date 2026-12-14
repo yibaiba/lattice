@@ -29,6 +29,7 @@ import {
   normalizeErrorFingerprint,
   normalizeRelPath,
   nowIso,
+  runGit,
   shortHash,
   type RepoPaths,
 } from '../util/index.js';
@@ -36,6 +37,12 @@ import { getNextStep, heartbeatTask, resolveActiveTask } from '../workflow/index
 import { listCheckpoints } from '../workspace/checkpoint.js';
 import { getActiveLease } from '../workspace/lock.js';
 import { findFileReservationCollision } from '../workspace/worktree.js';
+import {
+  recordAimdClean,
+  recordAimdStrike,
+  resolveEffectiveProfile,
+  type ResolvedProfile,
+} from './profile.js';
 import { evaluateCustomRules } from './rules.js';
 
 export type CanonicalHookEvent =
@@ -53,6 +60,8 @@ export interface NormalizedHookInput {
   client: 'claude' | 'gemini' | 'codex' | 'cursor' | 'pi' | 'antigravity';
   cwd: string;
   sessionId?: string;
+  modelId?: string;
+  transcriptPath?: string;
   toolName?: string;
   filePath?: string;
   content?: string;
@@ -218,20 +227,30 @@ export function evaluateHookEvent(
   }
 
   const task: TaskRecord | null = resolveActiveTask(db, paths, identity.actor);
+  const relPathHint = input.filePath
+    ? toRepoRelative(paths.worktreeRoot, input.filePath)
+    : undefined;
+  const resolvedProfile = resolveEffectiveProfile(db, paths, config, identity, task, {
+    client: input.client,
+    sessionId: input.sessionId,
+    modelId: input.modelId,
+    transcriptPath: input.transcriptPath,
+    relPaths: relPathHint ? [relPathHint] : [],
+  });
   let result: HookDecision;
 
   switch (input.event) {
     case 'session_start':
-      result = handleSessionStart(db, paths, config, identity, task, t0);
+      result = handleSessionStart(db, paths, config, identity, task, resolvedProfile, t0);
       break;
     case 'pre_invocation':
       result = handlePreInvocation(db, task, t0);
       break;
     case 'pre_tool':
-      result = handlePreTool(db, paths, config, identity, task, input, t0);
+      result = handlePreTool(db, paths, config, identity, task, input, resolvedProfile, t0);
       break;
     case 'post_tool':
-      result = handlePostTool(db, paths, config, task, input, t0);
+      result = handlePostTool(db, paths, config, task, input, resolvedProfile, t0);
       break;
     case 'subagent_start':
       result = handleSubagentStart(db, paths, config, task, input, t0);
@@ -248,7 +267,7 @@ export function evaluateHookEvent(
   }
 
   result.latencyMs = Math.round((performance.now() - t0) * 100) / 100;
-  const modelFamily = task?.assigneeModel ?? identity.modelFamily ?? 'other';
+  const modelFamily = resolvedProfile.modelFamily || 'other';
   recordFlightEvent(db, input, modelFamily, task?.id ?? null, result);
   return result;
 }
@@ -275,6 +294,7 @@ function handleSessionStart(
   config: LatticeConfig,
   identity: LocalIdentity,
   task: TaskRecord | null,
+  resolvedProfile: ResolvedProfile,
   t0: number,
 ): HookDecision {
   const branch = paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : '';
@@ -292,6 +312,13 @@ function handleSessionStart(
   if (adaptive?.extraGroundReminder) {
     lines.push(
       `[Adaptive/${activeModel}] Verify real paths/symbols via 'lt map' / 'lt slice' / 'lt blast' before editing.`,
+    );
+  } else if (resolvedProfile.profile === 'guided') {
+    const why = resolvedProfile.aimd.escalated
+      ? `auto-tightened after ${resolvedProfile.aimd.strikes} strikes`
+      : (resolvedProfile.modelId ?? resolvedProfile.source);
+    lines.push(
+      `[Adaptive/guided (${why})] Verify real paths/symbols via 'lt map' / 'lt slice' before editing; avoid stubs/TODOs and verify after each step.`,
     );
   }
 
@@ -364,7 +391,9 @@ function handleSessionStart(
     );
   }
 
-  const injectCap = adaptive?.compactInject
+  const useCompactInject =
+    Boolean(adaptive?.compactInject) || resolvedProfile.profile === 'frontier';
+  const injectCap = useCompactInject
     ? Math.max(400, Math.round(config.budget.maxSessionInjectBytes * 0.6))
     : config.budget.maxSessionInjectBytes;
   const contextText = capTextBytes(lines.join('\n'), injectCap);
@@ -382,6 +411,7 @@ function handlePreTool(
   identity: LocalIdentity,
   task: TaskRecord | null,
   input: NormalizedHookInput,
+  resolvedProfile: ResolvedProfile,
   t0: number,
 ): HookDecision {
   const tool = input.toolName ?? '';
@@ -433,6 +463,12 @@ function handlePreTool(
     const boundaryIssues = checkFileBoundaries([relPath], config, task);
     const blockingBoundary = boundaryIssues.find((i) => i.severity === 'block');
     if (blockingBoundary) {
+      recordAimdStrike(db, {
+        taskId: task?.id,
+        sessionId: input.sessionId,
+        weight: 1,
+        reason: blockingBoundary.ruleId,
+      });
       return applyBypassIfNeeded({
         decision: 'deny',
         ruleId: blockingBoundary.ruleId,
@@ -450,6 +486,12 @@ function handlePreTool(
       );
     }
 
+    if (resolvedProfile.risk.highBlastCallers >= 5) {
+      advisories.push(
+        `[High Blast Radius] '${relPath}' has ${resolvedProfile.risk.highBlastCallers} downstream callers. Check contracts via 'lt blast ${relPath}' before changing signatures.`,
+      );
+    }
+
     // 4. Real-time Anti-Laziness & Anti-Fake-Test pre-write block
     if (input.content) {
       const lazy = scanContentForLaziness(relPath, input.content, config, {
@@ -458,6 +500,12 @@ function handlePreTool(
       });
       const lazyBlock = lazy.issues.find((i) => i.severity === 'block');
       if (lazyBlock) {
+        recordAimdStrike(db, {
+          taskId: task?.id,
+          sessionId: input.sessionId,
+          weight: 1,
+          reason: lazyBlock.ruleId,
+        });
         return applyBypassIfNeeded({
           decision: 'deny',
           ruleId: lazyBlock.ruleId,
@@ -465,8 +513,11 @@ function handlePreTool(
           latencyMs: performance.now() - t0,
         });
       }
-      for (const w of lazy.issues.filter((i) => i.severity === 'warn').slice(0, 2)) {
-        advisories.push(`[Anti-Laziness Warn] ${w.message}`);
+      // Frontier low-noise mode suppresses non-blocking style/TODO chatter during editing (still enforced at `lt gate`)
+      if (resolvedProfile.profile !== 'frontier' || resolvedProfile.risk.highRisk) {
+        for (const w of lazy.issues.filter((i) => i.severity === 'warn').slice(0, 2)) {
+          advisories.push(`[Anti-Laziness Warn] ${w.message}`);
+        }
       }
     }
 
@@ -589,6 +640,7 @@ function handlePostTool(
   config: LatticeConfig,
   task: TaskRecord | null,
   input: NormalizedHookInput,
+  resolvedProfile: ResolvedProfile,
   t0: number,
 ): HookDecision {
   const tool = input.toolName ?? '';
@@ -601,9 +653,22 @@ function handlePostTool(
     if (relPath) {
       const importIssues = probeFileImports(paths.worktreeRoot, relPath);
       if (importIssues.length > 0) {
+        const aimdAfter = recordAimdStrike(db, {
+          taskId: task?.id,
+          sessionId: input.sessionId,
+          weight: 1,
+          reason: 'hallucination-import',
+        });
         for (const imp of importIssues.slice(0, 4)) {
           notices.push(`[Hallucination Probe] ${imp.message}`);
         }
+        if (aimdAfter.escalated && !resolvedProfile.aimd.escalated) {
+          notices.push(
+            `[Adaptive/AIMD] Auto-tightened to guided mode after ${aimdAfter.strikes} strikes. Run 'lt map' / 'lt slice' before further edits.`,
+          );
+        }
+      } else {
+        recordAimdClean(db, { taskId: task?.id, sessionId: input.sessionId, weight: 1 });
       }
       try {
         indexSingleRepoFile(db, paths.worktreeRoot, relPath);
@@ -664,12 +729,28 @@ function handlePostTool(
 
       // Auto-triggered Break-Loop interrupt when hitting identical error repeatedly
       if (nextCount >= config.budget.maxConsecutiveSameError) {
+        recordAimdStrike(db, {
+          taskId: task?.id,
+          sessionId: input.sessionId,
+          weight: 2,
+          reason: `doom-loop:${fp}`,
+        });
         const lastGreen = listCheckpoints(db, task?.id, 1)[0];
+        let diffStatHint = '';
+        if (paths.isGitRepo) {
+          const base = lastGreen?.headSha ?? task?.baseSha ?? 'HEAD';
+          const statRes = runGit(paths.worktreeRoot, ['diff', '--stat', base]);
+          if (statRes.ok && statRes.stdout.trim()) {
+            const summaryLines = statRes.stdout.trim().split(/\r?\n/).slice(0, 5).join(' | ');
+            diffStatHint = ` Diff since ${lastGreen ? lastGreen.id : 'base'}: ${summaryLines}.`;
+          }
+        }
         notices.push(
-          `[DOOM-LOOP BREAKER] Same error fingerprint (${fp}) hit ${nextCount}x consecutively! STOP blind edits. Switch to root-cause diagnosis: inspect real signatures via 'lt map'/'lt slice'${lastGreen ? ` or compare against last checkpoint '${lastGreen.id}' via 'lt diff'` : ''}.`,
+          `[DOOM-LOOP BREAKER] Same error fingerprint (${fp}) hit ${nextCount}x consecutively! STOP blind edits (auto-escalated to guided mode). Switch to root-cause diagnosis: inspect real signatures via 'lt map'/'lt slice'${lastGreen ? ` or restore last green checkpoint '${lastGreen.id}' via 'lt rollback ${lastGreen.id} --apply'` : ''}.${diffStatHint}`,
         );
       }
     } else {
+      recordAimdClean(db, { taskId: task?.id, sessionId: input.sessionId, weight: 1 });
       // Clear error streak on success; if a recurring Doom-Loop error was just cured, surface a Vaccine Candidate
       const streakKey = `err_streak:${task?.id ?? 'repo'}`;
       const prev = getCounter(db, streakKey);

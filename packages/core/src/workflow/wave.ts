@@ -3,9 +3,11 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { redactSecrets } from '../gates/boundary.js';
 import { runDeterministicGate } from '../gates/runner.js';
+import { classifyModelToProfile } from '../hooks/profile.js';
 import type {
   GateIssue,
   GateReport,
+  HarnessProfile,
   LatticeConfig,
   TaskRecord,
   VerdictFinding,
@@ -53,7 +55,10 @@ export interface WaveWorkerEvent {
 
 export interface RunWaveOptions {
   target: RelayTarget;
+  l1Target?: RelayTarget;
+  l2Target?: RelayTarget;
   reviewTarget?: RelayTarget;
+  workerProfiles?: Record<string, HarnessProfile>;
   actor?: string;
   concurrency?: number;
   maxWaves?: number;
@@ -72,6 +77,8 @@ export interface WaveTaskRunOutcome {
   taskId: string;
   title: string;
   rigor: string;
+  target?: string;
+  profile?: HarnessProfile;
   worktreePath: string | null;
   branch: string | null;
   status: 'completed' | 'gate_failed' | 'review_rejected' | 'relay_failed' | 'error' | 'dry_run';
@@ -214,7 +221,21 @@ export async function runExecutionWave(
   const maxRepairRounds = Math.max(0, opts.maxRepairRounds ?? 2);
   const actor = opts.actor ?? `wave-${opts.target}`;
   const autoCompleteSteps = opts.autoCompleteSteps ?? true;
-  const targetModelFamily = resolveRelayDriver(opts.target, '', config).modelFamily;
+
+  const resolveTaskDispatch = (
+    rigor: string,
+  ): {
+    target: RelayTarget;
+    modelFamily: ReturnType<typeof resolveRelayDriver>['modelFamily'];
+    profile?: HarnessProfile;
+  } => {
+    const chosenTarget =
+      rigor === 'L2' ? (opts.l2Target ?? opts.target) : (opts.l1Target ?? opts.target);
+    const driver = resolveRelayDriver(chosenTarget, '', config, paths);
+    const profile =
+      opts.workerProfiles?.[chosenTarget] ?? driver.profile ?? classifyModelToProfile(chosenTarget);
+    return { target: chosenTarget, modelFamily: driver.modelFamily, profile };
+  };
 
   const emitWorker = (
     taskId: string,
@@ -272,22 +293,27 @@ export async function runExecutionWave(
       wavesExecuted.push({
         waveNumber: waveNum,
         taskIds: runnable.map((t) => t.id),
-        outcomes: runnable.map((t) => ({
-          taskId: t.id,
-          title: t.title,
-          rigor: t.rigor,
-          worktreePath: null,
-          branch: `feat/${t.id}`,
-          status: 'dry_run',
-          relayExitCode: 0,
-          durationMs: 0,
-          repairAttempts: 0,
-          inputTokens: 0,
-          outputTokens: 0,
-          costUsd: 0,
-          finalTaskStatus: t.status,
-          detail: `Would claim, create isolated worktree, run ${opts.target} implementer (max ${maxRepairRounds} repair rounds), and gate`,
-        })),
+        outcomes: runnable.map((t) => {
+          const disp = resolveTaskDispatch(t.rigor);
+          return {
+            taskId: t.id,
+            title: t.title,
+            rigor: t.rigor,
+            target: disp.target,
+            profile: disp.profile,
+            worktreePath: null,
+            branch: `feat/${t.id}`,
+            status: 'dry_run',
+            relayExitCode: 0,
+            durationMs: 0,
+            repairAttempts: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            costUsd: 0,
+            finalTaskStatus: t.status,
+            detail: `Would claim, create isolated worktree, run ${disp.target}${disp.profile ? ` (${disp.profile})` : ''} implementer (max ${maxRepairRounds} repair rounds), and gate`,
+          };
+        }),
       });
       stoppedReason = 'dry_run';
       break;
@@ -296,6 +322,8 @@ export async function runExecutionWave(
     // Prepare isolated worktrees & claim each runnable task sequentially (fast SQLite/git ops)
     const prepared: Array<{
       task: TaskRecord;
+      target: RelayTarget;
+      profile?: HarnessProfile;
       wtPath: string;
       branch: string;
       wtControlPaths: RepoPaths;
@@ -305,6 +333,7 @@ export async function runExecutionWave(
     for (const entry of runnable) {
       const task = getTaskById(db, entry.id);
       if (!task) continue;
+      const disp = resolveTaskDispatch(task.rigor);
       try {
         let wtPath = task.worktreePath;
         let branch = task.branch ?? `feat/${task.id.replace(/[^a-zA-Z0-9._-]/g, '-')}`;
@@ -326,7 +355,7 @@ export async function runExecutionWave(
         const claimed = claimTask(db, paths, config, {
           taskId: task.id,
           actor,
-          modelFamily: targetModelFamily,
+          modelFamily: disp.modelFamily,
           branch,
           worktreePath: wtPath,
           baseSha: paths.isGitRepo ? getHeadSha(wtPath) : undefined,
@@ -335,6 +364,8 @@ export async function runExecutionWave(
         const wtPaths = resolveRepoPaths(wtPath);
         prepared.push({
           task: claimed.task,
+          target: disp.target,
+          profile: disp.profile,
           wtPath,
           branch,
           wtControlPaths: controlPlanePathsForWorktree(paths, wtPaths),
@@ -344,6 +375,8 @@ export async function runExecutionWave(
           taskId: entry.id,
           title: entry.title,
           rigor: entry.rigor,
+          target: disp.target,
+          profile: disp.profile,
           worktreePath: null,
           branch: null,
           status: 'error',
@@ -367,17 +400,23 @@ export async function runExecutionWave(
           fs.mkdirSync(path.dirname(logFile), { recursive: true });
           fs.writeFileSync(
             logFile,
-            `[${nowIso()}] Wave ${waveNum} started ${item.task.id} (${opts.target}) in ${item.wtPath}\n`,
+            `[${nowIso()}] Wave ${waveNum} started ${item.task.id} (${item.target}${item.profile ? `/${item.profile}` : ''}) in ${item.wtPath}\n`,
             'utf8',
           );
         } catch {
           // Non-fatal
         }
-        emitWorker(item.task.id, 'started', 0, `Wave ${waveNum} implementer ${opts.target}`);
+        emitWorker(
+          item.task.id,
+          'started',
+          0,
+          `Wave ${waveNum} implementer ${item.target}${item.profile ? ` (${item.profile})` : ''}`,
+        );
         try {
           const res = await runCrossModelRelayAsync(db, paths, config, {
             taskId: item.task.id,
-            target: opts.target,
+            target: item.target,
+            profile: item.profile,
             mode: 'implement',
             phase: 'implement',
             actor,
@@ -440,6 +479,8 @@ export async function runExecutionWave(
           taskId: item.task.id,
           title: item.task.title,
           rigor: item.task.rigor,
+          target: item.target,
+          profile: item.profile,
           worktreePath: item.wtPath,
           branch: item.branch,
           status: 'relay_failed',
@@ -450,7 +491,7 @@ export async function runExecutionWave(
           outputTokens: totalOutputTokens,
           costUsd: Math.round(totalCostUsd * 100000) / 100000,
           finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
-          detail: `Implementer '${opts.target}' exited ${initialRes.exitCode}: ${initialRes.rawOutput.slice(0, 200)}`,
+          detail: `Implementer '${item.target}' exited ${initialRes.exitCode}: ${initialRes.rawOutput.slice(0, 200)}`,
         });
         continue;
       }
@@ -486,7 +527,8 @@ export async function runExecutionWave(
               emitWorker(item.task.id, 'repair_started', repairAttempts, feedback.slice(0, 160));
               const repRes = await runCrossModelRelayAsync(db, paths, config, {
                 taskId: item.task.id,
-                target: opts.target,
+                target: item.target,
+                profile: item.profile,
                 mode: 'implement',
                 phase: 'repair',
                 actor,
@@ -599,6 +641,7 @@ export async function runExecutionWave(
             const revRes = await runCrossModelRelayAsync(db, paths, config, {
               taskId: item.task.id,
               target: opts.reviewTarget,
+              profile: opts.workerProfiles?.[opts.reviewTarget] ?? 'frontier',
               mode: 'review',
               phase: 'review',
               actor: `wave-reviewer-${opts.reviewTarget}`,
@@ -637,7 +680,8 @@ export async function runExecutionWave(
                 emitWorker(item.task.id, 'repair_started', repairAttempts, feedback.slice(0, 160));
                 const repRes = await runCrossModelRelayAsync(db, paths, config, {
                   taskId: item.task.id,
-                  target: opts.target,
+                  target: item.target,
+                  profile: item.profile,
                   mode: 'implement',
                   phase: 'repair',
                   actor,
@@ -727,6 +771,8 @@ export async function runExecutionWave(
           taskId: item.task.id,
           title: item.task.title,
           rigor: item.task.rigor,
+          target: item.target,
+          profile: item.profile,
           worktreePath: item.wtPath,
           branch: item.branch,
           status: 'completed',
@@ -739,7 +785,7 @@ export async function runExecutionWave(
           gatePassed: gateReport?.passed ?? true,
           reviewDecision,
           finalTaskStatus: finalStatus,
-          detail: `Completed and passed gate${repairAttempts > 0 ? ` after ${repairAttempts} repair round(s)` : ''} (${finalStatus})`,
+          detail: `Completed (${item.target}${item.profile ? `/${item.profile}` : ''}) and passed gate${repairAttempts > 0 ? ` after ${repairAttempts} repair round(s)` : ''} (${finalStatus})`,
         };
         break;
       }
