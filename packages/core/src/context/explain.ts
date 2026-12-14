@@ -1,10 +1,166 @@
+import fs from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
-import type { GateIssue, GateReport, LatticeConfig, VerdictRecord } from '../schema/index.js';
+import type {
+  GateIssue,
+  GateReport,
+  LatticeConfig,
+  TaskRecord,
+  VerdictRecord,
+} from '../schema/index.js';
 import { getChangeFilePath, parseDeltaFromBody, readChangeDocument } from '../specs/index.js';
 import { getTaskById } from '../store/index.js';
-import { getDiffFiles, runGit, type RepoPaths } from '../util/index.js';
+import {
+  getCurrentBranch,
+  getDiffFiles,
+  getHeadSha,
+  normalizeRelPath,
+  runGit,
+  type RepoPaths,
+} from '../util/index.js';
 import { findUnmodifiedDownstreamCallers } from './blast.js';
 import { verifyTddRedGreenProof, type TddProofResult } from './log-sandbox.js';
+
+export interface TaskGitContext {
+  gitCwd: string;
+  baseSha: string;
+  headSha: string;
+  branch: string;
+  touchedFiles: string[];
+  commits: string[];
+}
+
+function isResolvableGitRef(cwd: string, ref: string | null | undefined): ref is string {
+  if (!ref || ref === 'UNBORN' || ref === 'NO_GIT') return false;
+  return runGit(cwd, ['rev-parse', '--verify', '--quiet', ref]).ok;
+}
+
+function getCommittedDiffBetween(cwd: string, baseRef: string, targetRef: string): string[] {
+  if (!isResolvableGitRef(cwd, baseRef) || !isResolvableGitRef(cwd, targetRef)) return [];
+  let res = runGit(cwd, ['diff', '--name-only', `${baseRef}...${targetRef}`]);
+  if (!res.ok) {
+    res = runGit(cwd, ['diff', '--name-only', `${baseRef}..${targetRef}`]);
+  }
+  if (!res.ok) return [];
+  return [
+    ...new Set(
+      res.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => normalizeRelPath(line)),
+    ),
+  ].sort();
+}
+
+function getCommitsBetween(cwd: string, baseRef: string, targetRef: string, limit = 20): string[] {
+  if (!isResolvableGitRef(cwd, baseRef) || !isResolvableGitRef(cwd, targetRef)) return [];
+  const res = runGit(cwd, ['log', '--oneline', `${baseRef}..${targetRef}`]);
+  if (!res.ok || !res.stdout.trim()) return [];
+  return res.stdout.trim().split(/\r?\n/).slice(0, limit);
+}
+
+/**
+ * Resolves the accurate git diff & commit scope for a task, accounting for:
+ * - Unstarted tasks (draft / open / ready before implementation) -> empty diff
+ * - Isolated worktrees (`task.worktreePath`) -> inspect that worktree directly
+ * - Different branches or completed tasks -> diff `baseSha..branch|headSha` rather than main `HEAD`
+ */
+export function resolveTaskGitContext(paths: RepoPaths, task: TaskRecord): TaskGitContext {
+  if (!paths.isGitRepo) {
+    return {
+      gitCwd: paths.worktreeRoot,
+      baseSha: task.baseSha ?? 'NO_GIT',
+      headSha: task.headSha ?? 'NO_GIT',
+      branch: task.branch ?? '',
+      touchedFiles: [],
+      commits: [],
+    };
+  }
+
+  const notStarted =
+    task.status === 'draft' ||
+    ((task.status === 'open' || task.status === 'ready') &&
+      !task.lastImplementer &&
+      !task.lastGateSha &&
+      task.steps.every((s) => !s.done));
+  if (notStarted) {
+    const headSha = getHeadSha(paths.worktreeRoot);
+    return {
+      gitCwd: paths.worktreeRoot,
+      baseSha: headSha,
+      headSha,
+      branch: task.branch ?? getCurrentBranch(paths.worktreeRoot),
+      touchedFiles: [],
+      commits: [],
+    };
+  }
+
+  let hasSeparateWorktree = false;
+  if (task.worktreePath && fs.existsSync(task.worktreePath)) {
+    try {
+      hasSeparateWorktree =
+        fs.realpathSync(task.worktreePath) !== fs.realpathSync(paths.worktreeRoot);
+    } catch {
+      hasSeparateWorktree = false;
+    }
+  }
+  if (hasSeparateWorktree && task.worktreePath) {
+    const gitCwd = task.worktreePath;
+    const baseRef = task.baseSha ?? 'HEAD';
+    const headSha = getHeadSha(gitCwd);
+    const branch = getCurrentBranch(gitCwd);
+    const touchedFiles = getDiffFiles(gitCwd, baseRef, false).filter(
+      (f) => !f.startsWith('.lattice/'),
+    );
+    const commits = getCommitsBetween(gitCwd, baseRef, 'HEAD');
+    return { gitCwd, baseSha: baseRef, headSha, branch, touchedFiles, commits };
+  }
+
+  const currentBranch = getCurrentBranch(paths.worktreeRoot);
+  const isDifferentBranch = Boolean(task.branch && task.branch !== currentBranch);
+  const isCompleted = ['done', 'merge_ready', 'merged', 'archived'].includes(task.status);
+  if (isDifferentBranch || (isCompleted && isResolvableGitRef(paths.worktreeRoot, task.headSha))) {
+    let targetRef = 'HEAD';
+    if (isDifferentBranch && isResolvableGitRef(paths.worktreeRoot, task.branch)) {
+      targetRef = task.branch!;
+    } else if (isResolvableGitRef(paths.worktreeRoot, task.headSha)) {
+      targetRef = task.headSha!;
+    }
+    const rev = runGit(paths.worktreeRoot, ['rev-parse', targetRef]);
+    const headSha =
+      rev.ok && rev.stdout.trim()
+        ? rev.stdout.trim()
+        : (task.headSha ?? getHeadSha(paths.worktreeRoot));
+    const baseRef = task.baseSha ?? 'HEAD';
+    const touchedFiles = getCommittedDiffBetween(paths.worktreeRoot, baseRef, targetRef).filter(
+      (f) => !f.startsWith('.lattice/'),
+    );
+    const commits = getCommitsBetween(paths.worktreeRoot, baseRef, targetRef);
+    return {
+      gitCwd: paths.worktreeRoot,
+      baseSha: baseRef,
+      headSha,
+      branch: task.branch ?? currentBranch,
+      touchedFiles,
+      commits,
+    };
+  }
+
+  const baseRef = task.baseSha ?? 'HEAD';
+  const headSha = getHeadSha(paths.worktreeRoot);
+  const touchedFiles = getDiffFiles(paths.worktreeRoot, baseRef, false).filter(
+    (f) => !f.startsWith('.lattice/'),
+  );
+  const commits = getCommitsBetween(paths.worktreeRoot, baseRef, 'HEAD');
+  return {
+    gitCwd: paths.worktreeRoot,
+    baseSha: baseRef,
+    headSha,
+    branch: task.branch ?? currentBranch,
+    touchedFiles,
+    commits,
+  };
+}
 
 export interface ExplainBrief {
   taskId: string;
@@ -57,17 +213,9 @@ export function buildTaskExplainBrief(
   const goal = doc ? extractGoalFromBody(doc.body) || task.title : task.title;
   const delta = doc ? parseDeltaFromBody(doc.body) : { added: [], modified: [], removed: [] };
 
-  const baseRef = task.baseSha ?? 'HEAD';
-  const touchedFiles = paths.isGitRepo
-    ? getDiffFiles(paths.worktreeRoot, baseRef, false).filter((f) => !f.startsWith('.lattice/'))
-    : [];
-  let commits: string[] = [];
-  if (paths.isGitRepo && task.baseSha && task.baseSha !== 'UNBORN') {
-    const logRes = runGit(paths.worktreeRoot, ['log', '--oneline', `${task.baseSha}..HEAD`]);
-    if (logRes.ok && logRes.stdout.trim()) {
-      commits = logRes.stdout.trim().split(/\r?\n/).slice(0, 20);
-    }
-  }
+  const gitCtx = resolveTaskGitContext(paths, task);
+  const touchedFiles = gitCtx.touchedFiles;
+  const commits = gitCtx.commits;
 
   const gateRow = db
     .prepare('SELECT report_json FROM gates WHERE task_id = ? ORDER BY created_at DESC LIMIT 1')
@@ -99,7 +247,7 @@ export function buildTaskExplainBrief(
 
   const tddProof = verifyTddRedGreenProof(db, task.id);
   const downstreamWarnings = config.gates.warnDownstreamCallers
-    ? findUnmodifiedDownstreamCallers(db, paths.worktreeRoot, touchedFiles)
+    ? findUnmodifiedDownstreamCallers(db, gitCtx.gitCwd, touchedFiles)
     : [];
 
   const requirements = {

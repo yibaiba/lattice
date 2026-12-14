@@ -34,6 +34,25 @@ export function parseReqBlocks(sectionText: string): DeltaBlock[] {
   };
 
   for (const line of lines) {
+    // Keep nested Scenario headings inside the current Requirement block
+    if (/^#{3,5}\s+Scenario\b/i.test(line)) {
+      if (current) current.lines.push(line);
+      continue;
+    }
+    const reqPrefixMatch = line.match(
+      /^#{3,4}\s+Requirement:\s*(REQ-[A-Za-z0-9_-]+)(?:(?::\s*|\s+)(.*))?$/i,
+    );
+    if (reqPrefixMatch) {
+      flush();
+      const rawId = (reqPrefixMatch[1] ?? '').trim();
+      const title = (reqPrefixMatch[2] ?? '').trim();
+      current = {
+        reqId: rawId,
+        heading: title ? `### ${rawId}: ${title}` : `### ${rawId}`,
+        lines: [],
+      };
+      continue;
+    }
     const m = line.match(/^#{3,4}\s+((?:REQ-[A-Za-z0-9_-]+)|[^\n:]+)(?::(.*))?$/);
     if (m) {
       flush();
@@ -70,22 +89,22 @@ export function parseDeltaFromBody(body: string): ParsedDelta {
       currentBucket = null;
       continue;
     }
-    if (inDelta && /^##\s+/.test(line)) {
-      break;
-    }
     if (!inDelta) continue;
 
-    if (/^###\s+ADDED\s*$/i.test(line)) {
+    if (/^#{2,3}\s+ADDED(?:\s+Requirements)?\s*$/i.test(line)) {
       currentBucket = 'added';
       continue;
     }
-    if (/^###\s+MODIFIED\s*$/i.test(line)) {
+    if (/^#{2,3}\s+MODIFIED(?:\s+Requirements)?\s*$/i.test(line)) {
       currentBucket = 'modified';
       continue;
     }
-    if (/^###\s+REMOVED\s*$/i.test(line)) {
+    if (/^#{2,3}\s+REMOVED(?:\s+Requirements)?\s*$/i.test(line)) {
       currentBucket = 'removed';
       continue;
+    }
+    if (/^##\s+/.test(line)) {
+      break;
     }
     if (currentBucket) {
       buckets[currentBucket].push(line);

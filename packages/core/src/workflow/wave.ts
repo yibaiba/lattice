@@ -788,6 +788,10 @@ export async function runExecutionWave(
   }
 
   const finalPlan = computeExecutionWaves(listAllTasks(db), { includeDraft: true });
+  if (stoppedReason === 'all_done' && finalPlan.totalPending > 0) {
+    stoppedReason =
+      wavesExecuted.length >= maxWaves ? 'max_waves_reached' : 'pending_tasks_remaining';
+  }
   const finishedAt = nowIso();
   const summary: WaveRunSummary = {
     startedAt,

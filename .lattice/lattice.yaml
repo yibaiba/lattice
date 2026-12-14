@@ -1,0 +1,51 @@
+version: 1
+syncMode: git
+defaultRigor: L1
+maxRejectRounds: 3
+requireDistinctReviewer: true
+requireDistinctModelFamily: false
+worktreeDir: .lattice/.local/worktrees
+worktreeSetup: []
+gates:
+  commands: []
+  forbiddenPaths:
+    - "**/.env"
+    - "**/.env.*"
+    - "!**/.env.example"
+    - "**/.secrets/**"
+    - "**/__arch_probe__*"
+  secretScan: true
+  requireCleanTree: true
+  requireTddProofForL2: false
+  warnDownstreamCallers: true
+  antiLaziness:
+    stubs: block
+    todoInEdit: warn
+    todoInGate: block
+    suppressions: block
+    fakeTests: block
+    emptyCatch: warn
+    excludeGlobs:
+      - "**/fixtures/**"
+      - "**/*.fixture.*"
+resources: []
+rules: []
+packs: []
+adaptiveHarness: {}
+memory:
+  aliases: {}
+  embedding:
+    enabled: false
+    provider: ollama
+    endpoint: http://127.0.0.1:11434/api/embeddings
+    model: nomic-embed-text
+    timeoutMs: 3000
+relay:
+  drivers: {}
+budget:
+  maxToolCallsPerTask: 200
+  maxConsecutiveSameError: 2
+  maxStopRetries: 3
+  maxSessionInjectBytes: 1600
+  maxVaccineInjectBytes: 800
+  defaultClaimTtlSec: 1800

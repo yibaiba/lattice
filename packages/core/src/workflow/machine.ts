@@ -245,10 +245,14 @@ export function claimTask(
 
   const branch =
     params.branch ?? (paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : undefined);
+  const isFreshFirstClaim =
+    (task.status === 'open' || task.status === 'ready') &&
+    !task.lastImplementer &&
+    !task.lastGateSha &&
+    task.steps.every((s) => !s.done);
+  const currentHeadSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : undefined;
   const baseSha =
-    params.baseSha ??
-    task.baseSha ??
-    (paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : undefined);
+    params.baseSha ?? (isFreshFirstClaim ? currentHeadSha : task.baseSha) ?? currentHeadSha;
   const ttlSec = params.ttlSec ?? config.budget.defaultClaimTtlSec;
   const claimExpiresAt = new Date(Date.now() + ttlSec * 1000).toISOString();
 
@@ -681,6 +685,11 @@ export function submitTask(
   if (task.rigor === 'L2' && !ACTIVE_STATUSES.has(task.status)) {
     throw new Error(
       `Cannot submit L2 task ${task.id} in status '${task.status}'. Claim and implement the task first ('lt task claim ${task.id}').`,
+    );
+  }
+  if (task.status === 'rework') {
+    throw new Error(
+      `Cannot submit ${task.id} while in 'rework'. Fix audit findings and re-run 'lt gate ${task.id}' first.`,
     );
   }
 

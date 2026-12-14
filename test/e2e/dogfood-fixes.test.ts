@@ -11,14 +11,18 @@ import {
   completeStep,
   computeExecutionWaves,
   computeNextAction,
+  createManagedWorktree,
   createTask,
   findUnmodifiedDownstreamCallers,
   getTaskById,
   indexSingleRepoFile,
   loadConfig,
   openStateDb,
+  parseDeltaFromBody,
+  recordVerdict,
   resolveRepoPaths,
   runDeterministicGate,
+  runExecutionWave,
   scanContentForLaziness,
   submitTask,
   transitionTask,
@@ -378,6 +382,233 @@ describe('Dogfooding Fixes: Markdown Anti-Laziness, Clean CLI Errors, Review Sho
       expect(nextWave.secondaryCommands).toContain(`lt task claim ${nextWave.taskId}`);
     } finally {
       db2.close();
+    }
+  });
+
+  it('refreshes stale baseSha on claim, guards rework next/submit, scopes explain/handoff to worktree, sets max_waves_reached, and parses OpenSpec delta headings', async () => {
+    const repo = makeTempRepo('lattice-dogfood-walk3-');
+    initProject({ cwd: repo, targets: ['claude'], gitHooks: false, auto: true, actor: 'alice' });
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'init lattice']);
+
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      // 1. Create upstream T-UP and downstream T-DOWN (strictBoundary: true) at the same plan-time baseSha
+      createTask(db, paths, config, {
+        id: 'T-UP',
+        title: 'Upstream module',
+        rigor: 'L1',
+        allow: ['src/up.mjs'],
+        steps: [{ id: 'S1', title: 'Write up' }],
+        actor: 'alice',
+      });
+      createTask(db, paths, config, {
+        id: 'T-DOWN',
+        title: 'Downstream strict module',
+        rigor: 'L2',
+        dependsOn: ['T-UP'],
+        allow: ['src/down.mjs'],
+        strictBoundary: true,
+        steps: [{ id: 'S1', title: 'Write down' }],
+        actor: 'alice',
+      });
+      transitionTask(db, paths, config, 'T-DOWN', 'ready', 'arch', 'architect');
+
+      // Implement and complete T-UP on main (advancing HEAD past T-DOWN's plan-time baseSha)
+      claimTask(db, paths, config, { taskId: 'T-UP', actor: 'alice' });
+      fs.writeFileSync(path.join(repo, 'src/up.mjs'), 'export const up = 1;\n');
+      git(repo, ['add', 'src/up.mjs']);
+      git(repo, ['commit', '-m', 'feat: upstream module']);
+      const headAfterUp = git(repo, ['rev-parse', 'HEAD']);
+      runDeterministicGate(db, paths, config, { taskId: 'T-UP', actor: 'alice' });
+      completeStep(db, paths, config, 'T-UP', 'S1', 'alice');
+      submitTask(db, paths, config, { taskId: 'T-UP', actor: 'alice' });
+
+      // Unstarted T-DOWN handoff must NOT blame T-DOWN for upstream src/up.mjs
+      const preClaimHandoff = buildHandoffPacket(db, paths, 'T-DOWN');
+      expect(preClaimHandoff.touchedFiles).toEqual([]);
+
+      // Claiming T-DOWN refreshes baseSha to headAfterUp so strictBoundary gate only checks src/down.mjs
+      const claimedDown = claimTask(db, paths, config, { taskId: 'T-DOWN', actor: 'alice' });
+      expect(claimedDown.task.baseSha).toBe(headAfterUp);
+
+      fs.writeFileSync(path.join(repo, 'src/down.mjs'), 'export const down = 2;\n');
+      git(repo, ['add', 'src/down.mjs']);
+      git(repo, ['commit', '-m', 'feat: downstream module']);
+
+      const downGate = runDeterministicGate(db, paths, config, {
+        taskId: 'T-DOWN',
+        actor: 'alice',
+      });
+      expect(downGate.passed).toBe(true);
+      expect(downGate.issues.some((i) => i.ruleId === 'task-outside-allow')).toBe(false);
+
+      const downExplain = buildTaskExplainBrief(db, paths, config, 'T-DOWN');
+      expect(downExplain.touchedFiles).toEqual(['src/down.mjs']);
+      expect(downExplain.commits).toHaveLength(1);
+      expect(downExplain.commits[0]).toContain('feat: downstream module');
+
+      // 2. Submit T-DOWN -> review reject -> rework: lt next must direct rework (NOT submit), and submitTask must block
+      completeStep(db, paths, config, 'T-DOWN', 'S1', 'alice');
+      submitTask(db, paths, config, { taskId: 'T-DOWN', actor: 'alice' });
+      const rej = recordVerdict(db, paths, config, {
+        taskId: 'T-DOWN',
+        kind: 'review',
+        decision: 'reject',
+        actor: 'bob',
+        role: 'reviewer',
+        summary: 'Add input validation',
+        findings: [{ severity: 'major', message: 'Validate down input' }],
+      });
+      expect(rej.task.status).toBe('rework');
+      expect(rej.task.lastGatePassed).toBe(false);
+
+      const nextAfterReject = computeNextAction(db, paths, config, 'alice');
+      expect(nextAfterReject.priority).toBe('urgent');
+      expect(nextAfterReject.headline).toContain('Fix review/verify rejection on T-DOWN');
+      expect(nextAfterReject.reason).toContain('Add input validation');
+      expect(nextAfterReject.command).toBe('lt handoff T-DOWN');
+
+      expect(() => submitTask(db, paths, config, { taskId: 'T-DOWN', actor: 'alice' })).toThrow(
+        /rework/i,
+      );
+
+      // Fix, re-gate, and finish T-DOWN so worktree/wave checks below run cleanly
+      fs.writeFileSync(path.join(repo, 'src/down.mjs'), 'export const down = 3;\n');
+      git(repo, ['add', 'src/down.mjs']);
+      git(repo, ['commit', '-m', 'fix: validate down input']);
+      const reGate = runDeterministicGate(db, paths, config, { taskId: 'T-DOWN', actor: 'alice' });
+      expect(reGate.passed).toBe(true);
+      expect(getTaskById(db, 'T-DOWN')?.status).toBe('gated');
+      submitTask(db, paths, config, { taskId: 'T-DOWN', actor: 'alice' });
+      transitionTask(db, paths, config, 'T-DOWN', 'archived', 'alice', 'admin');
+      transitionTask(db, paths, config, 'T-UP', 'archived', 'alice', 'admin');
+
+      // 3. Worktree-aware explain & handoff: T-WT lives on feat/T-WT while main advances with an unrelated commit
+      createTask(db, paths, config, {
+        id: 'T-WT',
+        title: 'Isolated worktree feature',
+        rigor: 'L1',
+        allow: ['src/wt.mjs'],
+        steps: [{ id: 'S1', title: 'Write wt' }],
+        actor: 'alice',
+      });
+      const wt = createManagedWorktree(db, paths, config, {
+        taskId: 'T-WT',
+        branch: 'feat/T-WT',
+        actor: 'alice',
+      });
+      const wtBase = git(wt.path, ['rev-parse', 'HEAD']);
+      claimTask(db, paths, config, {
+        taskId: 'T-WT',
+        actor: 'alice',
+        branch: wt.branch,
+        worktreePath: wt.path,
+        baseSha: wtBase,
+      });
+      fs.writeFileSync(path.join(wt.path, 'src/wt.mjs'), 'export const wt = 42;\n');
+      git(wt.path, ['add', 'src/wt.mjs']);
+      git(wt.path, ['commit', '-m', 'feat: isolated wt commit']);
+
+      // Advance main with a completely unrelated commit
+      fs.writeFileSync(path.join(repo, 'src/main-other.mjs'), 'export const other = 99;\n');
+      git(repo, ['add', 'src/main-other.mjs']);
+      git(repo, ['commit', '-m', 'chore: unrelated main commit']);
+
+      const wtExplain = buildTaskExplainBrief(db, paths, config, 'T-WT');
+      expect(wtExplain.touchedFiles).toEqual(['src/wt.mjs']);
+      expect(wtExplain.commits.some((c) => c.includes('isolated wt commit'))).toBe(true);
+      expect(wtExplain.commits.some((c) => c.includes('unrelated main commit'))).toBe(false);
+
+      const wtHandoff = buildHandoffPacket(db, paths, 'T-WT');
+      expect(wtHandoff.touchedFiles).toEqual(['src/wt.mjs']);
+      expect(wtHandoff.branch).toBe('feat/T-WT');
+
+      transitionTask(db, paths, config, 'T-WT', 'archived', 'alice', 'admin');
+
+      // 4. Wave run stoppedReason reports max_waves_reached when maxWaves caps execution with pending tasks
+      createTask(db, paths, config, {
+        id: 'T-W1',
+        title: 'Wave 1 task',
+        rigor: 'L1',
+        allow: ['src/w1.mjs'],
+        steps: [{ id: 'S1', title: 'Write w1' }],
+        actor: 'alice',
+      });
+      createTask(db, paths, config, {
+        id: 'T-W2',
+        title: 'Wave 2 dependent task',
+        rigor: 'L1',
+        dependsOn: ['T-W1'],
+        allow: ['src/w2.mjs'],
+        steps: [{ id: 'S1', title: 'Write w2' }],
+        actor: 'alice',
+      });
+      git(repo, ['add', '-A']);
+      git(repo, ['commit', '-m', 'chore: sync wave tasks']);
+
+      const workerScript = path.join(os.tmpdir(), `lattice-w1-worker-${Date.now()}.mjs`);
+      fs.writeFileSync(
+        workerScript,
+        `import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+fs.writeFileSync('src/w1.mjs', 'export const w1 = 1;\\n');
+execFileSync('git', ['add', 'src/w1.mjs']);
+execFileSync('git', ['commit', '-m', 'feat: wave 1']);
+`,
+      );
+      try {
+        const waveRes = await runExecutionWave(db, paths, config, {
+          target: 'claude',
+          maxWaves: 1,
+          autoMerge: true,
+          commandOverride: `${JSON.stringify(process.execPath)} ${JSON.stringify(workerScript)}`,
+        });
+        expect(waveRes.remainingPending).toBe(1);
+        expect(waveRes.stoppedReason).toBe('max_waves_reached');
+      } finally {
+        fs.rmSync(workerScript, { force: true });
+      }
+
+      // 5. OpenSpec standard delta headings: ## ADDED Requirements, ### ADDED Requirements, #### Requirement: REQ-*, #### Scenario:
+      const deltaBody = `
+## Goal
+Test OpenSpec heading compatibility
+
+## Delta
+## ADDED Requirements
+
+### Requirement: REQ-BILL-99 Standard OpenSpec Syntax
+System MUST support standard OpenSpec requirement headings.
+
+#### Scenario: Nested scenario stays in body
+- WHEN parsed
+- THEN scenario is not split into a separate requirement
+
+### MODIFIED Requirements
+#### REQ-BILL-01: Canonical Syntax
+Updated text.
+
+### REMOVED Requirements
+- \`REQ-BILL-00\`
+
+## Notes
+Trailing section terminates Delta cleanly.
+`;
+      const parsedDelta = parseDeltaFromBody(deltaBody);
+      expect(parsedDelta.added).toHaveLength(1);
+      expect(parsedDelta.added[0]!.reqId).toBe('REQ-BILL-99');
+      expect(parsedDelta.added[0]!.heading).toBe('### REQ-BILL-99: Standard OpenSpec Syntax');
+      expect(parsedDelta.added[0]!.content).toContain(
+        '#### Scenario: Nested scenario stays in body',
+      );
+      expect(parsedDelta.modified).toHaveLength(1);
+      expect(parsedDelta.modified[0]!.reqId).toBe('REQ-BILL-01');
+      expect(parsedDelta.removed).toEqual(['REQ-BILL-00']);
+    } finally {
+      db.close();
     }
   });
 });

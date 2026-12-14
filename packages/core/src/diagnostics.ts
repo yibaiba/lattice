@@ -597,6 +597,41 @@ export function computeNextAction(
       };
     }
 
+    if (active.status === 'rework') {
+      const latestReject = db
+        .prepare(
+          `SELECT summary, findings_json FROM verdicts
+           WHERE task_id = ? AND decision = 'reject'
+           ORDER BY created_at DESC LIMIT 1`,
+        )
+        .get(active.id) as { summary: string; findings_json: string } | undefined;
+      let findingHint = latestReject?.summary?.trim() || '';
+      if (!findingHint && latestReject?.findings_json) {
+        try {
+          const findings = JSON.parse(latestReject.findings_json) as Array<{
+            severity?: string;
+            message?: string;
+          }>;
+          const first = findings[0];
+          if (first?.message) {
+            findingHint = `${first.severity ? `[${first.severity}] ` : ''}${first.message}`;
+          }
+        } catch {
+          // Ignore malformed findings JSON
+        }
+      }
+      return {
+        priority: 'urgent',
+        headline: `Fix review/verify rejection on ${active.id} (rework round ${active.rejectCount})`,
+        reason: findingHint
+          ? `Rejected: ${findingHint}. Address findings, commit, and re-run gate.`
+          : 'Task was rejected in audit; address open findings, commit, and re-run gate.',
+        command: `lt handoff ${active.id}`,
+        taskId: active.id,
+        secondaryCommands: [`lt explain ${active.id}`, `lt gate ${active.id} --mutate`],
+      };
+    }
+
     const nextStep = getNextStep(active);
     if (nextStep) {
       return {

@@ -2,8 +2,9 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { GateReport, LatticeConfig, TaskRecord, VerdictRecord } from '../schema/index.js';
 import { getTaskById } from '../store/index.js';
 import { getNextStep } from '../workflow/index.js';
-import { getCurrentBranch, getDiffFiles, getHeadSha, type RepoPaths } from '../util/index.js';
+import type { RepoPaths } from '../util/index.js';
 import { saveSessionMemory } from '../memory/index.js';
+import { resolveTaskGitContext } from './explain.js';
 
 export interface UpstreamTaskSummary {
   taskId: string;
@@ -115,9 +116,10 @@ export function buildHandoffPacket(
   const task: TaskRecord | null = getTaskById(db, taskId);
   if (!task) throw new Error(`Task not found: ${taskId}`);
 
-  const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : (task.headSha ?? 'NO_GIT');
-  const branch = task.branch ?? (paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : '');
-  const baseSha = task.baseSha ?? 'HEAD~1';
+  const gitCtx = resolveTaskGitContext(paths, task);
+  const headSha = gitCtx.headSha;
+  const branch = gitCtx.branch;
+  const baseSha = gitCtx.baseSha;
   const commitRange = `${baseSha.slice(0, 8)}..${headSha.slice(0, 8)}`;
 
   const latestGateRow = db
@@ -146,11 +148,7 @@ export function buildHandoffPacket(
     }
   }
 
-  const touchedFiles = (
-    paths.isGitRepo
-      ? getDiffFiles(paths.worktreeRoot, task.baseSha ?? 'HEAD')
-      : (latestGate?.touchedFiles ?? [])
-  )
+  const touchedFiles = (paths.isGitRepo ? gitCtx.touchedFiles : (latestGate?.touchedFiles ?? []))
     .filter((f) => !f.startsWith('.lattice/'))
     .slice(0, 20);
 

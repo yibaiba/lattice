@@ -313,9 +313,10 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
         `UPDATE tasks SET
            status = COALESCE(?, status),
            reject_count = reject_count + ?,
+           last_gate_passed = CASE WHEN ? = 1 THEN 0 ELSE last_gate_passed END,
            updated_at = ?
          WHERE id = ?`,
-      ).run(nextStatus ?? null, rejectInc, evt.ts, v.taskId);
+      ).run(nextStatus ?? null, rejectInc, rejectInc, evt.ts, v.taskId);
       break;
     }
 
