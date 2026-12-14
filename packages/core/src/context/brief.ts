@@ -122,7 +122,7 @@ export function buildSurgicalBrief(
   const sections: string[] = [
     `[Lattice Surgical Brief (Open-Book Guided Pack)]`,
     `Task: ${task.id} (${task.rigor}${task.domain ? `, domain=${task.domain}` : ''}) - ${task.title}`,
-    goalText ? `Goal: ${goalText}` : '',
+    goalText && goalText !== task.title ? `Goal: ${goalText}` : '',
     task.allowGlobs.length > 0 ? `Allow: ${task.allowGlobs.join(', ')}` : '',
     task.denyGlobs.length > 0 ? `Deny: ${task.denyGlobs.join(', ')}` : '',
   ].filter(Boolean);

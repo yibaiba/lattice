@@ -1695,12 +1695,19 @@ export async function runMainCli(argv: string[]): Promise<void> {
     });
 
   program
-    .command('finish <summary>')
+    .command('finish [summary]')
     .description('One-command session wrap-up: save breakpoint and emit handoff')
+    .option('--summary <text>', 'Session summary text (alias for positional <summary>)')
     .option('--task <taskId>', 'Task ID')
     .option('--next <text>', 'Next step for next session')
     .option('--open-loop <item...>', 'Remaining open loops')
-    .action((summary: string, opts) => {
+    .action((summaryArg: string | undefined, opts) => {
+      const summary = (summaryArg ?? (opts.summary as string | undefined) ?? '').trim();
+      if (!summary) {
+        throw new Error(
+          'Provide a session summary: lt finish "<summary>" or lt finish --summary "<summary>"',
+        );
+      }
       const { paths, config, identity, db } = openCtx(globalCwd());
       try {
         const taskId =
@@ -2393,7 +2400,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           );
           return;
         }
-        if (opts.list) {
+        if (opts.list || label === 'list') {
           const list = listCheckpoints(db);
           printOut(
             list,

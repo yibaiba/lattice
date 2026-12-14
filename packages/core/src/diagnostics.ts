@@ -819,10 +819,7 @@ export function computeNextAction(
         reason: `Parallel-safe tasks: ${runnableWave.map((t) => t.id).join(', ')}.`,
         command: 'lt wave plan',
         taskId: waveLead.id,
-        secondaryCommands: [
-          `lt wave run --target claude --auto-merge`,
-          `lt task claim ${waveLead.id}`,
-        ],
+        secondaryCommands: ['lt wave', 'lt wave --dry-run', `lt task claim ${waveLead.id}`],
       };
     }
     return {
