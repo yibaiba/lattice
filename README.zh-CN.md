@@ -10,14 +10,14 @@
 
 Trellis 等传统 AI 规范框架存在模板膨胀、数十个提示词文件污染 Git、多秒级慢 Hook、缺乏防幻觉/防偷懒硬门禁等痛点。Lattice 从第一性原理重新设计：
 
-| 维度                    | 传统工具（如 Trellis）                  | **Lattice**                                                                                |
-| :---------------------- | :-------------------------------------- | :----------------------------------------------------------------------------------------- |
-| **Git 污染面**          | 大量模板目录、`index.md` 频繁合并冲突   | **仅 3 项进 Git**：`.lattice/{lattice.yaml, specs/, stream.jsonl}`（`merge=union` 零冲突） |
-| **运行与存储**          | Python 依赖或原生编译 SQLite 易报错     | **纯 TypeScript（Node ≥ 22.13）** + 原生内置 `node:sqlite` WAL & FTS5                      |
-| **工具与提示面**        | 10+ 命令与冗长工具定义破坏 Prompt Cache | **11 个正交 MCP 工具 + 3 个 Skill**（`lattice-spec`、`lattice-dev`、`lattice-audit`）      |
-| **专治模型偷懒/假测试** | 靠文字叮嘱，Gemini 等模型经常无视       | **写前实时拦断 + 1 秒多行/别名/Python 导入探针 + 隔离微变异探针（`lt gate --mutate`）**    |
-| **跨端记忆互通**        | 各客户端隔离，切窗口就失忆              | **7 大客户端共享同一套 SQLite + `stream.jsonl` + `~/.lattice/brain.sqlite` 跨仓大脑**      |
-| **Hook 性能**           | 脚本冷启动动辄数秒                      | **esbuild 单文件极速快路径**（引擎 ~13ms，附加 JS 开销 ~25ms）                             |
+| 维度                    | 传统工具（如 Trellis）                  | **Lattice**                                                                                                       |
+| :---------------------- | :-------------------------------------- | :---------------------------------------------------------------------------------------------------------------- |
+| **Git 污染面**          | 大量模板目录、`index.md` 频繁合并冲突   | **仅 3 项进 Git**：`.lattice/{lattice.yaml, specs/, stream.jsonl}`（`merge=union` 零冲突）                        |
+| **运行与存储**          | Python 依赖或原生编译 SQLite 易报错     | **纯 TypeScript（Node ≥ 22.13）** + 原生内置 `node:sqlite` WAL & FTS5                                             |
+| **工具与提示面**        | 10+ 命令与冗长工具定义破坏 Prompt Cache | **默认零 MCP 全渐进加载（常驻 ~180 tokens：Hooks + 3 Skills + CLI）**，受限客户端可按需 `--with-mcp` 开启 11 工具 |
+| **专治模型偷懒/假测试** | 靠文字叮嘱，Gemini 等模型经常无视       | **写前实时拦断 + 1 秒多行/别名/Python 导入探针 + 隔离微变异探针（`lt gate --mutate`）**                           |
+| **跨端记忆互通**        | 各客户端隔离，切窗口就失忆              | **7 大客户端共享同一套 SQLite + `stream.jsonl` + `~/.lattice/brain.sqlite` 跨仓大脑**                             |
+| **Hook 性能**           | 脚本冷启动动辄数秒                      | **esbuild 单文件极速快路径**（引擎 ~13ms，附加 JS 开销 ~25ms）                                                    |
 
 ---
 
@@ -67,9 +67,9 @@ pnpm link:global   # 全局注册 `lattice` 与 `lt` 命令
 ```bash
 cd /path/to/your-repo
 lt init --auto --dry-run                             # 先预览，不改任何文件
-lt init --auto --git-hooks --pack ts-esm-strict      # 自动匹配已装客户端 + 启用规则包
-# 如需一次性配置全部 7 端并启用 NestJS 分层规范包：
-lt init --auto --all --git-hooks --pack nestjs-layered -u your-name
+lt init --auto --git-hooks --pack ts-esm-strict      # 默认零 MCP 纯渐进模式（常驻 ~180 tokens，0 常驻进程）
+# 如在无终端/受限客户端需要 11 个 MCP 工具，显式加 --with-mcp：
+lt init --auto --with-mcp --all --git-hooks --pack nestjs-layered -u your-name
 lt doctor
 ```
 

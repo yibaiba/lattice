@@ -62,6 +62,7 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
     git(repo, ['add', '.']);
     git(repo, ['commit', '-m', 'init']);
 
+    // Default zero-MCP init: installs extension + CLI-native skills with NO .pi/mcp.json & 0 always-on tool schemas
     initProject({
       cwd: repo,
       targets: ['pi'],
@@ -69,12 +70,27 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
       actor: 'pi-dev',
       commandBin: `${process.execPath} ${BIN_PATH}`,
     });
-
     const extPath = path.join(repo, '.pi', 'extensions', 'lattice.ts');
+    const mcpPath = path.join(repo, '.pi', 'mcp.json');
+    expect(fs.existsSync(extPath)).toBe(true);
+    expect(fs.existsSync(mcpPath)).toBe(false);
+    expect(fs.readFileSync(extPath, 'utf8')).toContain(
+      "if (false && typeof pi.registerTool === 'function')",
+    );
+
+    // Now opt in with --with-mcp to verify full native Pi tools + .pi/mcp.json + uninstall lifecycle
+    initProject({
+      cwd: repo,
+      targets: ['pi'],
+      auto: true,
+      withMcp: true,
+      actor: 'pi-dev',
+      commandBin: `${process.execPath} ${BIN_PATH}`,
+    });
+
     const specSkillPath = path.join(repo, '.pi', 'skills', 'lattice-spec', 'SKILL.md');
     const devSkillPath = path.join(repo, '.pi', 'skills', 'lattice-dev', 'SKILL.md');
     const auditSkillPath = path.join(repo, '.pi', 'skills', 'lattice-audit', 'SKILL.md');
-    const mcpPath = path.join(repo, '.pi', 'mcp.json');
 
     expect(fs.existsSync(extPath)).toBe(true);
     expect(fs.existsSync(specSkillPath)).toBe(true);

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
-import { initProject, uninstallProject } from '@lattice/adapters';
+import { initProject, uninstallProject, upgradeProject } from '@lattice/adapters';
 import {
   claimTask,
   createTask,
@@ -65,22 +65,49 @@ describe('Antigravity (AGY) Native Plugin & Protojson Hooks + Gemini CLI PreComp
 
     const pluginDir = path.join(repo, '.agents', 'plugins', 'lattice');
     expect(fs.existsSync(path.join(pluginDir, 'plugin.json'))).toBe(true);
-    expect(fs.existsSync(path.join(pluginDir, 'mcp_config.json'))).toBe(true);
+    // Zero-MCP progressive default: no mcp_config.json and no mcpServers in .gemini/settings.json
+    expect(fs.existsSync(path.join(pluginDir, 'mcp_config.json'))).toBe(false);
     expect(fs.existsSync(path.join(pluginDir, 'hooks.json'))).toBe(true);
     expect(fs.existsSync(path.join(pluginDir, 'skills', 'lattice-spec', 'SKILL.md'))).toBe(true);
     expect(fs.existsSync(path.join(pluginDir, 'skills', 'lattice-dev', 'SKILL.md'))).toBe(true);
     expect(fs.existsSync(path.join(pluginDir, 'skills', 'lattice-audit', 'SKILL.md'))).toBe(true);
+    // Default skills are CLI-native (zero MCP tool references)
+    const devSkill = fs.readFileSync(
+      path.join(pluginDir, 'skills', 'lattice-dev', 'SKILL.md'),
+      'utf8',
+    );
+    expect(devSkill).toContain('lt gate <id>');
+    expect(devSkill).not.toContain('gate(action=');
 
-    // Verify Gemini CLI PreCompress + startup/resume/clear SessionStart
+    // Verify Gemini CLI PreCompress + startup/resume/clear SessionStart (zero-MCP default)
     const geminiSettings = JSON.parse(
       fs.readFileSync(path.join(repo, '.gemini', 'settings.json'), 'utf8'),
-    ) as { hooks: Record<string, Array<{ matcher: string }>> };
+    ) as {
+      mcpServers?: Record<string, unknown>;
+      hooks: Record<string, Array<{ matcher: string }>>;
+    };
+    expect(geminiSettings.mcpServers).toBeUndefined();
     expect(geminiSettings.hooks.PreCompress).toHaveLength(1);
     expect(geminiSettings.hooks.SessionStart?.map((h) => h.matcher)).toEqual([
       'startup',
       'resume',
       'clear',
     ]);
+
+    // Verify opt-in --with-mcp installs MCP configs cleanly, and upgrading back strips them!
+    upgradeProject({ cwd: repo, targets: ['antigravity', 'gemini'], withMcp: true });
+    expect(fs.existsSync(path.join(pluginDir, 'mcp_config.json'))).toBe(true);
+    const geminiWithMcp = JSON.parse(
+      fs.readFileSync(path.join(repo, '.gemini', 'settings.json'), 'utf8'),
+    ) as { mcpServers?: Record<string, unknown> };
+    expect(geminiWithMcp.mcpServers?.lattice).toBeDefined();
+
+    upgradeProject({ cwd: repo, targets: ['antigravity', 'gemini'], withMcp: false });
+    expect(fs.existsSync(path.join(pluginDir, 'mcp_config.json'))).toBe(false);
+    const geminiBackToZeroMcp = JSON.parse(
+      fs.readFileSync(path.join(repo, '.gemini', 'settings.json'), 'utf8'),
+    ) as { mcpServers?: Record<string, unknown> };
+    expect(geminiBackToZeroMcp.mcpServers).toBeUndefined();
 
     const paths = resolveRepoPaths(repo);
     const config = loadConfig(paths);

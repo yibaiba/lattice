@@ -1,18 +1,108 @@
 export const LATTICE_MARKER_START = '<!-- lattice:start -->';
 export const LATTICE_MARKER_END = '<!-- lattice:end -->';
 
-export const AGENTS_MD_SNIPPET = `${LATTICE_MARKER_START}
+export interface RenderedLatticeDocs {
+  agentsMd: string;
+  specSkill: string;
+  devSkill: string;
+  auditSkill: string;
+}
+
+const CLI_AGENTS_MD_SNIPPET = `${LATTICE_MARKER_START}
+## Lattice Harness
+
+This repository uses **Lattice** (progressive CLI + real-time Hooks + 3 Skills; zero always-on MCP overhead).
+- Ground before editing: \`lt map [query]\` / \`lt slice <file#symbol>\` / \`lt blast <file#symbol>\`.
+- Autopilot & work queue: \`lt next\` / \`lt task ready\` / \`lt status\`.
+- Follow micro-steps, never leave stubs/TODOs/skipped or fake tests, and pass \`lt gate <id>\` before submitting.
+- On repeated identical errors, stop blind edits: run \`lt mem search <query>\` / \`lt diff\` / \`lt rollback\`.
+- Load skills on demand: \`lattice-spec\` (draft & validate specs/DAGs), \`lattice-dev\` (implement, wave, gate), \`lattice-audit\` (independent review & verify).
+${LATTICE_MARKER_END}`;
+
+const MCP_AGENTS_MD_SNIPPET = `${LATTICE_MARKER_START}
 ## Lattice Harness
 
 This repository uses **Lattice** for deterministic gates, memory, and multi-agent coordination.
 - Inspect real code before guessing: \`lt map\` / \`lt slice <file#symbol>\` (or MCP \`ground\`).
-- Check ready/active work: \`lt task ready\` / \`lt status\` (or MCP \`task\`).
+- Check ready/active work: \`lt next\` / \`lt task ready\` / \`lt status\` (or MCP \`task\`).
 - Follow micro-steps, never leave stubs/TODOs/skipped or tautological tests, and pass \`lt gate <id>\` before finishing.
 - On repeated identical errors, stop blind edits and use \`lt mem search\` / \`lt diff\` / \`lt rollback\`.
 - Skills: \`lattice-spec\` (explore, draft & validate specs), \`lattice-dev\` (implement, debug, gate), and \`lattice-audit\` (independent review & verify).
 ${LATTICE_MARKER_END}`;
 
-export const LATTICE_SPEC_SKILL_MD = `---
+const CLI_SPEC_SKILL_MD = `---
+name: lattice-spec
+description: Explore real code, clarify ambiguous requirements, author grounded OpenSpec Living Specs and Change Specs (REQ-* deltas, atomic micro-steps, runnable ACs), and mechanically validate against hallucination and laziness before coding.
+---
+
+# Lattice Spec Authoring (OpenSpec + Anti-Hallucination)
+
+Use this skill whenever designing a feature, refactoring a module, bootstrapping domain specs, or refining a task proposal before implementation (pass \`--json\` on any \`lt\` command for structured output):
+
+1. **Explore & Ground First (Zero Guessing)**
+   - Inspect existing specs via \`lt spec list\` / \`lt spec show <target>\` and recall durable project truths via \`lt mem facts\` and \`lt mem search <query>\`.
+   - Run \`lt map [query]\`, \`lt slice <file#symbol>\`, and \`lt blast <file#symbol>\` to verify real paths, exported symbols, and downstream callers BEFORE naming any file or API in a spec.
+2. **Clarify Before Drafting**
+   - If scope, edge cases, acceptance criteria, or architectural trade-offs are ambiguous, ask focused questions first instead of silently guessing or writing \`TODO\`/\`TBD\` placeholders.
+3. **Author Grounded Specs (Baseline Living Spec, Change Spec, or Multi-Task DAG)**
+   - **Existing undocumented module**: bootstrap its Living Spec baseline via \`lt spec init <domain> --tracks "src/..." --req "REQ-<DOMAIN>-01:<title>"\`.
+   - **Single change (L1 default, L2 for risky/cross-module/multi-agent work)**: call \`lt task create "<title>" --rigor L1|L2 --domain <name> --goal "..." --allow "..." --step "..." --ac "AC-1:<text>::<verifyCmd>" --context-common "file#symbol"\` (add \`--strict\` for L2 and structured OpenSpec \`### ADDED\` / \`### MODIFIED\` / \`### REMOVED\` \`REQ-*\` deltas via \`--delta-file\`).
+   - **Multi-task DAG plan**: when breaking work into 2+ coordinated tasks, write a declarative YAML plan and validate/apply atomically via \`lt plan preview <plan.yaml>\` → \`lt plan apply <plan.yaml>\` (rejects dependency cycles and previews conflict-free parallel waves).
+   - If you directly edit \`.lattice/specs/changes/<taskId>.md\` on disk while drafting, ALWAYS run \`lt spec sync <taskId>\` to refresh SQLite and \`specHash\`.
+4. **Mechanically Validate & Lock**
+   - Run \`lt spec validate <taskId>\` (checks schema, anti-laziness placeholders, AC verifiability, Delta consistency against Living Specs, and \`ground\` symbol/path existence). Fix every \`block\` issue.
+   - For L2 changes, finalize via \`lt spec ready <taskId>\` to atomically sync, validate, and lock the spec for implementation.
+`;
+
+const CLI_DEV_SKILL_MD = `---
+name: lattice-dev
+description: Plan, ground, implement, debug, and deterministically verify tasks using Lattice harness (L0/L1/L2, OpenSpec delta changes, anti-laziness gates, FTS5 logs, parallel waves, and memory).
+---
+
+# Lattice Development Workflow
+
+Follow this disciplined loop for any feature, refactor, or bugfix (use \`lt next\` anytime to see the single highest-priority next action):
+
+1. **Ground First (Zero Hallucination)**
+   - Run \`lt map [query]\` and \`lt slice <file#symbol>\` to inspect real paths and exported symbols before writing code.
+   - Recall relevant history via 3-layer progressive disclosure: \`lt mem search <query>\` → \`lt mem timeline <id>\` → \`lt mem get <id>\`, and pin durable project truths with \`lt mem set <key> <value>\`.
+2. **Right-Size Rigor (No Over-Ceremony)**
+   - **L0 Quick**: tiny hotfix; skip spec creation, still run \`lt gate\`.
+   - **L1 Change** (default): draft & validate change spec (\`lattice-spec\`) with \`allow/deny\` globs, atomic steps, and runnable ACs; claim via \`lt task claim <id>\`.
+   - **L2 Rigorous**: architect locks spec via \`lt spec ready <id>\`, then implementer claims in an isolated worktree (\`lt wt create <id>\`).
+3. **Execute Micro-Steps Cleanly**
+   - Work one step at a time (\`lt task step <id> <stepId>\`). Never write truncation placeholders (\`// ... existing code\`), unimplemented stubs, \`.skip()\` tests, or tautological assertions.
+   - Run long builds/tests via \`lt run <cmd...>\` so full logs stay in SQLite FTS5 instead of polluting context (\`lt log search <runId> <q>\` / \`lt log read <runId>\`).
+   - If the same error occurs twice, STOP blind edits: check \`lt mem search <query>\` for vaccines, inspect real symbols via \`lt slice\`, or inspect/restore via \`lt diff\` / \`lt fork <ckpt>\` / \`lt rollback <ckpt> --apply\`. Record the root cause with \`lt mem lesson "<rule>" --trigger "..." --fix "..."\` once fixed.
+4. **Gate, Parallel Waves & Finish**
+   - Run \`lt gate <id>\` (or \`lt gate <id> --mutate\` for diff mutation proofing) until green on current \`HEAD\`, then \`lt submit <id>\` (or \`--direct-push\` for cross-machine audit).
+   - **Multi-task Parallel Waves**: inspect conflict-free waves via \`lt wave plan\`, dispatch parallel isolated worktrees via \`lt wave run --target <client> --auto-merge\`, drain finished branches safely via \`lt merge-queue\`, and gracefully return stalled work via \`lt task release <id>\` / \`lt task reap\`.
+   - Save a clean session breakpoint via \`lt finish --summary "..." --next "..."\` and fold delta specs into \`.lattice/specs/\` via \`lt archive <id>\` once done/merged.
+`;
+
+const CLI_AUDIT_SKILL_MD = `---
+name: lattice-audit
+description: Independently review and verify Lattice tasks with strict RBAC separation, SHA-bound gate checks, structured findings, and circuit-breaker governance.
+---
+
+# Lattice Independent Audit (Review & Verify)
+
+Use this skill when acting as **reviewer** or **verifier** (distinct from the implementer):
+
+1. **Inspect Handoff & Intent Brief**
+   - Run \`lt handoff <taskId>\` and \`lt explain <taskId>\` to inspect commit range, touched files, upstream decisions, gate status, and any \`// lattice-allow\` escapes.
+   - Read only targeted slices via \`lt slice <file#symbol>\` rather than loading entire directories.
+   - Verify the latest deterministic gate passed for the exact \`HEAD\` commit SHA.
+2. **Review Role (\`role="reviewer"\`)**
+   - Check architecture boundaries, security (injection, authz, secret exposure), AC coverage, and code correctness.
+   - Record verdict via \`lt review <taskId> --approve --summary "..."\` or \`lt review <taskId> --reject --finding "major:file.ts:42:reason"\` (or delegate cross-model via \`lt relay <taskId> --to <client> --mode review\`).
+3. **Verify Role (\`role="verifier"\`)**
+   - Confirm review is approved (or task is in \`audit_pending\` post-push audit mode).
+   - Run verification commands via \`lt run <cmd...>\` and verify every AC objectively.
+   - Record verdict via \`lt verify <taskId> --approve --summary "..."\` or \`--reject --finding "..."\`. Note: 3rd rejection automatically escalates to \`escalated\` for architect/human decision.
+`;
+
+const MCP_SPEC_SKILL_MD = `---
 name: lattice-spec
 description: Explore real code, clarify ambiguous requirements, author grounded OpenSpec Living Specs and Change Specs (REQ-* deltas, atomic micro-steps, runnable ACs), and mechanically validate against hallucination and laziness before coding.
 ---
@@ -42,7 +132,7 @@ Use this skill whenever designing a feature, refactoring a module, bootstrapping
    - For L2 changes, finalize via \`spec(action="ready", taskId=...)\` to atomically sync, validate, and lock the spec for implementation.
 `;
 
-export const LATTICE_DEV_SKILL_MD = `---
+const MCP_DEV_SKILL_MD = `---
 name: lattice-dev
 description: Plan, ground, implement, debug, and deterministically verify tasks using Lattice harness (L0/L1/L2, OpenSpec delta changes, anti-laziness gates, FTS5 logs, and memory).
 ---
@@ -68,7 +158,7 @@ Follow this disciplined loop for any feature, refactor, or bugfix:
    - Call \`handoff(action="finish")\` to save a clean session breakpoint and \`task(action="archive")\` once done/merged to fold delta specs into \`.lattice/specs/\`.
 `;
 
-export const LATTICE_AUDIT_SKILL_MD = `---
+const MCP_AUDIT_SKILL_MD = `---
 name: lattice-audit
 description: Independently review and verify Lattice tasks with strict RBAC separation, SHA-bound gate checks, structured findings, and circuit-breaker governance.
 ---
@@ -89,3 +179,25 @@ Use this skill when acting as **reviewer** or **verifier** (distinct from the im
    - Run verification commands via \`exec(action="run")\` and verify every AC objectively.
    - Record verdict via \`verdict(action="verify", decision="approve"|"reject", findings=[...])\`. Note: 3rd rejection automatically escalates to \`escalated\` for architect/human decision.
 `;
+
+export function renderLatticeDocs(withMcp = false): RenderedLatticeDocs {
+  return withMcp
+    ? {
+        agentsMd: MCP_AGENTS_MD_SNIPPET,
+        specSkill: MCP_SPEC_SKILL_MD,
+        devSkill: MCP_DEV_SKILL_MD,
+        auditSkill: MCP_AUDIT_SKILL_MD,
+      }
+    : {
+        agentsMd: CLI_AGENTS_MD_SNIPPET,
+        specSkill: CLI_SPEC_SKILL_MD,
+        devSkill: CLI_DEV_SKILL_MD,
+        auditSkill: CLI_AUDIT_SKILL_MD,
+      };
+}
+
+// Default progressive CLI-native docs (zero always-on MCP tool schemas)
+export const AGENTS_MD_SNIPPET = CLI_AGENTS_MD_SNIPPET;
+export const LATTICE_SPEC_SKILL_MD = CLI_SPEC_SKILL_MD;
+export const LATTICE_DEV_SKILL_MD = CLI_DEV_SKILL_MD;
+export const LATTICE_AUDIT_SKILL_MD = CLI_AUDIT_SKILL_MD;

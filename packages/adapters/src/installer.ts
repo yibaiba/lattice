@@ -19,14 +19,7 @@ import {
 import { buildAutoConfig, type DetectedRepoProfile } from './detect.js';
 import { mergeRulePackIntoConfig, resolveRulePack } from './packs.js';
 import { renderPiExtension } from './pi-extension.js';
-import {
-  AGENTS_MD_SNIPPET,
-  LATTICE_SPEC_SKILL_MD,
-  LATTICE_DEV_SKILL_MD,
-  LATTICE_AUDIT_SKILL_MD,
-  LATTICE_MARKER_END,
-  LATTICE_MARKER_START,
-} from './skills.js';
+import { LATTICE_MARKER_END, LATTICE_MARKER_START, renderLatticeDocs } from './skills.js';
 
 export type AdapterTarget =
   'claude' | 'gemini' | 'codex' | 'cursor' | 'opencode' | 'antigravity' | 'pi';
@@ -42,6 +35,8 @@ export interface InitOptions {
   modelFamily?: ModelFamily;
   commandBin?: string;
   packs?: string[];
+  /** Opt in to 11-tool MCP server configs & Pi native tools (default false: zero-MCP progressive CLI + Hooks + Skills) */
+  withMcp?: boolean;
 }
 
 export interface PlannedAction {
@@ -190,11 +185,26 @@ function mergeClaudeSettings(
 function mergeGeminiSettings(
   existing: Record<string, unknown>,
   bin: string,
+  withMcp: boolean,
 ): Record<string, unknown> {
-  const withMcp = mergeMcpJson(existing, bin, 'mcpServers');
+  const base = withMcp ? mergeMcpJson(existing, bin, 'mcpServers') : { ...existing };
+  if (
+    !withMcp &&
+    base.mcpServers &&
+    typeof base.mcpServers === 'object' &&
+    'lattice' in (base.mcpServers as Record<string, unknown>)
+  ) {
+    const copy = { ...(base.mcpServers as Record<string, unknown>) };
+    delete copy.lattice;
+    if (Object.keys(copy).length === 0) {
+      delete base.mcpServers;
+    } else {
+      base.mcpServers = copy;
+    }
+  }
   const hooks =
-    withMcp.hooks && typeof withMcp.hooks === 'object'
-      ? { ...(withMcp.hooks as Record<string, unknown>) }
+    base.hooks && typeof base.hooks === 'object'
+      ? { ...(base.hooks as Record<string, unknown>) }
       : {};
 
   const stripOld = (arr: unknown): unknown[] => {
@@ -242,7 +252,7 @@ function mergeGeminiSettings(
   ];
   hooks.AfterAgent = [...stripOld(hooks.AfterAgent), makeEntry('after-agent', 'stop', '*')];
 
-  return { ...withMcp, hooks };
+  return { ...base, hooks };
 }
 
 function buildAntigravityHooks(bin: string): Record<string, unknown> {
@@ -455,18 +465,52 @@ export function initProject(opts: InitOptions): InitResult {
     }
   }
 
-  // 2. Non-destructive AGENTS.md routing block
+  // 2. Non-destructive AGENTS.md routing block & rendered Skills (CLI-native by default; MCP on --with-mcp)
+  const withMcp = Boolean(opts.withMcp);
+  const docs = renderLatticeDocs(withMcp);
+
+  const stripStaleMcpEntry = (absPath: string, key = 'mcpServers', label = absPath) => {
+    if (!fs.existsSync(absPath)) return;
+    const obj = readJsonObj(absPath);
+    if (
+      !obj[key] ||
+      typeof obj[key] !== 'object' ||
+      !('lattice' in (obj[key] as Record<string, unknown>))
+    ) {
+      return;
+    }
+    const nextMap = { ...(obj[key] as Record<string, unknown>) };
+    delete nextMap.lattice;
+    const nextObj = { ...obj };
+    if (Object.keys(nextMap).length === 0) {
+      delete nextObj[key];
+    } else {
+      nextObj[key] = nextMap;
+    }
+    if (Object.keys(nextObj).length === 0) {
+      actions.push({ op: 'delete', path: absPath, detail: `Remove unused Lattice-only ${label}` });
+      if (!dryRun) fs.unlinkSync(absPath);
+    } else {
+      actions.push({
+        op: 'update',
+        path: absPath,
+        detail: `Strip Lattice MCP entry from ${label}`,
+      });
+      if (!dryRun) fs.writeFileSync(absPath, JSON.stringify(nextObj, null, 2) + '\n', 'utf8');
+    }
+  };
+
   const agentsMdPath = path.join(paths.worktreeRoot, 'AGENTS.md');
   const existingAgents = fs.existsSync(agentsMdPath) ? fs.readFileSync(agentsMdPath, 'utf8') : '';
   const updatedAgents = upsertMarkedBlock(
     existingAgents,
-    AGENTS_MD_SNIPPET,
+    docs.agentsMd,
     LATTICE_MARKER_START,
     LATTICE_MARKER_END,
   );
   writeFileManaged(agentsMdPath, updatedAgents, actions, dryRun, 'AGENTS.md Lattice routing block');
 
-  // 3. Target-specific skills, MCP, and native Hooks
+  // 3. Target-specific skills, native Hooks, and opt-in MCP
   const targetSet = new Set(opts.targets);
   const needsAgentsSkills =
     targetSet.has('gemini') ||
@@ -477,21 +521,21 @@ export function initProject(opts: InitOptions): InitResult {
   if (needsAgentsSkills) {
     writeFileManaged(
       path.join(paths.worktreeRoot, '.agents', 'skills', 'lattice-spec', 'SKILL.md'),
-      LATTICE_SPEC_SKILL_MD,
+      docs.specSkill,
       actions,
       dryRun,
       'Portable skill: lattice-spec',
     );
     writeFileManaged(
       path.join(paths.worktreeRoot, '.agents', 'skills', 'lattice-dev', 'SKILL.md'),
-      LATTICE_DEV_SKILL_MD,
+      docs.devSkill,
       actions,
       dryRun,
       'Portable skill: lattice-dev',
     );
     writeFileManaged(
       path.join(paths.worktreeRoot, '.agents', 'skills', 'lattice-audit', 'SKILL.md'),
-      LATTICE_AUDIT_SKILL_MD,
+      docs.auditSkill,
       actions,
       dryRun,
       'Portable skill: lattice-audit',
@@ -501,34 +545,38 @@ export function initProject(opts: InitOptions): InitResult {
   if (targetSet.has('claude')) {
     writeFileManaged(
       path.join(paths.worktreeRoot, '.claude', 'skills', 'lattice-spec', 'SKILL.md'),
-      LATTICE_SPEC_SKILL_MD,
+      docs.specSkill,
       actions,
       dryRun,
       'Claude skill: lattice-spec',
     );
     writeFileManaged(
       path.join(paths.worktreeRoot, '.claude', 'skills', 'lattice-dev', 'SKILL.md'),
-      LATTICE_DEV_SKILL_MD,
+      docs.devSkill,
       actions,
       dryRun,
       'Claude skill: lattice-dev',
     );
     writeFileManaged(
       path.join(paths.worktreeRoot, '.claude', 'skills', 'lattice-audit', 'SKILL.md'),
-      LATTICE_AUDIT_SKILL_MD,
+      docs.auditSkill,
       actions,
       dryRun,
       'Claude skill: lattice-audit',
     );
     const mcpPath = path.join(paths.worktreeRoot, '.mcp.json');
-    const mergedMcp = mergeMcpJson(readJsonObj(mcpPath), bin, 'mcpServers');
-    writeFileManaged(
-      mcpPath,
-      JSON.stringify(mergedMcp, null, 2) + '\n',
-      actions,
-      dryRun,
-      'Claude MCP config',
-    );
+    if (withMcp) {
+      const mergedMcp = mergeMcpJson(readJsonObj(mcpPath), bin, 'mcpServers');
+      writeFileManaged(
+        mcpPath,
+        JSON.stringify(mergedMcp, null, 2) + '\n',
+        actions,
+        dryRun,
+        'Claude MCP config (--with-mcp)',
+      );
+    } else {
+      stripStaleMcpEntry(mcpPath, 'mcpServers', '.mcp.json');
+    }
 
     const settingsPath = path.join(paths.worktreeRoot, '.claude', 'settings.json');
     const mergedSettings = mergeClaudeSettings(readJsonObj(settingsPath), bin);
@@ -543,13 +591,15 @@ export function initProject(opts: InitOptions): InitResult {
 
   if (targetSet.has('gemini')) {
     const geminiPath = path.join(paths.worktreeRoot, '.gemini', 'settings.json');
-    const mergedGemini = mergeGeminiSettings(readJsonObj(geminiPath), bin);
+    const mergedGemini = mergeGeminiSettings(readJsonObj(geminiPath), bin, withMcp);
     writeFileManaged(
       geminiPath,
       JSON.stringify(mergedGemini, null, 2) + '\n',
       actions,
       dryRun,
-      'Gemini CLI MCP & hooks (with PreCompress)',
+      withMcp
+        ? 'Gemini CLI MCP & hooks (with PreCompress)'
+        : 'Gemini CLI native hooks (with PreCompress, zero-MCP)',
     );
   }
 
@@ -562,13 +612,23 @@ export function initProject(opts: InitOptions): InitResult {
       dryRun,
       'Antigravity plugin manifest (.agents/plugins/lattice/plugin.json)',
     );
-    writeFileManaged(
-      path.join(pluginDir, 'mcp_config.json'),
-      JSON.stringify(mergeMcpJson({}, bin, 'mcpServers'), null, 2) + '\n',
-      actions,
-      dryRun,
-      'Antigravity plugin MCP config (mcp_config.json)',
-    );
+    const agyMcpPath = path.join(pluginDir, 'mcp_config.json');
+    if (withMcp) {
+      writeFileManaged(
+        agyMcpPath,
+        JSON.stringify(mergeMcpJson({}, bin, 'mcpServers'), null, 2) + '\n',
+        actions,
+        dryRun,
+        'Antigravity plugin MCP config (mcp_config.json)',
+      );
+    } else if (fs.existsSync(agyMcpPath)) {
+      actions.push({
+        op: 'delete',
+        path: agyMcpPath,
+        detail: 'Remove unused Antigravity mcp_config.json (zero-MCP mode)',
+      });
+      if (!dryRun) fs.unlinkSync(agyMcpPath);
+    }
     writeFileManaged(
       path.join(pluginDir, 'hooks.json'),
       JSON.stringify(buildAntigravityHooks(bin), null, 2) + '\n',
@@ -578,21 +638,21 @@ export function initProject(opts: InitOptions): InitResult {
     );
     writeFileManaged(
       path.join(pluginDir, 'skills', 'lattice-spec', 'SKILL.md'),
-      LATTICE_SPEC_SKILL_MD,
+      docs.specSkill,
       actions,
       dryRun,
       'Antigravity plugin skill: lattice-spec',
     );
     writeFileManaged(
       path.join(pluginDir, 'skills', 'lattice-dev', 'SKILL.md'),
-      LATTICE_DEV_SKILL_MD,
+      docs.devSkill,
       actions,
       dryRun,
       'Antigravity plugin skill: lattice-dev',
     );
     writeFileManaged(
       path.join(pluginDir, 'skills', 'lattice-audit', 'SKILL.md'),
-      LATTICE_AUDIT_SKILL_MD,
+      docs.auditSkill,
       actions,
       dryRun,
       'Antigravity plugin skill: lattice-audit',
@@ -601,21 +661,45 @@ export function initProject(opts: InitOptions): InitResult {
 
   if (targetSet.has('codex')) {
     const codexTomlPath = path.join(paths.worktreeRoot, '.codex', 'config.toml');
-    const existingToml = fs.existsSync(codexTomlPath) ? fs.readFileSync(codexTomlPath, 'utf8') : '';
-    const tomlBlock = `# lattice:start\n[mcp_servers.lattice]\ncommand = "${bin}"\nargs = ["mcp"]\n# lattice:end`;
-    const mergedToml = upsertMarkedBlock(
-      existingToml,
-      tomlBlock,
-      '# lattice:start',
-      '# lattice:end',
-    );
-    writeFileManaged(
-      codexTomlPath,
-      mergedToml,
-      actions,
-      dryRun,
-      'Codex MCP config (.codex/config.toml)',
-    );
+    if (withMcp) {
+      const existingToml = fs.existsSync(codexTomlPath)
+        ? fs.readFileSync(codexTomlPath, 'utf8')
+        : '';
+      const tomlBlock = `# lattice:start\n[mcp_servers.lattice]\ncommand = "${bin}"\nargs = ["mcp"]\n# lattice:end`;
+      const mergedToml = upsertMarkedBlock(
+        existingToml,
+        tomlBlock,
+        '# lattice:start',
+        '# lattice:end',
+      );
+      writeFileManaged(
+        codexTomlPath,
+        mergedToml,
+        actions,
+        dryRun,
+        'Codex MCP config (.codex/config.toml)',
+      );
+    } else if (fs.existsSync(codexTomlPath)) {
+      const rawToml = fs.readFileSync(codexTomlPath, 'utf8');
+      if (rawToml.includes('# lattice:start')) {
+        const cleaned = removeMarkedBlock(rawToml, '# lattice:start', '# lattice:end');
+        if (cleaned.trim().length === 0) {
+          actions.push({
+            op: 'delete',
+            path: codexTomlPath,
+            detail: 'Remove unused Lattice-only .codex/config.toml',
+          });
+          if (!dryRun) fs.unlinkSync(codexTomlPath);
+        } else {
+          actions.push({
+            op: 'update',
+            path: codexTomlPath,
+            detail: 'Strip Lattice MCP block from .codex/config.toml',
+          });
+          if (!dryRun) fs.writeFileSync(codexTomlPath, cleaned, 'utf8');
+        }
+      }
+    }
 
     const codexHooksPath = path.join(paths.worktreeRoot, '.codex', 'hooks.json');
     const mergedCodexHooks = mergeCodexHooks(readJsonObj(codexHooksPath), bin);
@@ -630,14 +714,18 @@ export function initProject(opts: InitOptions): InitResult {
 
   if (targetSet.has('cursor')) {
     const cursorMcpPath = path.join(paths.worktreeRoot, '.cursor', 'mcp.json');
-    const mergedCursorMcp = mergeMcpJson(readJsonObj(cursorMcpPath), bin, 'mcpServers');
-    writeFileManaged(
-      cursorMcpPath,
-      JSON.stringify(mergedCursorMcp, null, 2) + '\n',
-      actions,
-      dryRun,
-      'Cursor MCP config',
-    );
+    if (withMcp) {
+      const mergedCursorMcp = mergeMcpJson(readJsonObj(cursorMcpPath), bin, 'mcpServers');
+      writeFileManaged(
+        cursorMcpPath,
+        JSON.stringify(mergedCursorMcp, null, 2) + '\n',
+        actions,
+        dryRun,
+        'Cursor MCP config (--with-mcp)',
+      );
+    } else {
+      stripStaleMcpEntry(cursorMcpPath, 'mcpServers', '.cursor/mcp.json');
+    }
 
     const cursorHooksPath = path.join(paths.worktreeRoot, '.cursor', 'hooks.json');
     const mergedCursorHooks = mergeCursorHooks(readJsonObj(cursorHooksPath), bin);
@@ -652,54 +740,64 @@ export function initProject(opts: InitOptions): InitResult {
 
   if (targetSet.has('opencode')) {
     const ocPath = path.join(paths.worktreeRoot, 'opencode.json');
-    const mergedOc = mergeOpenCodeJson(readJsonObj(ocPath), bin);
-    writeFileManaged(
-      ocPath,
-      JSON.stringify(mergedOc, null, 2) + '\n',
-      actions,
-      dryRun,
-      'OpenCode MCP config',
-    );
+    if (withMcp) {
+      const mergedOc = mergeOpenCodeJson(readJsonObj(ocPath), bin);
+      writeFileManaged(
+        ocPath,
+        JSON.stringify(mergedOc, null, 2) + '\n',
+        actions,
+        dryRun,
+        'OpenCode MCP config (--with-mcp)',
+      );
+    } else {
+      stripStaleMcpEntry(ocPath, 'mcp', 'opencode.json');
+    }
   }
 
   if (targetSet.has('pi')) {
     writeFileManaged(
       path.join(paths.worktreeRoot, '.pi', 'extensions', 'lattice.ts'),
-      renderPiExtension(bin),
+      renderPiExtension(bin, { withMcp }),
       actions,
       dryRun,
-      'Pi native extension (hooks + TUI commands)',
+      withMcp
+        ? 'Pi native extension (hooks + native tools + TUI commands)'
+        : 'Pi native extension (hooks + TUI commands, zero-MCP)',
     );
     writeFileManaged(
       path.join(paths.worktreeRoot, '.pi', 'skills', 'lattice-spec', 'SKILL.md'),
-      LATTICE_SPEC_SKILL_MD,
+      docs.specSkill,
       actions,
       dryRun,
       'Pi skill: lattice-spec',
     );
     writeFileManaged(
       path.join(paths.worktreeRoot, '.pi', 'skills', 'lattice-dev', 'SKILL.md'),
-      LATTICE_DEV_SKILL_MD,
+      docs.devSkill,
       actions,
       dryRun,
       'Pi skill: lattice-dev',
     );
     writeFileManaged(
       path.join(paths.worktreeRoot, '.pi', 'skills', 'lattice-audit', 'SKILL.md'),
-      LATTICE_AUDIT_SKILL_MD,
+      docs.auditSkill,
       actions,
       dryRun,
       'Pi skill: lattice-audit',
     );
     const piMcpPath = path.join(paths.worktreeRoot, '.pi', 'mcp.json');
-    const mergedPiMcp = mergeMcpJson(readJsonObj(piMcpPath), bin, 'mcpServers');
-    writeFileManaged(
-      piMcpPath,
-      JSON.stringify(mergedPiMcp, null, 2) + '\n',
-      actions,
-      dryRun,
-      'Pi MCP config (.pi/mcp.json)',
-    );
+    if (withMcp) {
+      const mergedPiMcp = mergeMcpJson(readJsonObj(piMcpPath), bin, 'mcpServers');
+      writeFileManaged(
+        piMcpPath,
+        JSON.stringify(mergedPiMcp, null, 2) + '\n',
+        actions,
+        dryRun,
+        'Pi MCP config (.pi/mcp.json)',
+      );
+    } else {
+      stripStaleMcpEntry(piMcpPath, 'mcpServers', '.pi/mcp.json');
+    }
   }
 
   // 4. Optional native Git pre-commit safety net (covers Antigravity / clients without PreToolUse hooks)

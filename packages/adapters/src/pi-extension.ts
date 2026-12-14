@@ -8,10 +8,11 @@
  * - Native `pi.appendEntry` checkpoints & re-injection after `session_before_compact` / `session_before_tree` / `session_switch`
  * - Closed-pipe, timeout-bounded `spawnSync` so Pi never hangs on shutdown (preventing Trellis #662)
  */
-export function renderPiExtension(commandBin: string): string {
+export function renderPiExtension(commandBin: string, opts: { withMcp?: boolean } = {}): string {
   const parts = commandBin.trim().split(/\s+/).filter(Boolean);
   const execCmd = JSON.stringify(parts[0] ?? 'lattice');
   const execPrefixArgs = JSON.stringify(parts.slice(1));
+  const registerTools = Boolean(opts.withMcp);
 
   return `// Managed by Lattice (safe to re-run \`lt upgrade --pi\`).
 // Zero external npm dependencies; loaded natively by Pi (\`jiti\`).
@@ -245,8 +246,9 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
     injectedThisSession = false;
   });
 
-  // 6. Native Pi tools (work even in vanilla Pi without pi-mcp-adapter!)
-  if (typeof pi.registerTool === 'function') {
+  // 6. Optional native Pi tools (only enabled when initialized with --with-mcp;
+  //    default zero-MCP mode keeps 0 always-on tool schemas in Pi's prompt)
+  if (${registerTools} && typeof pi.registerTool === 'function') {
     pi.registerTool({
       name: 'lattice_memory',
       label: 'Lattice Memory',

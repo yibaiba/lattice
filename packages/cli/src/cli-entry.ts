@@ -158,7 +158,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           return Object.getPrototypeOf(helper).formatHelp.call(helper, cmd, helper);
         }
         return [
-          'Lattice (v0.1.0) — Zero-bloat AI coding harness (7-Client Hooks + 11 MCP Tools + 3 Skills)',
+          'Lattice (v0.1.0) — Zero-bloat AI coding harness (7-Client Hooks + 3 Progressive Skills + opt-in MCP)',
           '',
           'Usage: lt [options] <command>   (alias: lattice)',
           'Global Options:  --cwd <dir>   --json   -V, --version   -h, --help',
@@ -213,14 +213,20 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--codex', 'Configure Codex CLI')
     .option('--cursor', 'Configure Cursor')
     .option('--opencode', 'Configure OpenCode')
-    .option('--pi', 'Configure Pi coding agent (.pi/extensions, skills, mcp)')
+    .option('--pi', 'Configure Pi coding agent (.pi/extensions, skills)')
     .option('--all', 'Configure all supported clients')
+    .option(
+      '--with-mcp',
+      'Opt in to 11-tool MCP configs & Pi native tools (default: zero-MCP progressive CLI + Hooks + Skills)',
+      false,
+    )
     .option(
       '--pack <name...>',
       'Apply team rule packs (e.g. ts-esm-strict, nestjs-layered, python-pytest)',
     )
     .action((opts) => {
       const targets = collectTargets(opts, globalCwd());
+      const withMcp = Boolean(opts.withMcp);
       const res = initProject({
         cwd: globalCwd(),
         targets,
@@ -232,6 +238,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
         modelFamily: opts.model as ModelFamily | undefined,
         commandBin: opts.bin as string | undefined,
         packs: opts.pack as string[] | undefined,
+        withMcp,
       });
       let packHint = '';
       if (opts.auto && (!opts.pack || (opts.pack as string[]).length === 0)) {
@@ -250,7 +257,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
       printOut(
         res,
         globalJson(),
-        `${res.dryRun ? '[DRY RUN] ' : ''}Initialized Lattice at ${res.repoRoot} (clients: ${targets.join(', ')}; ${res.actions.length} actions, ${res.indexedFiles} files indexed)\n` +
+        `${res.dryRun ? '[DRY RUN] ' : ''}Initialized Lattice at ${res.repoRoot} (clients: ${targets.join(', ')}; mode: ${withMcp ? 'CLI + Hooks + MCP' : 'zero-MCP progressive CLI + Hooks'}; ${res.actions.length} actions, ${res.indexedFiles} files indexed)\n` +
           res.actions
             .map((a) => `  ${a.op.toUpperCase().padEnd(6)} ${a.detail}: ${a.path}`)
             .join('\n') +
@@ -270,11 +277,17 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--opencode', 'OpenCode')
     .option('--pi', 'Pi coding agent')
     .option('--all', 'All clients')
+    .option(
+      '--with-mcp',
+      'Keep/install optional 11-tool MCP configs (default: strip stale MCP entries for zero-MCP progressive mode)',
+      false,
+    )
     .action((opts) => {
       const res = upgradeProject({
         cwd: globalCwd(),
         targets: collectTargets(opts, globalCwd()),
         dryRun: Boolean(opts.dryRun),
+        withMcp: Boolean(opts.withMcp),
       });
       printOut(
         res,

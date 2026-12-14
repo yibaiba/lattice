@@ -10,28 +10,28 @@
 
 Most legacy AI coding harnesses (like Trellis) suffer from template sprawl, hundreds of markdown files polluting Git, slow multi-second hooks, blind context dumping, and zero defense against models that write `// ... existing code`, `.skip()` tests, or hallucinated imports.
 
-| Dimension                          | Legacy Harnesses (e.g. Trellis)                         | **Lattice**                                                                                             |
-| :--------------------------------- | :------------------------------------------------------ | :------------------------------------------------------------------------------------------------------ |
-| **Git Footprint**                  | Dozens of prompts, commands, `index.md` merge conflicts | **3 tracked concepts**: `.lattice/{lattice.yaml, specs/, stream.jsonl}` (`merge=union`, zero conflicts) |
-| **Runtime & Storage**              | Python / native SQLite compilation issues               | **Pure TypeScript (Node ≥ 22.13)** + built-in `node:sqlite` WAL & FTS5                                  |
-| **Tool & Skill Surface**           | 10+ slash commands & bloated tool schemas               | **11 orthogonal MCP tools + 3 Skills** (`lattice-spec`, `lattice-dev`, `lattice-audit`)                 |
-| **Anti-Laziness & Anti-Fake-Test** | Prompt reminders easily ignored by LLMs                 | **Deterministic Pre/Post Hooks + Isolated Diff Mutation Probe** (`lt gate --mutate`)                    |
-| **Multi-Client Sync**              | Siloed per IDE / CLI                                    | **7 native clients sharing one memory & task stream**                                                   |
-| **Hook Latency**                   | Multi-second scripts                                    | **Single-file esbuild fast-path** (`~13ms` engine, `~25ms` JS overhead)                                 |
+| Dimension                          | Legacy Harnesses (e.g. Trellis)                         | **Lattice**                                                                                                      |
+| :--------------------------------- | :------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------- |
+| **Git Footprint**                  | Dozens of prompts, commands, `index.md` merge conflicts | **3 tracked concepts**: `.lattice/{lattice.yaml, specs/, stream.jsonl}` (`merge=union`, zero conflicts)          |
+| **Runtime & Storage**              | Python / native SQLite compilation issues               | **Pure TypeScript (Node ≥ 22.13)** + built-in `node:sqlite` WAL & FTS5                                           |
+| **Tool & Skill Surface**           | 10+ slash commands & bloated tool schemas               | **Zero-MCP progressive default (~180 always-on tokens: Hooks + 3 Skills + CLI)**; opt-in `--with-mcp` (11 tools) |
+| **Anti-Laziness & Anti-Fake-Test** | Prompt reminders easily ignored by LLMs                 | **Deterministic Pre/Post Hooks + Isolated Diff Mutation Probe** (`lt gate --mutate`)                             |
+| **Multi-Client Sync**              | Siloed per IDE / CLI                                    | **7 native clients sharing one memory & task stream**                                                            |
+| **Hook Latency**                   | Multi-second scripts                                    | **Single-file esbuild fast-path** (`~13ms` engine, `~25ms` JS overhead)                                          |
 
 ---
 
 ## Supported Clients (All Synced via One Shared Brain)
 
-| Client                | Hooks                                                                                                       | MCP / Native Tools                                                            | Skills / Plugin                           |
-| :-------------------- | :---------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------- | :---------------------------------------- |
-| **Claude Code**       | `SessionStart`, `PreToolUse`, `PostToolUse`, `Subagent*`, `PreCompact`, `Stop`                              | `.mcp.json` (11 tools)                                                        | `.claude/skills/lattice-{spec,dev,audit}` |
-| **Antigravity (AGY)** | Strict `protojson` `SessionStart`, `PreToolUse`, `PostToolUse → PreInvocation`, `Stop`                      | Native Plugin `.agents/plugins/lattice/`                                      | Native plugin skills bundle               |
-| **Gemini CLI**        | `SessionStart` (`startup/resume/clear`), `BeforeTool`, `AfterTool`, **`PreCompress`**, `AfterAgent`         | `.gemini/settings.json`                                                       | `.agents/skills/lattice-{spec,dev,audit}` |
-| **Codex CLI**         | `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`                                                         | `.codex/config.toml`                                                          | `.agents/skills/lattice-{spec,dev,audit}` |
-| **Pi Coding Agent**   | Native `.pi/extensions/lattice.ts` (`tool_call`, `tool_result`, `session_before_compact/tree`, `agent_end`) | Native `pi.registerTool` (`lattice_memory/ground/gate/spec`) + `.pi/mcp.json` | `.pi/skills/` + `/lattice-*` TUI commands |
-| **Cursor**            | `beforeShellExecution`, `afterFileEdit`, `stop`                                                             | `.cursor/mcp.json`                                                            | `.agents/skills/lattice-{spec,dev,audit}` |
-| **OpenCode**          | Git `pre-commit` safety net + CLI                                                                           | `opencode.json`                                                               | `.agents/skills/lattice-{spec,dev,audit}` |
+| Client                | Hooks                                                                                                       | Opt-in MCP (`--with-mcp`)                          | Skills / Plugin                           |
+| :-------------------- | :---------------------------------------------------------------------------------------------------------- | :------------------------------------------------- | :---------------------------------------- |
+| **Claude Code**       | `SessionStart`, `PreToolUse`, `PostToolUse`, `Subagent*`, `PreCompact`, `Stop`                              | `.mcp.json` (11 tools, opt-in)                     | `.claude/skills/lattice-{spec,dev,audit}` |
+| **Antigravity (AGY)** | Strict `protojson` `SessionStart`, `PreToolUse`, `PostToolUse → PreInvocation`, `Stop`                      | `.agents/plugins/lattice/mcp_config.json` (opt-in) | Native `.agents/plugins/lattice/` bundle  |
+| **Gemini CLI**        | `SessionStart` (`startup/resume/clear`), `BeforeTool`, `AfterTool`, **`PreCompress`**, `AfterAgent`         | `.gemini/settings.json` `mcpServers` (opt-in)      | `.agents/skills/lattice-{spec,dev,audit}` |
+| **Codex CLI**         | `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`                                                         | `.codex/config.toml` (opt-in)                      | `.agents/skills/lattice-{spec,dev,audit}` |
+| **Pi Coding Agent**   | Native `.pi/extensions/lattice.ts` (`tool_call`, `tool_result`, `session_before_compact/tree`, `agent_end`) | Native `pi.registerTool` + `.pi/mcp.json` (opt-in) | `.pi/skills/` + `/lattice-*` TUI commands |
+| **Cursor**            | `beforeShellExecution`, `afterFileEdit`, `stop`                                                             | `.cursor/mcp.json` (opt-in)                        | `.agents/skills/lattice-{spec,dev,audit}` |
+| **OpenCode**          | Git `pre-commit` safety net + CLI                                                                           | `opencode.json` (opt-in)                           | `.agents/skills/lattice-{spec,dev,audit}` |
 
 ---
 
@@ -82,9 +82,9 @@ pnpm link:global   # registers `lattice` and `lt` globally
 ```bash
 cd /path/to/your-repo
 lt init --auto --dry-run                             # preview planned changes first
-lt init --auto --git-hooks --pack ts-esm-strict      # auto-detect installed clients + apply rule pack
-# Or wire all 7 clients explicitly:
-lt init --auto --all --git-hooks --pack nestjs-layered -u your-name
+lt init --auto --git-hooks --pack ts-esm-strict      # zero-MCP progressive default (~180 always-on tokens)
+# Need 11-tool MCP server configs for restricted/non-shell clients? Add --with-mcp:
+lt init --auto --with-mcp --all --git-hooks --pack nestjs-layered -u your-name
 lt doctor
 ```
 
