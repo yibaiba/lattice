@@ -9,7 +9,11 @@ import {
 } from '../util/index.js';
 
 export const HARNESS_SCAFFOLD_DIR_RE =
-  /^(?:\.lattice|\.pi|\.claude|\.agents|\.codex|\.cursor|\.gemini)\//;
+  /^(?:\.lattice|\.pi|\.claude|\.agents|\.codex|\.cursor|\.gemini)(?:\/|$)/;
+
+export function isHarnessScaffoldPath(relPath: string): boolean {
+  return HARNESS_SCAFFOLD_DIR_RE.test(normalizeRelPath(relPath));
+}
 
 const HIGH_CONFIDENCE_API_TOKEN_RE_SRC =
   '\\b(?:sk-ant-[A-Za-z0-9_-]{24,}|sk-[A-Za-z0-9_-]{24,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{35})\\b';

@@ -317,6 +317,14 @@ export function detectRepoProfile(repoRoot: string): DetectedRepoProfile {
         if (fs.existsSync(path.join(subDir, 'Gemfile'))) subEcoSet.add('ruby');
         if (fs.existsSync(path.join(subDir, 'pubspec.yaml'))) subEcoSet.add('dart');
         if (fs.existsSync(path.join(subDir, 'Package.swift'))) subEcoSet.add('swift');
+        try {
+          const subFiles = fs.readdirSync(subDir);
+          if (subFiles.some((f) => f.endsWith('.csproj') || f.endsWith('.sln'))) {
+            subEcoSet.add('dotnet');
+          }
+        } catch {
+          // ignore
+        }
       }
     } catch {
       // ignore

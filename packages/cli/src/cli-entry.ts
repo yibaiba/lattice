@@ -1603,6 +1603,9 @@ export async function runMainCli(argv: string[]): Promise<void> {
     });
 
   const formatBlastHuman = (rep: ReturnType<typeof computeBlastRadius>): string => {
+    if (!rep.exists) {
+      return `Target not found: ${rep.targetRef} (provide a repo file, file#symbol, or living spec domain)`;
+    }
     const lines: string[] = [
       `Blast Radius for ${rep.targetFile}${rep.targetSymbol ? `#${rep.targetSymbol}` : ''} (depth=${rep.depth}, impacted=${rep.impactedFiles.length})`,
     ];
@@ -1640,6 +1643,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           depth: Number.parseInt(opts.depth as string, 10),
         });
         printOut(rep, globalJson(), formatBlastHuman(rep));
+        if (!rep.exists) process.exitCode = 1;
       } finally {
         db.close();
       }
@@ -2308,6 +2312,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           depth: Number.parseInt(opts.depth as string, 10),
         });
         printOut(rep, globalJson(), formatBlastHuman(rep));
+        if (!rep.exists) process.exitCode = 1;
       } finally {
         db.close();
       }

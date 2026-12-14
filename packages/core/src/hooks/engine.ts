@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { LatticeConfig, LocalIdentity, TaskRecord } from '../schema/index.js';
@@ -29,8 +28,10 @@ import {
   normalizeErrorFingerprint,
   normalizeRelPath,
   nowIso,
+  resolvePathWithinRepo,
   runGit,
   shortHash,
+  truncateUtf8Bytes,
   type RepoPaths,
 } from '../util/index.js';
 import { getNextStep, heartbeatTask, resolveActiveTask } from '../workflow/index.js';
@@ -114,30 +115,12 @@ const DANGEROUS_SHELL_PATTERNS: Array<{ re: RegExp; ruleId: string; reason: stri
 ];
 
 function capTextBytes(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  return Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8') + '\n...[capped]';
+  return truncateUtf8Bytes(text, maxBytes, '\n...[capped]');
 }
 
 function toRepoRelative(repoRoot: string, rawFile?: string): string | undefined {
   if (!rawFile) return undefined;
-  let resolved = path.isAbsolute(rawFile) ? rawFile : path.resolve(repoRoot, rawFile);
-  if (path.isAbsolute(rawFile)) {
-    try {
-      if (fs.existsSync(resolved)) {
-        resolved = fs.realpathSync(resolved);
-      } else {
-        const dir = path.dirname(resolved);
-        if (fs.existsSync(dir)) {
-          resolved = path.join(fs.realpathSync(dir), path.basename(resolved));
-        }
-      }
-    } catch {
-      // Keep original resolved path
-    }
-  }
-  const rel = path.relative(repoRoot, resolved);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) return normalizeRelPath(rawFile);
-  return normalizeRelPath(rel);
+  return resolvePathWithinRepo(repoRoot, rawFile).relPath;
 }
 
 function getCounter(db: DatabaseSync, key: string): { count: number; text: string } {
@@ -441,7 +424,28 @@ function handlePreTool(
 
   // Write / Edit real-time guardrails
   if (WRITE_TOOL_RE.test(tool) || input.filePath) {
-    const relPath = toRepoRelative(paths.worktreeRoot, input.filePath);
+    if (!input.filePath) {
+      return { decision: 'allow', latencyMs: performance.now() - t0 };
+    }
+    const resolvedPath = resolvePathWithinRepo(paths.worktreeRoot, input.filePath);
+    if (resolvedPath.escapedViaSymlink) {
+      recordAimdStrike(db, {
+        taskId: task?.id,
+        sessionId: input.sessionId,
+        weight: 1,
+        reason: 'symlink-repo-escape',
+      });
+      return applyBypassIfNeeded(
+        {
+          decision: 'deny',
+          ruleId: 'symlink-repo-escape',
+          reason: `Blocked editing '${input.filePath}' because it resolves via symlink outside repository root (${resolvedPath.realPath}).`,
+          latencyMs: performance.now() - t0,
+        },
+        true,
+      );
+    }
+    const relPath = resolvedPath.relPath;
     if (!relPath) {
       return { decision: 'allow', latencyMs: performance.now() - t0 };
     }
@@ -650,7 +654,10 @@ function handlePostTool(
 
   // Post-Edit: <5ms sub-second anti-hallucination import probe + incremental symbol refresh
   if (WRITE_TOOL_RE.test(tool) || input.filePath) {
-    const relPath = toRepoRelative(paths.worktreeRoot, input.filePath);
+    const resolvedPost = input.filePath
+      ? resolvePathWithinRepo(paths.worktreeRoot, input.filePath)
+      : null;
+    const relPath = resolvedPost?.withinRepo ? resolvedPost.relPath : undefined;
     if (relPath) {
       const importIssues = probeFileImports(paths.worktreeRoot, relPath);
       if (importIssues.length > 0) {

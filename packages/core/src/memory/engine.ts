@@ -1297,7 +1297,20 @@ export function runLlmAutoDream(
     };
   }
 
-  const parsed = LlmDreamOutputSchema.safeParse(JSON.parse(body.slice(start, end + 1)));
+  let rawParsedJson: unknown;
+  try {
+    rawParsedJson = JSON.parse(body.slice(start, end + 1));
+  } catch (err) {
+    return {
+      compact: compactMemory(db, paths, config),
+      factsUpserted: 0,
+      lessonsSynthesized: 0,
+      sessionsDeprecated: 0,
+      skippedReason: `dreamCommand emitted malformed JSON (${err instanceof Error ? err.message : String(err)}); fell back to zero-token compactMemory.`,
+    };
+  }
+
+  const parsed = LlmDreamOutputSchema.safeParse(rawParsedJson);
   if (!parsed.success) {
     return {
       compact: compactMemory(db, paths, config),

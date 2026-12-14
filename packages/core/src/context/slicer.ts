@@ -1,6 +1,10 @@
 import fs from 'node:fs';
-import path from 'node:path';
-import { normalizeRelPath, sha256 } from '../util/index.js';
+import {
+  normalizeRelPath,
+  resolvePathWithinRepo,
+  sha256,
+  truncateUtf8Bytes,
+} from '../util/index.js';
 
 export interface SliceResult {
   ref: string;
@@ -51,8 +55,8 @@ export function sliceReference(repoRoot: string, ref: string, maxBytes = 4096): 
   }
 
   const normFile = normalizeRelPath(relFile);
-  const absPath = path.resolve(repoRoot, normFile);
-  if (!absPath.startsWith(path.resolve(repoRoot))) {
+  const resolved = resolvePathWithinRepo(repoRoot, relFile);
+  if (!resolved.withinRepo) {
     return {
       ref: trimmed,
       file: normFile,
@@ -61,9 +65,12 @@ export function sliceReference(repoRoot: string, ref: string, maxBytes = 4096): 
       content: '',
       contentSha: '',
       truncated: false,
-      error: 'Path escapes repository root',
+      error: resolved.escapedViaSymlink
+        ? `Path escapes repository root via symlink: ${normFile}`
+        : 'Path escapes repository root',
     };
   }
+  const absPath = resolved.realPath;
   if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
     return {
       ref: trimmed,
@@ -186,8 +193,7 @@ export function sliceReference(repoRoot: string, ref: string, maxBytes = 4096): 
 
   let truncated = false;
   if (Buffer.byteLength(extracted, 'utf8') > maxBytes) {
-    extracted =
-      Buffer.from(extracted, 'utf8').subarray(0, maxBytes).toString('utf8') + '\n... [truncated]';
+    extracted = truncateUtf8Bytes(extracted, maxBytes, '\n... [truncated]');
     truncated = true;
   }
 

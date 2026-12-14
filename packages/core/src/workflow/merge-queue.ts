@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { isHarnessScaffoldPath } from '../gates/boundary.js';
 import { runDeterministicGate } from '../gates/runner.js';
 import type { GateReport, LatticeConfig, TaskRecord } from '../schema/index.js';
 import { getTaskById, listAllTasks } from '../store/index.js';
@@ -117,10 +118,10 @@ export function runMergeQueue(
   const cleanup = opts.cleanup ?? true;
   const targetBranch = opts.targetBranch ?? getCurrentBranch(paths.mainRepoRoot);
 
-  // Protect main working tree from uncommitted user code changes (ignore .lattice/ state files)
+  // Protect main working tree from uncommitted user code changes (ignore Lattice & client harness dirs)
   if (!opts.dryRun) {
     const mainClean = isWorkingTreeClean(paths.mainRepoRoot);
-    const nonLatticeDirty = mainClean.dirtyFiles.filter((f) => !f.startsWith('.lattice/'));
+    const nonLatticeDirty = mainClean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
     if (nonLatticeDirty.length > 0) {
       throw new Error(
         `Main working tree has uncommitted code changes (${nonLatticeDirty.slice(0, 5).join(', ')}). Commit or stash before running merge queue.`,
@@ -215,7 +216,7 @@ export function runMergeQueue(
     // Step 1: Rebase inside the isolated worktree (if present) so we test post-rebase integration
     if (hasLiveWorktree && task.worktreePath) {
       const wtClean = isWorkingTreeClean(task.worktreePath);
-      const wtDirty = wtClean.dirtyFiles.filter((f) => !f.startsWith('.lattice/'));
+      const wtDirty = wtClean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
       if (wtDirty.length > 0) {
         failedIds.add(task.id);
         items.push({
@@ -417,7 +418,7 @@ export async function runMergeQueueAsync(
 
   if (!opts.dryRun) {
     const mainClean = isWorkingTreeClean(paths.mainRepoRoot);
-    const nonLatticeDirty = mainClean.dirtyFiles.filter((f) => !f.startsWith('.lattice/'));
+    const nonLatticeDirty = mainClean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
     if (nonLatticeDirty.length > 0) {
       throw new Error(
         `Main working tree has uncommitted code changes (${nonLatticeDirty.slice(0, 5).join(', ')}). Commit or stash before running merge queue.`,
@@ -509,7 +510,7 @@ export async function runMergeQueueAsync(
 
     if (hasLiveWorktree && task.worktreePath) {
       const wtClean = isWorkingTreeClean(task.worktreePath);
-      const wtDirty = wtClean.dirtyFiles.filter((f) => !f.startsWith('.lattice/'));
+      const wtDirty = wtClean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
       if (wtDirty.length > 0) {
         failedIds.add(task.id);
         items.push({

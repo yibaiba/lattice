@@ -3,7 +3,7 @@ import type { LatticeConfig } from '../schema/index.js';
 import { matchVaccines } from '../memory/index.js';
 import { getRoleContextRefs } from '../specs/index.js';
 import { getTaskById } from '../store/index.js';
-import { matchGlobList, type RepoPaths } from '../util/index.js';
+import { matchGlobList, truncateUtf8Bytes, type RepoPaths } from '../util/index.js';
 import { refreshRepoMap } from './repo-map.js';
 import { sliceReference } from './slicer.js';
 
@@ -20,8 +20,7 @@ export interface SurgicalBriefPacket {
 }
 
 function capBytes(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  return Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8') + '\n...[capped]';
+  return truncateUtf8Bytes(text, maxBytes, '\n...[capped]');
 }
 
 /**

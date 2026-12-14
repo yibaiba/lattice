@@ -67,19 +67,30 @@ const EXT_LANG: Record<string, string> = {
   '.dart': 'dart',
 };
 
-function parseTsClauseSymbols(clause: string): string[] {
+function parseTsClauseSymbols(clause: string, isReexport = false): string[] {
   const cleaned = clause.replace(/\btype\s+/g, '').trim();
   if (!cleaned) return ['*'];
-  if (cleaned === '*' || /^\*\s+as\s+/i.test(cleaned)) return ['*'];
+  if (cleaned === '*') return ['*'];
+  const nsMatch = cleaned.match(/^\*\s+as\s+([A-Za-z0-9_$]+)/i);
+  if (nsMatch?.[1]) {
+    return isReexport ? [`* as ${nsMatch[1]}`] : ['*'];
+  }
   const symbols: string[] = [];
   const braceMatch = cleaned.match(/\{([\s\S]*?)\}/);
   if (braceMatch?.[1]) {
     for (const part of braceMatch[1].split(',')) {
       const trimmed = part.trim();
       if (!trimmed) continue;
-      // "foo as bar" -> original exported name is "foo"
-      const orig = trimmed.split(/\s+as\s+/i)[0]?.trim();
-      if (orig) symbols.push(orig);
+      // "foo as bar": imports keep original "foo"; re-exports keep "foo as bar" so Blast Radius maps alias across barrels
+      const pieces = trimmed.split(/\s+as\s+/i);
+      const orig = pieces[0]?.trim();
+      const alias = pieces[1]?.trim();
+      if (!orig) continue;
+      if (isReexport && alias && alias !== orig) {
+        symbols.push(`${orig} as ${alias}`);
+      } else {
+        symbols.push(orig);
+      }
     }
   }
   const beforeBrace = cleaned
@@ -104,7 +115,7 @@ export function extractDetailedImports(content: string, lang: string): Extracted
       if (!specifier) continue;
       results.push({
         specifier,
-        symbols: parseTsClauseSymbols(clause),
+        symbols: parseTsClauseSymbols(clause, kw === 'reexport'),
         kind: kw,
       });
     }

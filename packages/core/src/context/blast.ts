@@ -71,6 +71,14 @@ function parseTargetRef(
   };
 }
 
+function parseEdgeSymbol(raw: string): { source: string; exported: string } {
+  const m = raw.match(/^(.+?)\s+as\s+(.+)$/i);
+  if (m?.[1] && m?.[2]) {
+    return { source: m[1].trim(), exported: m[2].trim() };
+  }
+  return { source: raw, exported: raw };
+}
+
 function buildSuggestedAllowGlobs(files: string[]): string[] {
   if (files.length === 0) return [];
   if (files.length <= 4) return [...new Set(files)].sort();
@@ -96,18 +104,59 @@ export function computeBlastRadius(
   const depth = Math.max(1, Math.min(5, opts.depth ?? 2));
   const { targetFile, targetSymbol } = parseTargetRef(paths.worktreeRoot, targetRef);
   const abs = path.join(paths.worktreeRoot, targetFile);
-  const exists = fs.existsSync(abs) && fs.statSync(abs).isFile();
+  let exists = fs.existsSync(abs) && fs.statSync(abs).isFile();
 
   if (opts.refresh !== false) {
     refreshRepoMap(db, paths.worktreeRoot);
   }
   ensureRepoEdgesPopulated(db, paths.worktreeRoot);
 
-  const visited = new Set<string>([targetFile]);
+  const livingSpecs = checkStaleSpecs(db, paths);
+  let seedFiles: string[] = [];
+  if (exists) {
+    seedFiles = [targetFile];
+  } else if (!targetSymbol) {
+    const matchedSpec = livingSpecs.find(
+      (s) => s.domain.toLowerCase() === targetFile.toLowerCase(),
+    );
+    if (matchedSpec) {
+      exists = true;
+      if (matchedSpec.tracks.length > 0) {
+        const indexed = db
+          .prepare('SELECT rel_path FROM repo_files ORDER BY rel_path ASC')
+          .all() as Array<{ rel_path: string }>;
+        seedFiles = indexed
+          .map((r) => r.rel_path)
+          .filter(
+            (rel) =>
+              matchGlobList(rel, matchedSpec.tracks) &&
+              isLiveIndexedFile(db, paths.worktreeRoot, rel),
+          );
+      }
+    }
+  }
+
+  if (!exists) {
+    return {
+      targetRef,
+      targetFile,
+      targetSymbol,
+      exists: false,
+      depth,
+      impactedFiles: [],
+      impactedSpecs: [],
+      vaccines: [],
+      suggestedAllowGlobs: [],
+      suggestedContextRefs: [],
+    };
+  }
+
+  const visited = new Set<string>(seedFiles);
   const impacted: BlastImpactedFile[] = [];
-  let frontier: Array<{ file: string; filterSymbol: string | null }> = [
-    { file: targetFile, filterSymbol: targetSymbol },
-  ];
+  let frontier: Array<{ file: string; filterSymbol: string | null }> = seedFiles.map((file) => ({
+    file,
+    filterSymbol: targetSymbol,
+  }));
 
   const stmt = db.prepare(
     'SELECT from_file, symbols_json, kind FROM repo_edges WHERE to_file = ? ORDER BY from_file',
@@ -123,12 +172,16 @@ export function computeBlastRadius(
       }>;
       for (const edge of edges) {
         const syms = JSON.parse(edge.symbols_json) as string[];
-        if (
-          node.filterSymbol &&
-          !syms.includes('*') &&
-          !syms.includes(node.filterSymbol) &&
-          !syms.includes('default')
-        ) {
+        const parsedSyms = syms.map(parseEdgeSymbol);
+        const matchedEntries = node.filterSymbol
+          ? parsedSyms.filter(
+              (s) =>
+                s.source === '*' ||
+                s.source === node.filterSymbol ||
+                (edge.kind === 'import' && s.source === 'default'),
+            )
+          : parsedSyms;
+        if (node.filterSymbol && matchedEntries.length === 0) {
           continue;
         }
         if (visited.has(edge.from_file)) continue;
@@ -142,11 +195,25 @@ export function computeBlastRadius(
           importedSymbols: syms,
           isTest: isTestFile(edge.from_file),
         });
-        // Preserve symbol filter across barrel re-exports; broaden once inside a consumer module
-        nextFrontier.push({
-          file: edge.from_file,
-          filterSymbol: edge.kind === 'reexport' ? node.filterSymbol : null,
-        });
+        // Preserve (and alias-translate) symbol filter across barrel re-exports; broaden once inside a consumer module
+        if (edge.kind === 'reexport' && node.filterSymbol) {
+          const propagated = new Set<string>();
+          for (const entry of matchedEntries) {
+            if (entry.source === '*' && entry.exported === '*') {
+              propagated.add(node.filterSymbol);
+            } else {
+              propagated.add(entry.exported);
+            }
+          }
+          for (const nextSym of propagated) {
+            nextFrontier.push({ file: edge.from_file, filterSymbol: nextSym });
+          }
+        } else {
+          nextFrontier.push({
+            file: edge.from_file,
+            filterSymbol: edge.kind === 'reexport' ? node.filterSymbol : null,
+          });
+        }
       }
     }
     frontier = nextFrontier;
@@ -158,14 +225,14 @@ export function computeBlastRadius(
     return a.file.localeCompare(b.file);
   });
 
-  const allRelatedFiles = [targetFile, ...impacted.map((i) => i.file)];
+  const allRelatedFiles = [...seedFiles, ...impacted.map((i) => i.file)];
 
   // Cross-reference Living Specs whose tracks overlap target or impacted callers
-  const livingSpecs = checkStaleSpecs(db, paths);
   const impactedSpecs = livingSpecs
     .filter(
       (spec) =>
-        spec.tracks.length > 0 && allRelatedFiles.some((f) => matchGlobList(f, spec.tracks)),
+        spec.domain.toLowerCase() === targetFile.toLowerCase() ||
+        (spec.tracks.length > 0 && allRelatedFiles.some((f) => matchGlobList(f, spec.tracks))),
     )
     .map((s) => ({ domain: s.domain, relPath: s.relPath, stale: s.stale }));
 
@@ -186,7 +253,9 @@ export function computeBlastRadius(
   const suggestedAllowGlobs = buildSuggestedAllowGlobs(allRelatedFiles);
   const directCallers = impacted.filter((i) => i.hop === 1).slice(0, 5);
   const suggestedContextRefs = [
-    targetSymbol ? `${targetFile}#${targetSymbol}` : targetFile,
+    ...(seedFiles.length === 1
+      ? [targetSymbol ? `${seedFiles[0]}#${targetSymbol}` : seedFiles[0]!]
+      : seedFiles.slice(0, 5)),
     ...directCallers.map((c) => c.file),
   ];
 

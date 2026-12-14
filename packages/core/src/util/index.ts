@@ -8,3 +8,4 @@ export * from './config-io.js';
 export * from './routing.js';
 export * from './resolve.js';
 export * from './file-lock.js';
+export * from './path-safe.js';
