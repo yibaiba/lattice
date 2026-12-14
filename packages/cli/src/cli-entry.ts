@@ -2970,6 +2970,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--concurrency <n>', 'Max concurrent candidate worktrees (defaults to all models)')
     .option('--mutate', 'Include diff mutation kill score in ranking', false)
     .option('--test-cmd <cmd>', 'Test command for mutation scoring')
+    .option('--cmd-override <cmd>', 'Custom command override for candidate workers (testing/CI)')
     .option('--timeout <sec>', 'Per-model timeout seconds', '180')
     .action(async (taskId: string, opts) => {
       const { paths, config, db } = openCtx(globalCwd());
@@ -2980,7 +2981,11 @@ export async function runMainCli(argv: string[]): Promise<void> {
           .filter(Boolean) as RelayTarget[];
         const res = await runModelArenaAsync(db, paths, config, {
           taskId,
-          candidates: models.map((m) => ({ name: m, target: m })),
+          candidates: models.map((m) => ({
+            name: m,
+            target: m,
+            commandOverride: opts.cmdOverride as string | undefined,
+          })),
           concurrency: opts.concurrency
             ? Number.parseInt(opts.concurrency as string, 10)
             : undefined,

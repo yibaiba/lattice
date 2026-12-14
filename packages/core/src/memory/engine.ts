@@ -295,7 +295,13 @@ export function matchVaccines(
   db: DatabaseSync,
   paths: RepoPaths,
   config: LatticeConfig,
-  query: { relPath?: string; errorFingerprint?: string; maxItems?: number; maxBytes?: number },
+  query: {
+    relPath?: string;
+    errorFingerprint?: string;
+    errorText?: string;
+    maxItems?: number;
+    maxBytes?: number;
+  },
   recordHit = true,
 ): LessonRecord[] {
   const rows = db.prepare('SELECT * FROM lessons WHERE superseded_by IS NULL').all() as Array<
@@ -320,14 +326,21 @@ export function matchVaccines(
   const combined = [...repoLessons, ...readGlobalLessons().filter((l) => !seenLessonIds.has(l.id))];
   const scored: Array<{ lesson: LessonRecord; score: number }> = [];
 
+  const lowerErr = query.errorText ? query.errorText.toLowerCase() : '';
+
   for (const l of combined) {
     const fpHit =
       Boolean(query.errorFingerprint) &&
       Boolean(l.errorFingerprint) &&
       l.errorFingerprint === query.errorFingerprint;
+    const triggerNorm = l.trigger.trim().toLowerCase();
+    const triggerHit =
+      Boolean(lowerErr) && triggerNorm.length >= 4 && lowerErr.includes(triggerNorm);
     const pathHit = Boolean(query.relPath) && matchGlobList(query.relPath!, l.pathGlobs);
-    if (!fpHit && !pathHit) continue;
-    const score = computeDecayScore(l.hitCount, l.lastHitAt ?? l.createdAt, fpHit);
+    if (!fpHit && !triggerHit && !pathHit) continue;
+    const score =
+      computeDecayScore(l.hitCount, l.lastHitAt ?? l.createdAt, fpHit) +
+      (triggerHit && !fpHit ? 8 : 0);
     scored.push({ lesson: l, score });
   }
 

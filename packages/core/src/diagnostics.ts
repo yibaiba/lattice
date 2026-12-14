@@ -7,6 +7,7 @@ import type { LatticeConfig } from './schema/index.js';
 import { checkStaleSpecs, computeChangeSpecHash, getChangeFilePath } from './specs/index.js';
 import { ensureSynced, listAllTasks, openStateDb } from './store/index.js';
 import {
+  findUnignoredBuildArtifactPaths,
   getCurrentBranch,
   getHeadSha,
   loadConfig,
@@ -335,39 +336,6 @@ export function getTaskCostSummary(db: DatabaseSync, taskId: string): TaskCostSu
       totalDurationMs: 0,
     };
   }
-}
-
-const COMMON_BUILD_ARTIFACT_DIRS = new Set([
-  'target',
-  'node_modules',
-  '__pycache__',
-  '.venv',
-  'venv',
-  'dist',
-  'build',
-  '.next',
-  '.nuxt',
-  '.svelte-kit',
-  'bin',
-  'obj',
-  '.dart_tool',
-  '.gradle',
-  'coverage',
-]);
-
-export function findUnignoredBuildArtifactPaths(pathsList: string[]): string[] {
-  const hits = new Set<string>();
-  for (const raw of pathsList) {
-    const cleaned = raw.replace(/\\/g, '/').replace(/\/+$/, '');
-    const segs = cleaned.split('/').filter(Boolean);
-    for (const seg of segs) {
-      if (COMMON_BUILD_ARTIFACT_DIRS.has(seg)) {
-        hits.add(cleaned.includes('/') ? cleaned : `${seg}/`);
-        break;
-      }
-    }
-  }
-  return [...hits].sort();
 }
 
 export function auditGitignoreHygiene(paths: RepoPaths): DoctorCheck {

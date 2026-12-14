@@ -6,13 +6,18 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { initProject, scanRepoForRulePack } from '@lattice/adapters';
 import {
   computeNextAction,
+  evaluateHookEvent,
   loadConfig,
+  loadLocalIdentity,
   openStateDb,
   planExecutionWaves,
+  proposeRuleGraduations,
   resolveRepoPaths,
   runMergeQueue,
   runRepoDoctor,
+  saveLesson,
 } from '@lattice/core';
+import { startWarRoomServer } from '@lattice/ui';
 
 const tempDirs: string[] = [];
 const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
@@ -282,8 +287,89 @@ describe('5 Ergonomic Upgrades: gate CLI, --from-blast, task cancel, polyglot sc
       fs.writeFileSync(path.join(repo, '.gitignore'), 'target/\n');
       const checksAfter = runRepoDoctor(db, paths);
       expect(checksAfter.find((c) => c.name === 'gitignore-hygiene')?.ok).toBe(true);
+
+      // Legitimate developer source dirs `src/build/` and `src/target/` MUST NOT trigger false positives!
+      fs.mkdirSync(path.join(repo, 'src', 'build'), { recursive: true });
+      fs.writeFileSync(path.join(repo, 'src', 'build', 'compiler.ts'), 'export const c = 1;\n');
+      fs.mkdirSync(path.join(repo, 'src', 'target'), { recursive: true });
+      fs.writeFileSync(path.join(repo, 'src', 'target', 'model.ts'), 'export const t = 2;\n');
+      expect(runRepoDoctor(db, paths).find((c) => c.name === 'gitignore-hygiene')?.ok).toBe(true);
     } finally {
       db.close();
+    }
+  });
+
+  it('6) formats ZodError cleanly in CLI, matches --trigger vaccines in post_tool, and supports War Room POST /api/CancelTask', async () => {
+    const repo = makeTempDir('lt-ergo-open30-');
+    initGitRepo(repo, { 'src/app.ts': 'export const ok = 1;\n' });
+    initProject({ cwd: repo, targets: ['claude'] });
+
+    // 1. ZodError in CLI formats cleanly as single-line error (no raw JSON array)
+    const badRigor = spawnSync(
+      process.execPath,
+      [BIN_JS, '--cwd', repo, 'gate', 'add', 'bad', 'echo ok', '--for', 'L9'],
+      { cwd: repo, encoding: 'utf8' },
+    );
+    expect(badRigor.status).not.toBe(0);
+    expect(badRigor.stderr).toContain("Invalid 'requiredFor.0'");
+    expect(badRigor.stderr).not.toContain('"invalid_enum_value"');
+
+    // 2. `--trigger` vaccine matches shell errors in post_tool and increments hit_count for graduation
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    const identity = loadLocalIdentity(paths);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      saveLesson(db, paths, config, {
+        actor: identity.actor,
+        trigger: 'Cannot read properties of undefined',
+        rule: 'Always guard nullable objects before dereferencing',
+        fixPattern: 'Use optional chaining ?.',
+        pathGlobs: ['src/**'],
+      });
+      for (let i = 0; i < 3; i += 1) {
+        const dec = evaluateHookEvent(db, paths, config, identity, {
+          event: 'post_tool',
+          client: 'claude',
+          cwd: repo,
+          toolName: 'Bash',
+          command: 'pnpm test',
+          toolOutput: 'TypeError: Cannot read properties of undefined (reading foo)',
+          toolExitCode: 1,
+        });
+        expect(dec.additionalContext).toContain('Use optional chaining ?.');
+      }
+      const grads = proposeRuleGraduations(db, config, { minHits: 3 });
+      expect(grads.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      db.close();
+    }
+
+    // 3. War Room POST /api/CancelTask cancels a task cleanly
+    const t = runCliJson<{ id: string }>(repo, [
+      'task',
+      'create',
+      'UI cancel target',
+      '--rigor',
+      'L1',
+    ]);
+    const handle = await startWarRoomServer({ cwd: repo, port: 0 });
+    try {
+      const badOriginGet = await fetch(`${handle.url}/api/GetSnapshot`, {
+        headers: { Origin: 'https://evil.example.com' },
+      });
+      expect(badOriginGet.status).toBe(403);
+
+      const res = await fetch(`${handle.url}/api/CancelTask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskId: t.json.id, reason: 'cancelled from UI test' }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { task: { status: string } };
+      expect(body.task.status).toBe('cancelled');
+    } finally {
+      await handle.close();
     }
   });
 });

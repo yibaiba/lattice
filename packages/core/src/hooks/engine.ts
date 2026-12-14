@@ -769,8 +769,12 @@ function handlePostTool(
       const nextCount = prev.text === fp ? prev.count + 1 : 1;
       setCounter(db, streakKey, nextCount, fp);
 
-      // Surface matching vaccines for this exact error fingerprint
-      const vaccines = matchVaccines(db, paths, config, { errorFingerprint: fp, maxItems: 2 });
+      // Surface matching vaccines for this exact error fingerprint or trigger text
+      const vaccines = matchVaccines(db, paths, config, {
+        errorFingerprint: fp,
+        errorText: out,
+        maxItems: 2,
+      });
       for (const v of vaccines) {
         notices.push(`[Error Vaccine ${fp}] ${v.rule}${v.fixPattern ? ` -> ${v.fixPattern}` : ''}`);
       }

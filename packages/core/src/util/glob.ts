@@ -67,3 +67,60 @@ export function globsMightOverlap(a: string[], b: string[]): boolean {
   }
   return false;
 }
+
+const ALWAYS_BUILD_ARTIFACT_DIRS = new Set([
+  'node_modules',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.next',
+  '.nuxt',
+  '.svelte-kit',
+  '.dart_tool',
+  '.gradle',
+  'coverage',
+]);
+
+const ROOT_OR_WORKSPACE_ARTIFACT_DIRS = new Set(['target', 'dist', 'build', 'bin', 'obj']);
+const WORKSPACE_PARENT_DIRS = new Set([
+  'apps',
+  'packages',
+  'services',
+  'libs',
+  'crates',
+  'modules',
+]);
+
+/**
+ * Identifies untracked/dirty generated build/cache directories while avoiding false positives
+ * on legitimate developer source subdirectories like `src/build/` or `src/target/`.
+ */
+export function findUnignoredBuildArtifactPaths(pathsList: string[]): string[] {
+  const hits = new Set<string>();
+  for (const raw of pathsList) {
+    const cleaned = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+    const segs = cleaned.split('/').filter(Boolean);
+    if (segs.length === 0) continue;
+
+    let matched = false;
+    for (let i = 0; i < segs.length; i += 1) {
+      if (ALWAYS_BUILD_ARTIFACT_DIRS.has(segs[i]!)) {
+        hits.add(`${segs.slice(0, i + 1).join('/')}/`);
+        matched = true;
+        break;
+      }
+    }
+    if (matched) continue;
+
+    if (ROOT_OR_WORKSPACE_ARTIFACT_DIRS.has(segs[0]!)) {
+      hits.add(`${segs[0]}/`);
+    } else if (
+      segs.length >= 3 &&
+      WORKSPACE_PARENT_DIRS.has(segs[0]!) &&
+      ROOT_OR_WORKSPACE_ARTIFACT_DIRS.has(segs[2]!)
+    ) {
+      hits.add(`${segs.slice(0, 3).join('/')}/`);
+    }
+  }
+  return [...hits].sort();
+}

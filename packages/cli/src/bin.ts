@@ -79,7 +79,24 @@ if (hookIdx >= 0 && hookSubArgs[0] && hookSubArgs[0] !== 'test' && !isHookHelp) 
       await runMainCli(process.argv);
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    let message = err instanceof Error ? err.message : String(err);
+    if (
+      err &&
+      typeof err === 'object' &&
+      (err as { name?: string }).name === 'ZodError' &&
+      Array.isArray((err as { issues?: unknown[] }).issues)
+    ) {
+      const issues = (err as { issues: Array<{ path?: Array<string | number>; message?: string }> })
+        .issues;
+      message = issues
+        .map((iss) => {
+          const field = Array.isArray(iss.path) && iss.path.length > 0 ? iss.path.join('.') : '';
+          return field
+            ? `Invalid '${field}': ${iss.message ?? 'invalid value'}`
+            : (iss.message ?? 'invalid value');
+        })
+        .join('; ');
+    }
     const wantsJson = process.argv.includes('--json');
     if (wantsJson) {
       process.stderr.write(JSON.stringify({ error: message }) + '\n');

@@ -6,6 +6,7 @@ import {
   archiveTask,
   buildTaskExplainBrief,
   buildTaskReplay,
+  cancelTask,
   computeExecutionWaves,
   computeNextAction,
   detectInstalledHeadlessClients,
@@ -326,9 +327,12 @@ export async function startWarRoomServer(opts: {
       const url = new URL(req.url ?? '/', `http://${host}`);
       const repoParam = url.searchParams.get('repo') || defaultCwd;
 
-      // Reject cross-site POST attempts from non-loopback origins
-      if (req.method === 'POST' && !isAllowedLoopbackOrigin(req.headers.origin, host)) {
-        sendJson(res, 403, { error: 'Forbidden cross-origin mutation request' });
+      // Reject cross-site API or mutation requests from non-loopback origins
+      if (
+        (req.method === 'POST' || url.pathname.startsWith('/api/')) &&
+        !isAllowedLoopbackOrigin(req.headers.origin, host)
+      ) {
+        sendJson(res, 403, { error: 'Forbidden cross-origin API request' });
         return;
       }
 
@@ -710,6 +714,29 @@ export async function startWarRoomServer(opts: {
             role: 'admin',
             reason: typeof body.reason === 'string' ? body.reason : 'Released via War Room UI',
             force: true,
+          });
+          sendJson(res, 200, { task });
+        } finally {
+          db.close();
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/CancelTask') {
+        const body = await readJsonBody(req);
+        const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
+        const paths = resolveAllowedRepoPaths(targetRepo, defaultCwd);
+        const config = loadConfig(paths);
+        const identity = loadLocalIdentity(paths);
+        const db = openStateDb(paths.stateDbPath);
+        try {
+          if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
+          const task = cancelTask(db, paths, config, {
+            taskId: String(body.taskId ?? ''),
+            actor: identity.actor,
+            role: 'admin',
+            reason: typeof body.reason === 'string' ? body.reason : 'Cancelled via War Room UI',
+            force: Boolean(body.force),
           });
           sendJson(res, 200, { task });
         } finally {

@@ -6,6 +6,7 @@ import { runDeterministicGate } from '../gates/runner.js';
 import type { GateReport, LatticeConfig, TaskRecord } from '../schema/index.js';
 import { getTaskById, listAllTasks } from '../store/index.js';
 import {
+  findUnignoredBuildArtifactPaths,
   getCurrentBranch,
   getHeadSha,
   isWorkingTreeClean,
@@ -123,11 +124,7 @@ export function runMergeQueue(
     const mainClean = isWorkingTreeClean(paths.mainRepoRoot);
     const nonLatticeDirty = mainClean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
     if (nonLatticeDirty.length > 0) {
-      const artifactDirs = nonLatticeDirty.filter((f) =>
-        /(?:^|\/)(?:target|node_modules|__pycache__|\.venv|venv|dist|build|\.next|\.nuxt|\.svelte-kit|bin|obj|\.dart_tool|\.gradle|coverage)(?:\/|$)/.test(
-          f,
-        ),
-      );
+      const artifactDirs = findUnignoredBuildArtifactPaths(nonLatticeDirty);
       const artifactHint =
         artifactDirs.length > 0
           ? ` (hint: add generated build/cache paths like '${artifactDirs.slice(0, 3).join("', '")}' to .gitignore)`
