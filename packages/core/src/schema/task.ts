@@ -27,6 +27,7 @@ export const TaskStatusSchema = z.enum([
   'done',
   'merged',
   'archived',
+  'cancelled',
 ]);
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 

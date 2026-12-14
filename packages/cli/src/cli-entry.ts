@@ -28,6 +28,7 @@ import {
   buildSurgicalBrief,
   buildTaskExplainBrief,
   buildTaskReplay,
+  cancelTask,
   checkStaleSpecs,
   claimTask,
   cleanManagedWorktree,
@@ -45,6 +46,7 @@ import {
   ensureSynced,
   finishSessionHandoff,
   forkFromCheckpoint,
+  GateCommandSchema,
   getAllRegisteredRepoStats,
   getAllRegisteredRepoStatuses,
   getCurrentBranch,
@@ -200,7 +202,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           '  init [options]         Auto-detect clients, scripts & inoculate repo',
           '  next                   Autopilot: show the single highest-priority next action',
           '  status [--all]         Show repo / cross-repo tasks, locks & stale specs',
-          '  gate [id] [--mutate]   7-in-1 deterministic gate + diff mutation probe',
+          '  gate [id|list|add|rm]  7-in-1 deterministic gate (+ manage gate commands)',
           '  explain [id]           Generate intent-level PR review walkthrough',
           '  ui [--port 4173]       Open zero-dependency local War Room Control Plane',
           '',
@@ -211,7 +213,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           '',
           'Specs, Tasks & Orchestration:',
           '  spec                   init|list|show|sync|validate|ready|blast|stale',
-          '  task                   create|list|ready|show|claim|release|reap|step|transition',
+          '  task                   create|list|ready|show|claim|release|cancel|reap|step|transition',
           '  plan | wave | merge-queue   Batch YAML DAG, parallel waves & serial rebase queue',
           '  submit | review | verify | archive | ground | handoff | finish',
           '',
@@ -489,6 +491,11 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--context-implement <ref...>', 'Implementer context slice refs')
     .option('--context-review <ref...>', 'Reviewer context slice refs')
     .option('--context-debug <ref...>', 'Debugger context slice refs')
+    .option(
+      '--from-blast <ref...>',
+      'Auto-populate --allow globs and --context-common refs from `lt blast <file#symbol>`',
+    )
+    .option('--blast-depth <n>', 'BFS hop depth when using --from-blast (1-5)', '2')
     .option('--actor <actor>', 'Creator actor')
     .action((title: string, opts) => {
       const { paths, config, identity, db } = openCtx(globalCwd());
@@ -507,6 +514,26 @@ export async function runMainCli(argv: string[]): Promise<void> {
         const deltaMarkdown = opts.deltaFile
           ? fs.readFileSync(opts.deltaFile as string, 'utf8')
           : (opts.delta as string | undefined);
+
+        const allowSet = new Set<string>((opts.allow as string[] | undefined) ?? []);
+        const commonSet = new Set<string>((opts.contextCommon as string[] | undefined) ?? []);
+        const blastRefs = (opts.fromBlast as string[] | undefined) ?? [];
+        const blastDepth = Number.parseInt(String(opts.blastDepth ?? '2'), 10);
+        const blastNotes: string[] = [];
+        for (const ref of blastRefs) {
+          const rep = computeBlastRadius(db, paths, config, ref, {
+            depth: Number.isFinite(blastDepth) ? blastDepth : 2,
+          });
+          if (!rep.exists) {
+            throw new Error(`--from-blast target not found: ${ref}`);
+          }
+          for (const g of rep.suggestedAllowGlobs) allowSet.add(g);
+          for (const c of rep.suggestedContextRefs) commonSet.add(c);
+          blastNotes.push(
+            `${ref} (+${rep.suggestedAllowGlobs.length} allow, +${rep.suggestedContextRefs.length} context)`,
+          );
+        }
+
         const task = createTask(db, paths, config, {
           id: opts.id as string | undefined,
           title,
@@ -515,14 +542,14 @@ export async function runMainCli(argv: string[]): Promise<void> {
           goal: opts.goal as string | undefined,
           nonGoals: opts.nonGoal as string[] | undefined,
           deltaMarkdown,
-          allow: opts.allow as string[] | undefined,
+          allow: allowSet.size > 0 ? [...allowSet] : undefined,
           deny: opts.deny as string[] | undefined,
           strictBoundary: Boolean(opts.strict),
           dependsOn: opts.dependsOn as string[] | undefined,
           steps,
           acs,
           context: {
-            common: opts.contextCommon as string[] | undefined,
+            common: commonSet.size > 0 ? [...commonSet] : undefined,
             implement: opts.contextImplement as string[] | undefined,
             review: opts.contextReview as string[] | undefined,
             debug: opts.contextDebug as string[] | undefined,
@@ -532,7 +559,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
         printOut(
           task,
           globalJson(),
-          `Created ${task.id} (${task.rigor}, ${task.status}): ${task.title}${task.specPath ? `\n  spec: ${task.specPath}` : ''}`,
+          `Created ${task.id} (${task.rigor}, ${task.status}): ${task.title}${task.specPath ? `\n  spec: ${task.specPath}` : ''}${blastNotes.length > 0 ? `\n  from-blast: ${blastNotes.join('; ')}` : ''}`,
         );
       } finally {
         db.close();
@@ -639,6 +666,29 @@ export async function runMainCli(argv: string[]): Promise<void> {
           force: Boolean(opts.force),
         });
         printOut(task, globalJson(), `Released ${task.id} back to '${task.status}'`);
+      } finally {
+        db.close();
+      }
+    });
+
+  taskCmd
+    .command('cancel <taskId>')
+    .description('Cancel a task so `lt wave` and `lt next` no longer schedule it')
+    .option('--actor <actor>', 'Actor')
+    .option('--role <role>', 'Role', 'implementer')
+    .option('--reason <text>', 'Cancellation reason')
+    .option('--force', 'Force cancel even if claimed by another actor or already terminal', false)
+    .action((taskId: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const task = cancelTask(db, paths, config, {
+          taskId,
+          actor: (opts.actor as string | undefined) ?? identity.actor,
+          role: opts.role as Role,
+          reason: opts.reason as string | undefined,
+          force: Boolean(opts.force),
+        });
+        printOut(task, globalJson(), `Cancelled ${task.id} (${task.title})`);
       } finally {
         db.close();
       }
@@ -1730,10 +1780,10 @@ export async function runMainCli(argv: string[]): Promise<void> {
     });
 
   // --- gate / ground / submit / review / verify / archive ---
-  program
+  const gateCmd = program
     .command('gate [taskId]')
     .description(
-      'Run 7-in-1 deterministic zero-token gate (with optional targeted diff mutation probe)',
+      'Run 7-in-1 deterministic zero-token gate (or manage gate commands via `list`, `add`, `rm`)',
     )
     .option('--base <ref>', 'Base git ref')
     .option('--staged', 'Check staged files only (for pre-commit hook)', false)
@@ -1784,6 +1834,106 @@ export async function runMainCli(argv: string[]): Promise<void> {
               : ''),
         );
         if (!report.passed) process.exitCode = 1;
+      } finally {
+        db.close();
+      }
+    });
+
+  gateCmd
+    .command('list')
+    .description('List configured deterministic gate commands from .lattice/lattice.yaml')
+    .action(() => {
+      const { config, db } = openCtx(globalCwd());
+      try {
+        const cmds = config.gates.commands;
+        printOut(
+          cmds,
+          globalJson(),
+          cmds.length === 0
+            ? 'No gate commands configured (use `lt gate add <name> <cmd>`).'
+            : cmds
+                .map(
+                  (c) =>
+                    `${c.name}: ${c.cmd} (for=${c.requiredFor.join(',')}, timeout=${c.timeoutSec}s)`,
+                )
+                .join('\n'),
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  gateCmd
+    .command('add <name> <cmd...>')
+    .description('Add or update a gate command in .lattice/lattice.yaml (schema-validated)')
+    .allowUnknownOption(true)
+    .option('--for <rigors>', 'Comma-separated rigors requiring this command (L0,L1,L2)', 'L1,L2')
+    .option('--timeout <sec>', 'Command timeout in seconds', '120')
+    .action((name: string, cmdParts: string[], opts) => {
+      const { paths, config, db } = openCtx(globalCwd());
+      try {
+        const rawRigors = String(opts.for ?? 'L1,L2')
+          .split(',')
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean);
+        const parsedCmd = GateCommandSchema.parse({
+          name: name.trim(),
+          cmd: cmdParts.join(' ').trim(),
+          timeoutSec: Number.parseInt(String(opts.timeout ?? '120'), 10),
+          requiredFor: rawRigors,
+        });
+        const existingIdx = config.gates.commands.findIndex((c) => c.name === parsedCmd.name);
+        const nextCommands = [...config.gates.commands];
+        const replaced = existingIdx >= 0;
+        if (replaced) {
+          nextCommands[existingIdx] = parsedCmd;
+        } else {
+          nextCommands.push(parsedCmd);
+        }
+        const nextConfig = {
+          ...config,
+          gates: {
+            ...config.gates,
+            commands: nextCommands,
+          },
+        };
+        saveConfig(paths, nextConfig);
+        printOut(
+          { action: replaced ? 'updated' : 'added', command: parsedCmd, commands: nextCommands },
+          globalJson(),
+          `${replaced ? 'Updated' : 'Added'} gate command '${parsedCmd.name}': ${parsedCmd.cmd} (for=${parsedCmd.requiredFor.join(',')}, timeout=${parsedCmd.timeoutSec}s)`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  gateCmd
+    .command('rm <name>')
+    .alias('remove')
+    .description('Remove a configured gate command by name from .lattice/lattice.yaml')
+    .action((name: string) => {
+      const { paths, config, db } = openCtx(globalCwd());
+      try {
+        const nextCommands = config.gates.commands.filter((c) => c.name !== name);
+        if (nextCommands.length === config.gates.commands.length) {
+          throw new Error(
+            `Gate command '${name}' not found. Run 'lt gate list' to inspect configured commands.`,
+          );
+        }
+        const nextConfig = {
+          ...config,
+          gates: {
+            ...config.gates,
+            commands: nextCommands,
+          },
+        };
+        saveConfig(paths, nextConfig);
+        printOut(
+          { removed: name, remaining: nextCommands },
+          globalJson(),
+          `Removed gate command '${name}' (${nextCommands.length} remaining).`,
+        );
       } finally {
         db.close();
       }

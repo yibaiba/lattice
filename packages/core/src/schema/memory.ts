@@ -12,6 +12,7 @@ export const StreamEventTypeSchema = z.enum([
   'task.verdict',
   'task.spec_updated',
   'task.archived',
+  'task.cancelled',
   'memory.session',
   'memory.state',
   'memory.lesson',

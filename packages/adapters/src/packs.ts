@@ -475,6 +475,8 @@ export function scanRepoForRulePack(
   const hasNest =
     stackTags.includes('nestjs') || deps.has('@nestjs/core') || deps.has('@nestjs/common');
   const hasReact = deps.has('react') || deps.has('next');
+  const hasVue = deps.has('vue') || deps.has('nuxt') || stackTags.includes('vue');
+  const hasSvelte = deps.has('svelte') || deps.has('@sveltejs/kit') || stackTags.includes('svelte');
   const hasDb =
     deps.has('prisma') ||
     deps.has('@prisma/client') ||
@@ -737,7 +739,53 @@ export function scanRepoForRulePack(
     );
   }
 
+  if (hasVue) {
+    addRule(
+      {
+        id: 'scan-vue-no-v-html',
+        when: 'pre_edit',
+        paths: ['**/*.vue'],
+        forbidRegex: '\\bv-html\\s*=',
+        action: 'warn',
+        message: 'Review v-html usage carefully to prevent XSS in Vue templates.',
+        failClosed: false,
+      },
+      'package.json',
+      'Detected Vue / Nuxt dependency',
+    );
+  }
+
+  if (hasSvelte) {
+    addRule(
+      {
+        id: 'scan-svelte-no-raw-html',
+        when: 'pre_edit',
+        paths: ['**/*.svelte'],
+        forbidRegex: '\\{@html\\b',
+        action: 'warn',
+        message: 'Review {@html ...} usage carefully to prevent XSS in Svelte components.',
+        failClosed: false,
+      },
+      'package.json',
+      'Detected Svelte / SvelteKit dependency',
+    );
+  }
+
   if (activeEcosystems.has('ruby')) {
+    addRule(
+      {
+        id: 'scan-ruby-no-eval',
+        when: 'pre_edit',
+        paths: ['**/*.rb'],
+        excludePaths: ['**/spec/**', '**/test/**'],
+        forbidRegex: '\\b(?:eval|instance_eval|class_eval)\\s*(?:\\(|[\'"])',
+        action: 'block',
+        message: 'Forbidden dynamic code evaluation (eval / instance_eval / class_eval) in Ruby.',
+        failClosed: true,
+      },
+      'build-file',
+      'Detected Ruby project (Gemfile)',
+    );
     forbiddenPaths.push(
       '**/config/master.key',
       '**/config/credentials*.key',
@@ -747,7 +795,87 @@ export function scanRepoForRulePack(
   }
 
   if (activeEcosystems.has('dotnet')) {
+    addRule(
+      {
+        id: 'scan-dotnet-no-binaryformatter',
+        when: 'pre_edit',
+        paths: ['**/*.cs'],
+        forbidRegex: '\\bBinaryFormatter\\b',
+        action: 'block',
+        message:
+          'BinaryFormatter is insecure and obsolete in modern .NET; use System.Text.Json instead.',
+        failClosed: true,
+      },
+      'build-file',
+      'Detected .NET project (*.csproj / *.sln)',
+    );
+    addRule(
+      {
+        id: 'scan-dotnet-no-process-start',
+        when: 'pre_edit',
+        paths: ['**/*.cs'],
+        excludePaths: ['**/*Tests*.cs', '**/Tests/**'],
+        forbidRegex: '\\bProcess\\.Start\\s*\\(',
+        action: 'warn',
+        message:
+          'Review Process.Start() for command injection; prefer ProcessStartInfo.ArgumentList.',
+        failClosed: false,
+      },
+      'build-file',
+      'Detected .NET project (*.csproj / *.sln)',
+    );
     forbiddenPaths.push('**/appsettings.Production.json', '**/appsettings.Secrets.json');
+  }
+
+  if (activeEcosystems.has('php')) {
+    addRule(
+      {
+        id: 'scan-php-no-eval-shell',
+        when: 'pre_edit',
+        paths: ['**/*.php'],
+        excludePaths: ['**/tests/**'],
+        forbidRegex: '\\b(?:eval|shell_exec|passthru|system)\\s*\\(',
+        action: 'block',
+        message:
+          'Forbidden dynamic code/shell execution (eval / shell_exec / passthru / system) in PHP.',
+        failClosed: true,
+      },
+      'build-file',
+      'Detected PHP project (composer.json)',
+    );
+  }
+
+  if (activeEcosystems.has('dart')) {
+    addRule(
+      {
+        id: 'scan-dart-no-print-in-lib',
+        when: 'pre_edit',
+        paths: ['lib/**/*.dart'],
+        forbidRegex: '\\bprint\\s*\\(',
+        action: 'warn',
+        message:
+          'Avoid raw print() in Dart/Flutter lib/ code; use debugPrint or a structured logger.',
+        failClosed: false,
+      },
+      'build-file',
+      'Detected Dart / Flutter project (pubspec.yaml)',
+    );
+  }
+
+  if (activeEcosystems.has('swift')) {
+    addRule(
+      {
+        id: 'scan-swift-no-force-try',
+        when: 'pre_edit',
+        paths: ['Sources/**/*.swift'],
+        forbidRegex: '\\btry!\\s+',
+        action: 'warn',
+        message: 'Avoid force-try (`try!`) in production Swift code; propagate or handle errors.',
+        failClosed: false,
+      },
+      'build-file',
+      'Detected Swift package (Package.swift)',
+    );
   }
 
   if (activeEcosystems.has('node')) {
@@ -758,6 +886,8 @@ export function scanRepoForRulePack(
     ...new Set([
       ...stackTags,
       ...(hasReact ? ['react'] : []),
+      ...(hasVue ? ['vue'] : []),
+      ...(hasSvelte ? ['svelte'] : []),
       ...(hasDb ? ['sql'] : []),
       ...(presentLayers.length >= 2 ? ['layered'] : []),
     ]),
@@ -769,6 +899,8 @@ export function scanRepoForRulePack(
     'nestjs',
     'nextjs',
     'react',
+    'vue',
+    'svelte',
     'go',
     'gin',
     'rust',

@@ -333,6 +333,66 @@ export function releaseTask(
   return getTaskById(db, task.id)!;
 }
 
+export interface CancelTaskParams {
+  taskId: string;
+  actor: string;
+  role?: Role;
+  reason?: string;
+  force?: boolean;
+}
+
+/**
+ * Permanently cancels a draft/open/ready/active/escalated task so `lt wave` and `lt next`
+ * stop dispatching it without destroying its audit history in `stream.jsonl`.
+ */
+export function cancelTask(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  params: CancelTaskParams,
+): TaskRecord {
+  const task = getTaskById(db, params.taskId);
+  if (!task) throw new Error(`Task not found: ${params.taskId}`);
+
+  if (task.status === 'cancelled') {
+    return task;
+  }
+
+  if ((task.status === 'merged' || task.status === 'archived') && !params.force) {
+    throw new Error(
+      `Cannot cancel task ${task.id} in terminal status '${task.status}'. Pass --force to override.`,
+    );
+  }
+
+  const role: Role = params.role ?? 'implementer';
+  if (
+    ACTIVE_STATUSES.has(task.status) &&
+    task.assignee &&
+    task.assignee !== params.actor &&
+    role !== 'admin' &&
+    role !== 'architect' &&
+    !params.force
+  ) {
+    throw new Error(
+      `Task ${task.id} is actively claimed by '${task.assignee}'. Only the assignee, admin/architect, or --force may cancel it.`,
+    );
+  }
+
+  appendEvent(db, paths.streamPath, config.syncMode, {
+    type: 'task.cancelled',
+    taskId: task.id,
+    actor: params.actor,
+    role,
+    payload: {
+      previousStatus: task.status,
+      previousAssignee: task.assignee,
+      reason: params.reason ?? 'cancelled',
+    },
+  });
+
+  return getTaskById(db, task.id)!;
+}
+
 /**
  * Silently renews an active task's claim TTL & heartbeat timestamp.
  * Throttled by default (only writes if heartbeat is missing or >60s old) so hot hooks stay <1ms.

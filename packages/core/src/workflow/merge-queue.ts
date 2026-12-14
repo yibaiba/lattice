@@ -123,8 +123,17 @@ export function runMergeQueue(
     const mainClean = isWorkingTreeClean(paths.mainRepoRoot);
     const nonLatticeDirty = mainClean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
     if (nonLatticeDirty.length > 0) {
+      const artifactDirs = nonLatticeDirty.filter((f) =>
+        /(?:^|\/)(?:target|node_modules|__pycache__|\.venv|venv|dist|build|\.next|\.nuxt|\.svelte-kit|bin|obj|\.dart_tool|\.gradle|coverage)(?:\/|$)/.test(
+          f,
+        ),
+      );
+      const artifactHint =
+        artifactDirs.length > 0
+          ? ` (hint: add generated build/cache paths like '${artifactDirs.slice(0, 3).join("', '")}' to .gitignore)`
+          : '';
       throw new Error(
-        `Main working tree has uncommitted code changes (${nonLatticeDirty.slice(0, 5).join(', ')}). Commit or stash before running merge queue.`,
+        `Main working tree has uncommitted code changes (${nonLatticeDirty.slice(0, 5).join(', ')}). Commit or stash before running merge queue.${artifactHint}`,
       );
     }
   }

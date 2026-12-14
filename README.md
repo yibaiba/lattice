@@ -144,9 +144,9 @@ lt ui
 
 - **Adaptive Harness & Global Routing**: `lt mode [auto|quiet|strict] [--global]`, `lt route [show|set|reset]`, `lt route add-driver <name> --ollama <model> [--via pi|opencode|ollama] [--set-l1|--set-l2|--set-worker]`, `lt route remove-driver <name>`, `lt brief [id]` (open-book Surgical Briefing Pack for guided/local workers)
 - **OpenSpec Authoring**: `lt spec init|list|show|sync|validate|ready|blast|stale`
-- **Task & DAG Orchestration**: `lt task create|list|ready|show|claim|release|reap|step|transition`, `lt plan preview|apply <plan.yaml>`, `lt wave [--dry-run|--no-merge|--no-review|--mutate]` / `lt wave plan`, `lt merge-queue [--resolve-with <client>]`
+- **Task & DAG Orchestration**: `lt task create [--from-blast <ref>]|list|ready|show|claim|release|cancel|reap|step|transition`, `lt plan preview|apply <plan.yaml>`, `lt wave [--dry-run|--no-merge|--no-review|--mutate]` / `lt wave plan`, `lt merge-queue [--resolve-with <client>]`
 - **Polyglot Grounding & Impact (10 Languages + Personalized PageRank)**: `lt map [query] [--no-seed]`, `lt slice <file#symbol|file#heading|file:line>`, `lt blast <file[#symbol]>`
-- **Deterministic Gates**: `lt ground <id>`, `lt gate [id] [--quick|--staged|--mutate]` (symbol-level import probe + detached-worktree mutation sandbox + automatic mutation proofing on `guided` profile)
+- **Deterministic Gates**: `lt ground <id>`, `lt gate [id] [--quick|--staged|--mutate]` / `lt gate list|add|rm` (symbol-level import probe + detached-worktree mutation sandbox + automatic mutation proofing on `guided` profile)
 - **Review & Cross-Model (Anti-Sycophancy Audit)**: `lt explain [id] [--trailers]`, `lt submit <id> [--direct-push]`, `lt review`, `lt verify`, `lt relay <id> --to <client>`, `lt arena run [--concurrency <n>]|pick`, `lt archive <id>`
 - **FTS5 Log Sandbox (Auto-Redacted)**: `lt run <cmd...>`, `lt log search|read`
 - **Unified Memory & Brain (FTS5 + CJK + Aliases + Optional Pure-JS Vector RRF)**: `lt mem set|facts|search|timeline|get|export|recall|note|lesson|graduate|inoculate|compact [--llm]|stale`

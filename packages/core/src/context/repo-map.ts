@@ -729,6 +729,8 @@ export function refreshRepoMap(
 
 export interface RepoMapEntry {
   relPath: string;
+  /** Canonical file path alias (identical to `relPath`, aligned with `lt blast --json` `file`) */
+  file: string;
   exports: ExtractedSymbol[];
   inDegree: number;
   pageRankScore?: number;
@@ -900,6 +902,7 @@ export function queryRepoMap(
   const ranked: RepoMapEntry[] = candidates
     .map((f) => ({
       relPath: f.rel_path,
+      file: f.rel_path,
       exports: JSON.parse(f.exports_json) as ExtractedSymbol[],
       inDegree: inDegree.get(f.rel_path) ?? 0,
       pageRankScore: Math.round((pageRank.get(f.rel_path) ?? 0) * 100000) / 100000,

@@ -12,6 +12,7 @@ import {
   loadConfig,
   readRegistry,
   resolveRepoPaths,
+  runGit,
   type RepoPaths,
 } from './util/index.js';
 import { computeExecutionWaves } from './workflow/dag.js';
@@ -336,6 +337,79 @@ export function getTaskCostSummary(db: DatabaseSync, taskId: string): TaskCostSu
   }
 }
 
+const COMMON_BUILD_ARTIFACT_DIRS = new Set([
+  'target',
+  'node_modules',
+  '__pycache__',
+  '.venv',
+  'venv',
+  'dist',
+  'build',
+  '.next',
+  '.nuxt',
+  '.svelte-kit',
+  'bin',
+  'obj',
+  '.dart_tool',
+  '.gradle',
+  'coverage',
+]);
+
+export function findUnignoredBuildArtifactPaths(pathsList: string[]): string[] {
+  const hits = new Set<string>();
+  for (const raw of pathsList) {
+    const cleaned = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+    const segs = cleaned.split('/').filter(Boolean);
+    for (const seg of segs) {
+      if (COMMON_BUILD_ARTIFACT_DIRS.has(seg)) {
+        hits.add(cleaned.includes('/') ? cleaned : `${seg}/`);
+        break;
+      }
+    }
+  }
+  return [...hits].sort();
+}
+
+export function auditGitignoreHygiene(paths: RepoPaths): DoctorCheck {
+  if (!paths.isGitRepo) {
+    return {
+      name: 'gitignore-hygiene',
+      ok: true,
+      detail: 'Non-git directory (skipped)',
+    };
+  }
+  const untracked = runGit(paths.mainRepoRoot, [
+    'ls-files',
+    '--others',
+    '--exclude-standard',
+    '--directory',
+  ]);
+  if (!untracked.ok) {
+    return {
+      name: 'gitignore-hygiene',
+      ok: true,
+      detail: 'Unable to query untracked files',
+    };
+  }
+  const entries = untracked.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const artifactHits = findUnignoredBuildArtifactPaths(entries);
+  if (artifactHits.length === 0) {
+    return {
+      name: 'gitignore-hygiene',
+      ok: true,
+      detail: 'No untracked build/cache artifact directories detected',
+    };
+  }
+  return {
+    name: 'gitignore-hygiene',
+    ok: false,
+    detail: `Untracked build/cache artifacts not in .gitignore: ${artifactHits.slice(0, 6).join(', ')} (add them to .gitignore to avoid blocking lt merge-queue)`,
+  };
+}
+
 const BLOAT_BOILERPLATE_PATTERNS: Array<{ label: string; re: RegExp }> = [
   {
     label: 'forced-response-summary',
@@ -503,6 +577,9 @@ export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[]
 
   // Check AGENTS.md / CLAUDE.md instruction hygiene (prevents frontier model degradation)
   checks.push(auditAgentsMdHygiene(paths.worktreeRoot));
+
+  // Check for untracked build/cache artifacts missing from .gitignore (blocks merge-queue if unignored)
+  checks.push(auditGitignoreHygiene(paths));
 
   return checks;
 }

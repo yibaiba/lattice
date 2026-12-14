@@ -2,6 +2,12 @@ import type { TaskRecord, TaskStatus } from '../schema/index.js';
 import { globsMightOverlap } from '../util/index.js';
 
 const COMPLETED_STATUSES = new Set<TaskStatus>(['done', 'merged', 'archived']);
+const EXCLUDED_FROM_QUEUE_STATUSES = new Set<TaskStatus>([
+  'done',
+  'merged',
+  'archived',
+  'cancelled',
+]);
 
 export interface DagNodeLike {
   id: string;
@@ -147,18 +153,21 @@ export function computeExecutionWaves(
       cycles: dagCheck.cycles,
       waves: [],
       unscheduled: normalized
-        .filter((t) => !COMPLETED_STATUSES.has(t.status))
+        .filter((t) => !EXCLUDED_FROM_QUEUE_STATUSES.has(t.status))
         .map((t) => ({ id: t.id, reason: 'DAG contains dependency cycle' })),
-      totalPending: normalized.filter((t) => !COMPLETED_STATUSES.has(t.status)).length,
+      totalPending: normalized.filter((t) => !EXCLUDED_FROM_QUEUE_STATUSES.has(t.status)).length,
     };
   }
 
   const completed = new Set<string>(
     normalized.filter((t) => COMPLETED_STATUSES.has(t.status)).map((t) => t.id),
   );
+  const cancelledIds = new Set<string>(
+    normalized.filter((t) => t.status === 'cancelled').map((t) => t.id),
+  );
 
   const pending = normalized.filter((t) => {
-    if (COMPLETED_STATUSES.has(t.status)) return false;
+    if (EXCLUDED_FROM_QUEUE_STATUSES.has(t.status)) return false;
     if (!includeDraft && t.status === 'draft') return false;
     return true;
   });
@@ -209,12 +218,15 @@ export function computeExecutionWaves(
     if (frontier.length === 0) {
       for (const stuck of remaining.values()) {
         const blocking = stuck.dependsOn.filter((d) => !scheduled.has(d));
+        const cancelledBlockers = blocking.filter((d) => cancelledIds.has(d));
         unscheduled.push({
           id: stuck.id,
           reason:
-            blocking.length > 0
-              ? `Blocked by unscheduled/missing dependencies: ${blocking.join(', ')}`
-              : `Not eligible in current status (${stuck.status})`,
+            cancelledBlockers.length > 0
+              ? `Blocked by cancelled dependencies: ${cancelledBlockers.join(', ')}`
+              : blocking.length > 0
+                ? `Blocked by unscheduled/missing dependencies: ${blocking.join(', ')}`
+                : `Not eligible in current status (${stuck.status})`,
         });
       }
       break;

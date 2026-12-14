@@ -155,6 +155,22 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
       break;
     }
 
+    case 'task.cancelled': {
+      const id = String(evt.taskId ?? p.id ?? '');
+      if (!id) return;
+      db.prepare(
+        `UPDATE tasks SET
+           status = 'cancelled',
+           assignee = NULL,
+           assignee_model = NULL,
+           claim_expires_at = NULL,
+           last_heartbeat_at = NULL,
+           updated_at = ?
+         WHERE id = ?`,
+      ).run(evt.ts, id);
+      break;
+    }
+
     case 'task.step_done': {
       const id = String(evt.taskId ?? '');
       const stepId = String(p.stepId ?? '');

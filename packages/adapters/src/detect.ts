@@ -37,9 +37,66 @@ export interface DetectedRepoProfile {
   suggestedCommands: GateCommand[];
 }
 
+type SubEcosystem = Exclude<DetectedRepoProfile['ecosystem'], 'polyglot' | 'unknown'>;
+
+function detectEcosystemsInDir(dirAbs: string, target: Set<SubEcosystem>): void {
+  if (fs.existsSync(path.join(dirAbs, 'package.json'))) target.add('node');
+  if (
+    fs.existsSync(path.join(dirAbs, 'pyproject.toml')) ||
+    fs.existsSync(path.join(dirAbs, 'pytest.ini')) ||
+    fs.existsSync(path.join(dirAbs, 'requirements.txt'))
+  ) {
+    target.add('python');
+  }
+  if (fs.existsSync(path.join(dirAbs, 'go.mod'))) target.add('go');
+  if (fs.existsSync(path.join(dirAbs, 'Cargo.toml'))) target.add('rust');
+  if (
+    fs.existsSync(path.join(dirAbs, 'pom.xml')) ||
+    fs.existsSync(path.join(dirAbs, 'build.gradle')) ||
+    fs.existsSync(path.join(dirAbs, 'build.gradle.kts'))
+  ) {
+    target.add('java');
+  }
+  if (fs.existsSync(path.join(dirAbs, 'composer.json'))) target.add('php');
+  if (fs.existsSync(path.join(dirAbs, 'Gemfile'))) target.add('ruby');
+  if (fs.existsSync(path.join(dirAbs, 'pubspec.yaml'))) target.add('dart');
+  if (fs.existsSync(path.join(dirAbs, 'Package.swift'))) target.add('swift');
+  try {
+    const files = fs.readdirSync(dirAbs);
+    if (files.some((f) => f.endsWith('.csproj') || f.endsWith('.sln'))) {
+      target.add('dotnet');
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function collectSecondaryEcosystems(repoRoot: string): SubEcosystem[] {
+  const ecoSet = new Set<SubEcosystem>();
+  detectEcosystemsInDir(repoRoot, ecoSet);
+  for (const parent of ['services', 'apps', 'packages', 'libs']) {
+    const parentAbs = path.join(repoRoot, parent);
+    if (!fs.existsSync(parentAbs)) continue;
+    try {
+      for (const entry of fs.readdirSync(parentAbs, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        detectEcosystemsInDir(path.join(parentAbs, entry.name), ecoSet);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return [...ecoSet];
+}
+
 export function detectRepoProfile(repoRoot: string): DetectedRepoProfile {
   const pkgJsonPath = path.join(repoRoot, 'package.json');
   const monorepoWorkspaces: string[] = [];
+  const allDetectedSubEcos = collectSecondaryEcosystems(repoRoot);
+  const attachSubs = (primary: DetectedRepoProfile): DetectedRepoProfile => {
+    const extras = allDetectedSubEcos.filter((e) => e !== primary.ecosystem);
+    return extras.length > 0 ? { ...primary, subEcosystems: extras } : primary;
+  };
 
   for (const dir of ['apps', 'packages', 'services', 'libs']) {
     const abs = path.join(repoRoot, dir);
@@ -116,12 +173,12 @@ export function detectRepoProfile(repoRoot: string): DetectedRepoProfile {
       // ignore malformed package.json
     }
 
-    return {
+    return attachSubs({
       ecosystem: 'node',
       packageManager: pm,
       monorepoWorkspaces,
       suggestedCommands,
-    };
+    });
   }
 
   if (
@@ -289,52 +346,10 @@ export function detectRepoProfile(repoRoot: string): DetectedRepoProfile {
   }
 
   // Fallback for polyglot monorepos whose manifests live inside 1-level sub-services/packages
-  const subEcoSet = new Set<Exclude<DetectedRepoProfile['ecosystem'], 'polyglot' | 'unknown'>>();
-  for (const parent of ['services', 'apps', 'packages', 'libs']) {
-    const parentAbs = path.join(repoRoot, parent);
-    if (!fs.existsSync(parentAbs)) continue;
-    try {
-      for (const entry of fs.readdirSync(parentAbs, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        const subDir = path.join(parentAbs, entry.name);
-        if (fs.existsSync(path.join(subDir, 'package.json'))) subEcoSet.add('node');
-        if (
-          fs.existsSync(path.join(subDir, 'pyproject.toml')) ||
-          fs.existsSync(path.join(subDir, 'pytest.ini'))
-        ) {
-          subEcoSet.add('python');
-        }
-        if (fs.existsSync(path.join(subDir, 'go.mod'))) subEcoSet.add('go');
-        if (fs.existsSync(path.join(subDir, 'Cargo.toml'))) subEcoSet.add('rust');
-        if (
-          fs.existsSync(path.join(subDir, 'pom.xml')) ||
-          fs.existsSync(path.join(subDir, 'build.gradle')) ||
-          fs.existsSync(path.join(subDir, 'build.gradle.kts'))
-        ) {
-          subEcoSet.add('java');
-        }
-        if (fs.existsSync(path.join(subDir, 'composer.json'))) subEcoSet.add('php');
-        if (fs.existsSync(path.join(subDir, 'Gemfile'))) subEcoSet.add('ruby');
-        if (fs.existsSync(path.join(subDir, 'pubspec.yaml'))) subEcoSet.add('dart');
-        if (fs.existsSync(path.join(subDir, 'Package.swift'))) subEcoSet.add('swift');
-        try {
-          const subFiles = fs.readdirSync(subDir);
-          if (subFiles.some((f) => f.endsWith('.csproj') || f.endsWith('.sln'))) {
-            subEcoSet.add('dotnet');
-          }
-        } catch {
-          // ignore
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-  const subEcosystems = [...subEcoSet];
-  if (subEcosystems.length > 0) {
+  if (allDetectedSubEcos.length > 0) {
     return {
-      ecosystem: subEcosystems.length > 1 ? 'polyglot' : subEcosystems[0]!,
-      subEcosystems,
+      ecosystem: allDetectedSubEcos.length > 1 ? 'polyglot' : allDetectedSubEcos[0]!,
+      subEcosystems: allDetectedSubEcos,
       packageManager: null,
       monorepoWorkspaces,
       suggestedCommands: [],

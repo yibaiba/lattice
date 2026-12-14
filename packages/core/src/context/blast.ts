@@ -9,6 +9,8 @@ import { ensureRepoEdgesPopulated, refreshRepoMap } from './repo-map.js';
 
 export interface BlastImpactedFile {
   file: string;
+  /** Canonical path alias (identical to `file`, aligned with `lt map --json` `relPath`) */
+  relPath: string;
   hop: number;
   viaFile: string;
   kind: 'import' | 'reexport';
@@ -189,6 +191,7 @@ export function computeBlastRadius(
         visited.add(edge.from_file);
         impacted.push({
           file: edge.from_file,
+          relPath: edge.from_file,
           hop,
           viaFile: node.file,
           kind: edge.kind,

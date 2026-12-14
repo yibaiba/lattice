@@ -9,6 +9,7 @@ import {
   buildHandoffPacket,
   buildTaskExplainBrief,
   buildTaskReplay,
+  cancelTask,
   checkStaleSpecs,
   claimTask,
   cleanManagedWorktree,
@@ -124,7 +125,7 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
   // 1. task
   server.tool(
     'task',
-    'Manage Lattice tasks (L0/L1/L2): create, list, ready, get, claim, release, reap, plan, waves, step, transition, submit, archive',
+    'Manage Lattice tasks (L0/L1/L2): create, list, ready, get, claim, release, cancel, reap, plan, waves, step, transition, submit, archive',
     {
       action: z.enum([
         'create',
@@ -133,6 +134,7 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
         'get',
         'claim',
         'release',
+        'cancel',
         'reap',
         'plan',
         'waves',
@@ -238,6 +240,18 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
               if (!args.taskId) throw new Error('taskId is required');
               return okJson(
                 releaseTask(db, paths, config, {
+                  taskId: args.taskId,
+                  actor,
+                  role: args.role,
+                  reason: args.reason,
+                  force: args.force,
+                }),
+              );
+            }
+            case 'cancel': {
+              if (!args.taskId) throw new Error('taskId is required');
+              return okJson(
+                cancelTask(db, paths, config, {
                   taskId: args.taskId,
                   actor,
                   role: args.role,

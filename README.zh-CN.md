@@ -131,7 +131,7 @@ lt ui
 - **零心智负担副驾驶与自愈**：`lt next`（一眼告诉你当下最该跑哪条命令）、`lt doctor [--fix]`（自动修复 `.gitignore`/`.gitattributes`、同步事件流、清理孤立 worktree 与 Checkpoint GC ref，并体检根 `AGENTS.md`/`CLAUDE.md` 是否膨胀）
 - **黑匣子回放 & GC 安全时间旅行**：`lt ckpt [list|prune]`（锚定 `refs/lattice/checkpoints/*` 防 `git gc` 回收）、`lt replay [taskId]` / `lt fork <checkpointId> --reason "换方案避免死循环"`
 - **多模型并行隔离竞速**：`lt arena run <taskId> --models claude,codex [--concurrency 2] --mutate` → `lt arena pick <taskId> <winner>`
-- **多任务 DAG 自愈波次编排与智能合并队列**：`lt plan apply <plan.yaml>`（批量建图 + 环检测）、`lt wave [--dry-run|--no-merge|--no-review|--mutate]` / `lt wave plan`（零参数按全局路由自动分派多 Worktree 并发、L1/L2 分流、门禁/抗讨好审校打回自动修复循环 + 默认串行自动合并）、`lt merge-queue [--resolve-with <client>]`、`lt task release|reap`
+- **多任务 DAG 自愈波次编排与智能合并队列**：`lt plan apply <plan.yaml>`（批量建图 + 环检测）、`lt task create --from-blast <ref>`（按影响面一键填好 `allow` 与上下文切片）、`lt gate list|add|rm`（CLI 管理验证命令）、`lt wave [--dry-run|--no-merge|--no-review|--mutate]` / `lt wave plan`（零参数按全局路由自动分派多 Worktree 并发、L1/L2 分流、门禁/抗讨好审校打回自动修复循环 + 默认串行自动合并）、`lt merge-queue [--resolve-with <client>]`、`lt task release|cancel|reap`
 - **10 语言图感知定位 & 审计 Trailers**：`lt map [query]`（基于 `repo_edges` 的 Personalized PageRank 自动聚焦当前任务邻域）、`lt slice <file#symbol>`、`lt blast <file#symbol>`、`lt explain [id] --trailers`
 - **记忆 3 层渐进检索（FTS5 + 中文双通道 + 可选纯 JS 向量 RRF）& AutoDream**：`lt mem search/timeline/get`、`lt mem set key value`、`lt mem export`、`lt mem compact [--llm]`、`lt mem graduate --apply`
 - **规则包自动扫描 & 外置可插拔 Skills**：`lt pack scan|list|apply|add <path|url>`（支持按当前项目代码自动推导规则包或导入外部 `.yaml`）、`lt skill list|add <path|url>|remove <name>`（一键安装/同步跨端外部技能）
