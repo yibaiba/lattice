@@ -397,5 +397,31 @@ export function resolveModuleSpecifier(
     }
   }
 
+  if (lang === 'java' || lang === 'kt') {
+    const relMod = cleaned.replace(/\./g, '/');
+    const exts = lang === 'kt' ? ['.kt', '.java'] : ['.java', '.kt'];
+    const roots = [
+      'src/main/java/',
+      'src/main/kotlin/',
+      'src/test/java/',
+      'src/test/kotlin/',
+      'src/',
+      '',
+    ];
+    for (const prefix of roots) {
+      for (const ext of exts) {
+        const rel = `${prefix}${relMod}${ext}`;
+        const abs = path.join(ctx.repoRootAbs, rel);
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          return {
+            resolvedRelPath: normalizeRelPath(rel),
+            kind: 'relative',
+            matchedAlias: false,
+          };
+        }
+      }
+    }
+  }
+
   return { resolvedRelPath: null, kind: 'external', matchedAlias: false };
 }

@@ -113,8 +113,97 @@ export function detectStackTags(repoRoot: string): string[] {
   ) {
     tags.add('python');
   }
-  if (fs.existsSync(path.join(repoRoot, 'go.mod'))) tags.add('go');
-  if (fs.existsSync(path.join(repoRoot, 'Cargo.toml'))) tags.add('rust');
+  if (fs.existsSync(path.join(repoRoot, 'go.mod'))) {
+    tags.add('go');
+    try {
+      const gomod = fs.readFileSync(path.join(repoRoot, 'go.mod'), 'utf8');
+      if (/github\.com\/gin-gonic\/gin/i.test(gomod)) tags.add('gin');
+      if (/github\.com\/gofiber\/fiber/i.test(gomod)) tags.add('fiber');
+      if (/github\.com\/labstack\/echo/i.test(gomod)) tags.add('echo');
+    } catch {
+      // ignore
+    }
+  }
+  if (fs.existsSync(path.join(repoRoot, 'Cargo.toml'))) {
+    tags.add('rust');
+    try {
+      const cargo = fs.readFileSync(path.join(repoRoot, 'Cargo.toml'), 'utf8');
+      if (/\baxum\b/i.test(cargo)) tags.add('axum');
+      if (/\bactix-web\b/i.test(cargo)) tags.add('actix');
+      if (/\btokio\b/i.test(cargo)) tags.add('tokio');
+    } catch {
+      // ignore
+    }
+  }
+
+  // Java / Kotlin (Maven & Gradle + Spring Boot)
+  const pomPath = path.join(repoRoot, 'pom.xml');
+  const gradlePath = ['build.gradle.kts', 'build.gradle']
+    .map((f) => path.join(repoRoot, f))
+    .find((p) => fs.existsSync(p));
+  if (fs.existsSync(pomPath) || gradlePath) {
+    tags.add('java');
+    if (fs.existsSync(pomPath)) tags.add('maven');
+    if (gradlePath) tags.add('gradle');
+    try {
+      const buildText =
+        (fs.existsSync(pomPath) ? fs.readFileSync(pomPath, 'utf8') : '') +
+        (gradlePath ? fs.readFileSync(gradlePath, 'utf8') : '');
+      if (/spring-boot/i.test(buildText)) tags.add('spring-boot');
+      if (/kotlin/i.test(buildText) || gradlePath?.endsWith('.kts')) tags.add('kotlin');
+      if (/mybatis/i.test(buildText)) tags.add('mybatis');
+    } catch {
+      // ignore
+    }
+  }
+
+  // C# / .NET
+  try {
+    const rootEntries = fs.readdirSync(repoRoot);
+    const csproj = rootEntries.find((f) => f.endsWith('.csproj'));
+    if (csproj || rootEntries.some((f) => f.endsWith('.sln'))) {
+      tags.add('csharp');
+      tags.add('dotnet');
+      if (csproj) {
+        const xml = fs.readFileSync(path.join(repoRoot, csproj), 'utf8');
+        if (/Microsoft\.NET\.Sdk\.Web|AspNetCore/i.test(xml)) tags.add('aspnet');
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // PHP / Ruby / Dart-Flutter / Swift
+  const composerPath = path.join(repoRoot, 'composer.json');
+  if (fs.existsSync(composerPath)) {
+    tags.add('php');
+    try {
+      const comp = fs.readFileSync(composerPath, 'utf8');
+      if (/laravel\/framework/i.test(comp)) tags.add('laravel');
+      if (/symfony\//i.test(comp)) tags.add('symfony');
+    } catch {
+      // ignore
+    }
+  }
+  const gemfilePath = path.join(repoRoot, 'Gemfile');
+  if (fs.existsSync(gemfilePath)) {
+    tags.add('ruby');
+    try {
+      if (/\brails\b/i.test(fs.readFileSync(gemfilePath, 'utf8'))) tags.add('rails');
+    } catch {
+      // ignore
+    }
+  }
+  const pubspecPath = path.join(repoRoot, 'pubspec.yaml');
+  if (fs.existsSync(pubspecPath)) {
+    tags.add('dart');
+    try {
+      if (/\bflutter\s*:/i.test(fs.readFileSync(pubspecPath, 'utf8'))) tags.add('flutter');
+    } catch {
+      // ignore
+    }
+  }
+  if (fs.existsSync(path.join(repoRoot, 'Package.swift'))) tags.add('swift');
 
   return [...tags].sort();
 }

@@ -6,8 +6,12 @@ import {
   applyRulePackToRepo,
   detectInstalledClients,
   initProject,
+  installExternalRulePack,
+  installExternalSkill,
   listAvailableRulePacks,
+  listInstalledSkills,
   mergeRulePackIntoConfig,
+  removeExternalSkill,
   saveRulePackFile,
   scanRepoForRulePack,
   uninstallProject,
@@ -195,7 +199,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           'Time-Travel, Multi-Model & Maintenance:',
           '  ckpt | diff | replay | fork | rollback   Invisible Git shadow time-travel',
           '  relay | arena | wt | lock                Cross-model handoff, race & worktrees',
-          '  pack | doctor [--fix] | stats [--by-model] | upgrade | uninstall | hook | sync | mcp',
+          '  pack | skill | doctor [--fix] | stats [--by-model] | upgrade | uninstall | hook | sync | mcp',
           '',
           'Run `lt <command> --help` for full options on any command.',
           '',
@@ -320,6 +324,10 @@ export async function runMainCli(argv: string[]): Promise<void> {
         packHint = `\nTip: inspect or export tailored project rules via \`lt pack scan --save\``;
       } else if (!auto && (!explicitPacks || explicitPacks.length === 0)) {
         packHint = `\nTip: auto-scan & apply project-specific rules anytime via \`lt pack scan --apply\``;
+      }
+      if (res.scannedPack && res.scannedPack.recommendedSkills.length > 0) {
+        const rec = res.scannedPack.recommendedSkills[0]!;
+        packHint += `\nTip: find external ${rec.stack} skills via \`${rec.searchCmd}\` or install any SKILL.md via \`lt skill add <path-or-url>\``;
       }
       printOut(
         res,
@@ -2477,12 +2485,54 @@ export async function runMainCli(argv: string[]): Promise<void> {
   packCmd.command('apply <nameOrPath>').action((nameOrPath: string) => {
     const paths = resolveRepoPaths(globalCwd());
     const res = applyRulePackToRepo(paths, nameOrPath);
+    const skillLines =
+      res.pack.recommendedSkills.length > 0
+        ? '\nRecommended companion skills:\n' +
+          res.pack.recommendedSkills
+            .map(
+              (s) =>
+                `  - ${s.name}${s.description ? ` (${s.description})` : ''} -> lt skill add ${s.source}`,
+            )
+            .join('\n')
+        : '';
     printOut(
       res,
       globalJson(),
-      `Applied rule pack '${res.pack.name}' (+${res.addedRules.length} rules, +${res.addedForbiddenPaths.length} forbidden paths)`,
+      `Applied rule pack '${res.pack.name}' (+${res.addedRules.length} rules, +${res.addedForbiddenPaths.length} forbidden paths)${skillLines}`,
     );
   });
+
+  packCmd
+    .command('add <pathOrUrl>')
+    .description('Install an external YAML/JSON Rule Pack from a local file or HTTPS URL')
+    .option('--global', 'Install to ~/.lattice/packs/ for reuse across all repos', false)
+    .option('--apply', 'Also merge the installed pack into .lattice/lattice.yaml', false)
+    .option('--name <name>', 'Override pack name')
+    .action(async (pathOrUrl: string, opts) => {
+      const paths = resolveRepoPaths(globalCwd());
+      const res = await installExternalRulePack(paths, pathOrUrl, {
+        global: Boolean(opts.global),
+        apply: Boolean(opts.apply),
+        name: opts.name as string | undefined,
+      });
+      const lines = [
+        `Installed rule pack '${res.pack.name}' (${res.scope}) -> ${res.savedPath} (${res.pack.rules.length} rule(s))`,
+      ];
+      if (res.applied) {
+        lines.push(
+          `Applied into .lattice/lattice.yaml (+${res.applied.addedRules} rules, +${res.applied.addedForbiddenPaths} forbidden paths)`,
+        );
+      }
+      if (res.pack.recommendedSkills.length > 0) {
+        lines.push('Recommended companion skills:');
+        for (const s of res.pack.recommendedSkills) {
+          lines.push(
+            `  - ${s.name}${s.description ? ` (${s.description})` : ''} -> lt skill add ${s.source}`,
+          );
+        }
+      }
+      printOut(res, globalJson(), lines.join('\n'));
+    });
 
   packCmd
     .command('scan')
@@ -2542,8 +2592,81 @@ export async function runMainCli(argv: string[]): Promise<void> {
           `  Run \`lt pack scan --apply\` to activate in lattice.yaml, or \`lt pack scan --save\` to export editable YAML.`,
         );
       }
+      if (scanned.recommendedSkills.length > 0) {
+        lines.push('  Recommended external skills (install on demand — zero core bloat):');
+        for (const s of scanned.recommendedSkills) {
+          lines.push(`    · [${s.stack}] \`${s.searchCmd}\`  |  \`${s.installHint}\``);
+        }
+      }
 
       printOut({ ...scanned, savedPath, applied }, globalJson(), lines.join('\n'));
+    });
+
+  const skillCmd = program
+    .command('skill')
+    .description('Manage pluggable external Agent Skills (SKILL.md) across detected AI clients');
+
+  skillCmd.command('list').action(() => {
+    const paths = resolveRepoPaths(globalCwd());
+    const list = listInstalledSkills(paths.worktreeRoot);
+    printOut(
+      list,
+      globalJson(),
+      list.length === 0
+        ? 'No skills installed in this repository.'
+        : list
+            .map(
+              (s) =>
+                `${s.name.padEnd(20)} [${s.builtin ? 'builtin' : 'external'}] (${s.locations.length} client dir(s))${s.description ? ` — ${s.description.slice(0, 72)}` : ''}`,
+            )
+            .join('\n'),
+    );
+  });
+
+  skillCmd
+    .command('add <pathOrUrl>')
+    .description('Install a portable SKILL.md (local file, skill directory, or HTTPS URL)')
+    .option('--name <name>', 'Override skill folder name')
+    .option('--claude', 'Also mirror into .claude/skills')
+    .option('--antigravity', 'Also mirror into .agents/plugins/lattice/skills')
+    .option('--pi', 'Also mirror into .pi/skills')
+    .option('--all', 'Mirror into all client skill directories')
+    .action(async (pathOrUrl: string, opts) => {
+      const paths = resolveRepoPaths(globalCwd());
+      const targets: AdapterTarget[] = [];
+      if (opts.all) {
+        targets.push('claude', 'antigravity', 'pi');
+      } else {
+        if (opts.claude) targets.push('claude');
+        if (opts.antigravity) targets.push('antigravity');
+        if (opts.pi) targets.push('pi');
+      }
+      const res = await installExternalSkill(paths.worktreeRoot, pathOrUrl, {
+        name: opts.name as string | undefined,
+        targets: targets.length > 0 ? targets : undefined,
+      });
+      printOut(
+        res,
+        globalJson(),
+        `Installed external skill '${res.name}' into ${res.installedPaths.length} location(s):\n` +
+          res.installedPaths.map((p) => `  + ${p}`).join('\n'),
+      );
+    });
+
+  skillCmd
+    .command('remove <name>')
+    .description('Remove an installed external skill across all client skill directories')
+    .option('--force', 'Allow removing built-in Lattice skill', false)
+    .action((name: string, opts) => {
+      const paths = resolveRepoPaths(globalCwd());
+      const res = removeExternalSkill(paths.worktreeRoot, name, { force: Boolean(opts.force) });
+      printOut(
+        res,
+        globalJson(),
+        res.removedPaths.length === 0
+          ? `Skill '${res.name}' was not found.`
+          : `Removed skill '${res.name}' from ${res.removedPaths.length} location(s).`,
+      );
     });
 
   program

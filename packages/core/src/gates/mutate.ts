@@ -45,9 +45,9 @@ export interface MutationReport {
 }
 
 const TEST_OR_NON_SOURCE_RE =
-  /(?:^|\/)(?:__tests__|tests?|fixtures?)\/|\.(?:test|spec|d)\.[cm]?[jt]sx?$|\.(?:md|json|ya?ml|css|scss|html|svg|png|lock)$/i;
+  /(?:^|\/)(?:__tests__|tests?|fixtures?|src\/test)\/|\.(?:test|spec|d)\.[cm]?[jt]sx?$|_test\.(?:go|py|rs|dart)$|_spec\.rb$|Tests?\.(?:java|kt|cs|php|swift)$|\.(?:md|json|ya?ml|css|scss|html|svg|png|lock)$/i;
 
-const CODE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|go|rs)$/i;
+const CODE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|php|rb|swift|dart)$/i;
 
 const SKIP_COPY_DIRS = new Set([
   '.git',

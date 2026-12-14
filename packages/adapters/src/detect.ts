@@ -5,8 +5,31 @@ import { defaultConfig, type GateCommand, type LatticeConfig } from '@lattice/co
 import type { AdapterTarget } from './installer.js';
 
 export interface DetectedRepoProfile {
-  ecosystem: 'node' | 'python' | 'go' | 'rust' | 'unknown';
-  packageManager: 'pnpm' | 'npm' | 'yarn' | 'bun' | null;
+  ecosystem:
+    | 'node'
+    | 'python'
+    | 'go'
+    | 'rust'
+    | 'java'
+    | 'dotnet'
+    | 'php'
+    | 'ruby'
+    | 'dart'
+    | 'swift'
+    | 'unknown';
+  packageManager:
+    | 'pnpm'
+    | 'npm'
+    | 'yarn'
+    | 'bun'
+    | 'maven'
+    | 'gradle'
+    | 'dotnet'
+    | 'composer'
+    | 'bundler'
+    | 'pub'
+    | 'swift'
+    | null;
   monorepoWorkspaces: string[];
   suggestedCommands: GateCommand[];
 }
@@ -130,6 +153,134 @@ export function detectRepoProfile(repoRoot: string): DetectedRepoProfile {
       monorepoWorkspaces,
       suggestedCommands: [
         { name: 'cargo-test', cmd: 'cargo test', timeoutSec: 180, requiredFor: ['L1', 'L2'] },
+      ],
+    };
+  }
+
+  if (fs.existsSync(path.join(repoRoot, 'pom.xml'))) {
+    const hasWrapper =
+      fs.existsSync(path.join(repoRoot, 'mvnw')) || fs.existsSync(path.join(repoRoot, 'mvnw.cmd'));
+    return {
+      ecosystem: 'java',
+      packageManager: 'maven',
+      monorepoWorkspaces,
+      suggestedCommands: [
+        {
+          name: 'maven-test',
+          cmd: hasWrapper ? './mvnw test' : 'mvn test',
+          timeoutSec: 240,
+          requiredFor: ['L1', 'L2'],
+        },
+      ],
+    };
+  }
+
+  if (
+    fs.existsSync(path.join(repoRoot, 'build.gradle.kts')) ||
+    fs.existsSync(path.join(repoRoot, 'build.gradle'))
+  ) {
+    const hasWrapper =
+      fs.existsSync(path.join(repoRoot, 'gradlew')) ||
+      fs.existsSync(path.join(repoRoot, 'gradlew.bat'));
+    return {
+      ecosystem: 'java',
+      packageManager: 'gradle',
+      monorepoWorkspaces,
+      suggestedCommands: [
+        {
+          name: 'gradle-test',
+          cmd: hasWrapper ? './gradlew test' : 'gradle test',
+          timeoutSec: 240,
+          requiredFor: ['L1', 'L2'],
+        },
+      ],
+    };
+  }
+
+  try {
+    const rootEntries = fs.readdirSync(repoRoot);
+    if (rootEntries.some((f) => f.endsWith('.csproj') || f.endsWith('.sln'))) {
+      return {
+        ecosystem: 'dotnet',
+        packageManager: 'dotnet',
+        monorepoWorkspaces,
+        suggestedCommands: [
+          { name: 'dotnet-test', cmd: 'dotnet test', timeoutSec: 180, requiredFor: ['L1', 'L2'] },
+        ],
+      };
+    }
+  } catch {
+    // ignore
+  }
+
+  const composerPath = path.join(repoRoot, 'composer.json');
+  if (fs.existsSync(composerPath)) {
+    let testCmd = 'vendor/bin/phpunit';
+    try {
+      const comp = JSON.parse(fs.readFileSync(composerPath, 'utf8')) as {
+        scripts?: Record<string, unknown>;
+      };
+      if (comp.scripts?.test) testCmd = 'composer test';
+    } catch {
+      // ignore
+    }
+    return {
+      ecosystem: 'php',
+      packageManager: 'composer',
+      monorepoWorkspaces,
+      suggestedCommands: [
+        { name: 'php-test', cmd: testCmd, timeoutSec: 180, requiredFor: ['L1', 'L2'] },
+      ],
+    };
+  }
+
+  if (fs.existsSync(path.join(repoRoot, 'Gemfile'))) {
+    const hasSpec = fs.existsSync(path.join(repoRoot, 'spec'));
+    return {
+      ecosystem: 'ruby',
+      packageManager: 'bundler',
+      monorepoWorkspaces,
+      suggestedCommands: [
+        {
+          name: 'ruby-test',
+          cmd: hasSpec ? 'bundle exec rspec' : 'bundle exec rake test',
+          timeoutSec: 180,
+          requiredFor: ['L1', 'L2'],
+        },
+      ],
+    };
+  }
+
+  const pubspecPath = path.join(repoRoot, 'pubspec.yaml');
+  if (fs.existsSync(pubspecPath)) {
+    let isFlutter = false;
+    try {
+      isFlutter = /\bflutter\s*:/i.test(fs.readFileSync(pubspecPath, 'utf8'));
+    } catch {
+      // ignore
+    }
+    return {
+      ecosystem: 'dart',
+      packageManager: 'pub',
+      monorepoWorkspaces,
+      suggestedCommands: [
+        {
+          name: isFlutter ? 'flutter-test' : 'dart-test',
+          cmd: isFlutter ? 'flutter test' : 'dart test',
+          timeoutSec: 180,
+          requiredFor: ['L1', 'L2'],
+        },
+      ],
+    };
+  }
+
+  if (fs.existsSync(path.join(repoRoot, 'Package.swift'))) {
+    return {
+      ecosystem: 'swift',
+      packageManager: 'swift',
+      monorepoWorkspaces,
+      suggestedCommands: [
+        { name: 'swift-test', cmd: 'swift test', timeoutSec: 180, requiredFor: ['L1', 'L2'] },
       ],
     };
   }

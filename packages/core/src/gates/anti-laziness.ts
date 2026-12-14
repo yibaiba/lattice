@@ -13,7 +13,7 @@ export interface AntiLazinessResult {
 }
 
 const TEST_FILE_RE =
-  /(?:^|\/)(?:__tests__\/|tests?\/|.*\.(?:test|spec)\.[cm]?[jt]sx?$|.*_test\.(?:go|py|rs)$)/i;
+  /(?:^|\/)(?:__tests__\/|tests?\/|src\/test\/|.*\.(?:test|spec)\.[cm]?[jt]sx?$|.*_test\.(?:go|py|rs|dart)$|.*_spec\.rb$|.*Tests?\.(?:java|kt|cs|php|swift)$)/i;
 
 // Documentation files frequently quote anti-patterns (e.g., SKILL.md warning against `// ... existing code`).
 // Change Specs have their own dedicated anti-laziness validator in `specs/manage.ts`.
@@ -43,12 +43,24 @@ const UNIMPLEMENTED_PATTERNS: Array<{ re: RegExp; label: string }> = [
     label: 'unimplemented Error stub',
   },
   {
+    re: /\bthrow\s+new\s+(?:UnsupportedOperationException|NotImplementedException)\s*\(/,
+    label: 'Java/C# unimplemented exception stub',
+  },
+  {
     re: /\braise\s+NotImplementedError\b/,
     label: 'Python NotImplementedError stub',
   },
   {
     re: /\b(?:todo|unimplemented)!\s*\(/,
     label: 'Rust todo!/unimplemented! stub',
+  },
+  {
+    re: /\bpanic\s*\(\s*["'`](?:not\s+implemented|unimplemented|todo\b)[^"'`]*["'`]\s*\)/i,
+    label: 'Go unimplemented panic stub',
+  },
+  {
+    re: /\b(?:TODO\s*\(\s*\)|UnimplementedError\s*\(\s*\)|fatalError\s*\(\s*"(?:not\s+implemented|todo)[^"]*"\s*\))/i,
+    label: 'Kotlin/Dart/Swift unimplemented stub',
   },
 ];
 
@@ -61,14 +73,19 @@ const SUPPRESSION_PATTERNS: Array<{ re: RegExp; ruleId: string; label: string }>
     label: 'blanket eslint-disable without specific rule',
   },
   {
+    re: /@SuppressWarnings\s*\(\s*["']all["']\s*\)|#\[allow\s*\(\s*warnings\s*\)\]/i,
+    ruleId: 'no-blanket-warning-suppress',
+    label: 'blanket compiler warning suppression',
+  },
+  {
     re: /\b(?:test|it|describe)\.skip\s*\(|\b(?:xit|xdescribe|xtest)\s*\(|\btest\.todo\s*\(/,
     ruleId: 'no-skipped-test',
     label: 'skipped or todo test',
   },
   {
-    re: /@pytest\.mark\.skip\b/,
+    re: /@pytest\.mark\.skip\b|@(?:Disabled|Ignore)\b|#\[ignore\]|\bt\.Skip\s*\(|\[(?:Fact|Theory)\s*\([^)]*Skip\s*=/,
     ruleId: 'no-skipped-test',
-    label: 'skipped pytest test',
+    label: 'skipped test annotation/directive',
   },
 ];
 

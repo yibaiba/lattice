@@ -14,12 +14,21 @@ import {
 import { z } from 'zod';
 import { detectRepoProfile, type DetectedRepoProfile } from './detect.js';
 
+export const RecommendedSkillSchema = z.object({
+  name: z.string().min(1),
+  source: z.string().min(1),
+  description: z.string().optional(),
+});
+
+export type RecommendedSkill = z.infer<typeof RecommendedSkillSchema>;
+
 export const RulePackSchema = z.object({
   name: z.string().min(1),
   description: z.string().default(''),
   tags: z.array(z.string()).default([]),
   forbiddenPaths: z.array(z.string()).default([]),
   rules: z.array(CustomRuleSchema).default([]),
+  recommendedSkills: z.array(RecommendedSkillSchema).default([]),
 });
 
 export type RulePack = z.infer<typeof RulePackSchema>;
@@ -31,6 +40,7 @@ export const BUILTIN_RULE_PACKS: Record<string, RulePack> = {
       'Strict TypeScript ESM conventions (no eval, warn stray console.log, .js relative imports)',
     tags: ['typescript', 'esm', 'node'],
     forbiddenPaths: [],
+    recommendedSkills: [],
     rules: [
       {
         id: 'pack-ts-no-eval',
@@ -69,6 +79,7 @@ export const BUILTIN_RULE_PACKS: Record<string, RulePack> = {
       'Layered NestJS + Action HTTP API conventions (kernel -> platform -> core -> business -> interaction, GET/POST /api/{Action} only)',
     tags: ['nestjs', 'typescript', 'esm'],
     forbiddenPaths: ['**/.env.production', '**/.env.local'],
+    recommendedSkills: [],
     rules: [
       {
         id: 'pack-nest-action-http-only',
@@ -127,6 +138,7 @@ export const BUILTIN_RULE_PACKS: Record<string, RulePack> = {
     description: 'Python engineering guardrails (no bare except, no eval/exec, no pdb breakpoints)',
     tags: ['python', 'pytest'],
     forbiddenPaths: ['**/.venv/**'],
+    recommendedSkills: [],
     rules: [
       {
         id: 'pack-py-no-bare-except',
@@ -303,12 +315,20 @@ export interface ScannedRuleEvidence {
   reason: string;
 }
 
+export interface ExternalSkillSuggestion {
+  stack: string;
+  searchCmd: string;
+  installHint: string;
+  reason: string;
+}
+
 export interface ScannedRulePackResult {
   repoRoot: string;
   pack: RulePack;
   profile: DetectedRepoProfile;
   stackTags: string[];
   recommendedBuiltinPacks: string[];
+  recommendedSkills: ExternalSkillSuggestion[];
   evidence: ScannedRuleEvidence[];
 }
 
@@ -676,6 +696,50 @@ export function scanRepoForRulePack(
     );
   }
 
+  if (profile.ecosystem === 'java') {
+    addRule(
+      {
+        id: 'scan-java-no-runtime-exec',
+        when: 'pre_edit',
+        paths: ['**/*.java', '**/*.kt'],
+        excludePaths: ['**/src/test/**'],
+        forbidRegex: '\\bRuntime\\.getRuntime\\(\\)\\.exec\\s*\\(',
+        action: 'block',
+        message:
+          'Avoid Runtime.getRuntime().exec(); use ProcessBuilder with explicit argument arrays.',
+        failClosed: true,
+      },
+      'package.json',
+      'Detected JVM build file (pom.xml / build.gradle)',
+    );
+    addRule(
+      {
+        id: 'scan-java-no-sysout',
+        when: 'pre_edit',
+        paths: ['src/main/**/*.java', 'src/main/**/*.kt'],
+        forbidRegex: '\\bSystem\\.(?:out|err)\\.print(?:ln)?\\s*\\(',
+        action: 'warn',
+        message:
+          'Avoid System.out/err in production JVM code; use structured SLF4J/Logback logger.',
+        failClosed: false,
+      },
+      'package.json',
+      'Detected JVM project (Java / Kotlin)',
+    );
+    if (stackTags.includes('spring-boot')) {
+      forbiddenPaths.push(
+        '**/application-prod*.yml',
+        '**/application-prod*.yaml',
+        '**/application-prod*.properties',
+        '**/application-secret*',
+      );
+    }
+  }
+
+  if (profile.ecosystem === 'dotnet') {
+    forbiddenPaths.push('**/appsettings.Production.json', '**/appsettings.Secrets.json');
+  }
+
   if (profile.ecosystem === 'node') {
     forbiddenPaths.push('**/.env.production', '**/.env.local');
   }
@@ -689,12 +753,46 @@ export function scanRepoForRulePack(
     ]),
   ].sort();
 
+  // Recommend external community/team Skills for detected frameworks without bloating Lattice core
+  const SKILL_SUGGESTION_PRIORITY = [
+    'spring-boot',
+    'nestjs',
+    'nextjs',
+    'react',
+    'go',
+    'gin',
+    'rust',
+    'axum',
+    'java',
+    'kotlin',
+    'csharp',
+    'aspnet',
+    'python',
+    'flutter',
+    'laravel',
+    'rails',
+    'swift',
+    'typescript',
+  ];
+  const recommendedSkills: ExternalSkillSuggestion[] = [];
+  for (const tag of SKILL_SUGGESTION_PRIORITY) {
+    if (!tags.includes(tag)) continue;
+    if (recommendedSkills.length >= 3) break;
+    recommendedSkills.push({
+      stack: tag,
+      searchCmd: `npx skills find ${tag}`,
+      installHint: `lt skill add <path-or-https-url>`,
+      reason: `Detected '${tag}' stack — install external domain Skill on demand (0 core bloat)`,
+    });
+  }
+
   const pack: RulePack = {
     name: repoSlug,
     description: `Auto-scanned project rules for ${path.basename(resolvedRoot)} (${tags.join(', ') || profile.ecosystem})`,
     tags,
     forbiddenPaths: [...new Set(forbiddenPaths)],
     rules,
+    recommendedSkills: [],
   };
 
   return {
@@ -703,6 +801,7 @@ export function scanRepoForRulePack(
     profile,
     stackTags: tags,
     recommendedBuiltinPacks,
+    recommendedSkills,
     evidence,
   };
 }
@@ -715,4 +814,80 @@ export function saveRulePackFile(pack: RulePack, filePath: string): string {
     : YAML.stringify(pack, { lineWidth: 100 });
   fs.writeFileSync(abs, content, 'utf8');
   return abs;
+}
+
+export interface InstallRulePackResult {
+  pack: RulePack;
+  savedPath: string;
+  scope: 'repo' | 'global';
+  applied: { addedRules: number; addedForbiddenPaths: number } | null;
+}
+
+/**
+ * Installs an external declarative Rule Pack from a local YAML/JSON file or HTTPS URL,
+ * strictly validating against `RulePackSchema` before saving into `.lattice/packs/` or `~/.lattice/packs/`.
+ */
+export async function installExternalRulePack(
+  paths: RepoPaths,
+  source: string,
+  opts: { global?: boolean; apply?: boolean; name?: string } = {},
+): Promise<InstallRulePackResult> {
+  const trimmed = source.trim();
+  let raw: string;
+  let isJson = false;
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    const parsedUrl = new URL(trimmed);
+    if (
+      parsedUrl.protocol !== 'https:' &&
+      parsedUrl.hostname !== '127.0.0.1' &&
+      parsedUrl.hostname !== 'localhost'
+    ) {
+      throw new Error('Remote rule packs must use https:// (or localhost for local testing).');
+    }
+    const resp = await fetch(trimmed, { signal: AbortSignal.timeout(15_000) });
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch rule pack from ${trimmed} (HTTP ${resp.status})`);
+    }
+    raw = await resp.text();
+    isJson = parsedUrl.pathname.endsWith('.json') || raw.trim().startsWith('{');
+  } else {
+    const absSource = path.resolve(paths.worktreeRoot, trimmed);
+    if (!fs.existsSync(absSource) || !fs.statSync(absSource).isFile()) {
+      throw new Error(`Rule pack file not found: ${absSource}`);
+    }
+    raw = fs.readFileSync(absSource, 'utf8');
+    isJson = absSource.endsWith('.json') || raw.trim().startsWith('{');
+  }
+
+  const parsed: unknown = isJson ? JSON.parse(raw) : YAML.parse(raw);
+  const validated = RulePackSchema.parse(parsed);
+  const finalName = (opts.name ?? validated.name)
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!finalName) {
+    throw new Error('Rule pack name is empty after sanitization.');
+  }
+  const pack: RulePack = { ...validated, name: finalName };
+
+  const scope: 'repo' | 'global' = opts.global ? 'global' : 'repo';
+  const targetDir =
+    scope === 'global'
+      ? path.join(getLatticeHome(), 'packs')
+      : path.join(paths.latticeDir, 'packs');
+  const savedPath = saveRulePackFile(pack, path.join(targetDir, `${finalName}.yaml`));
+
+  let applied: { addedRules: number; addedForbiddenPaths: number } | null = null;
+  if (opts.apply) {
+    const current = loadConfig(paths);
+    const merged = mergeRulePackIntoConfig(current, pack);
+    saveConfig(paths, merged.config);
+    applied = {
+      addedRules: merged.addedRules.length,
+      addedForbiddenPaths: merged.addedForbiddenPaths.length,
+    };
+  }
+
+  return { pack, savedPath, scope, applied };
 }

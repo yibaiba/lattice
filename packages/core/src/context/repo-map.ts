@@ -37,6 +37,12 @@ const SKIP_DIRS = new Set([
   '__pycache__',
   '.venv',
   'venv',
+  'bin',
+  'obj',
+  'vendor',
+  '.gradle',
+  '.dart_tool',
+  '.build',
 ]);
 
 const EXT_LANG: Record<string, string> = {
@@ -51,6 +57,14 @@ const EXT_LANG: Record<string, string> = {
   '.py': 'py',
   '.go': 'go',
   '.rs': 'rs',
+  '.java': 'java',
+  '.kt': 'kt',
+  '.kts': 'kt',
+  '.cs': 'cs',
+  '.php': 'php',
+  '.rb': 'rb',
+  '.swift': 'swift',
+  '.dart': 'dart',
 };
 
 function parseTsClauseSymbols(clause: string): string[] {
@@ -121,6 +135,15 @@ export function extractDetailedImports(content: string, lang: string): Extracted
     const impRe = /(?:^|\n)\s*import\s+([\w.]+)/g;
     while ((m = impRe.exec(content)) !== null) {
       if (m[1]) results.push({ specifier: m[1], symbols: ['*'], kind: 'import' });
+    }
+  } else if (lang === 'java' || lang === 'kt') {
+    const impRe = /(?:^|\n)\s*import\s+(?:static\s+)?([\w.]+)(?:\.\*)?\s*;?/g;
+    let m: RegExpExecArray | null;
+    while ((m = impRe.exec(content)) !== null) {
+      const fqn = m[1];
+      if (!fqn) continue;
+      const sym = fqn.split('.').pop() ?? '*';
+      results.push({ specifier: fqn, symbols: [sym], kind: 'import' });
     }
   }
 
@@ -319,6 +342,87 @@ export function extractSymbolsFromSource(
         exports.push({
           name: stM[2],
           kind: stM[1] === 'enum' ? 'enum' : stM[1] === 'trait' ? 'interface' : 'struct',
+          line: lineNo,
+          signature: line.trim().slice(0, 120),
+        });
+      }
+    } else if (lang === 'java' || lang === 'kt') {
+      const imp = line.match(/^\s*import\s+(?:static\s+)?([\w.]+)\s*;?/);
+      if (imp?.[1]) imports.push(imp[1]);
+      const typeM = line.match(
+        /^\s*(?:public\s+|internal\s+|protected\s+)?(?:abstract\s+|final\s+|sealed\s+|open\s+|data\s+)?(class|interface|enum|record|object)\s+([A-Za-z_][A-Za-z0-9_]*)/,
+      );
+      if (typeM?.[2]) {
+        exports.push({
+          name: typeM[2],
+          kind: typeM[1] === 'interface' ? 'interface' : typeM[1] === 'enum' ? 'enum' : 'class',
+          line: lineNo,
+          signature: line.trim().slice(0, 120),
+        });
+        continue;
+      }
+      const methodM =
+        lang === 'kt'
+          ? line.match(
+              /^\s*(?:public\s+|internal\s+|override\s+)?(?:suspend\s+)?fun\s+(?:<[^>]+>\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/,
+            )
+          : line.match(
+              /^\s*public\s+(?:static\s+|final\s+|synchronized\s+|abstract\s+)?(?:<[^>]+>\s+)?[A-Za-z0-9_<>,?[\]\s]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/,
+            );
+      if (methodM?.[1]) {
+        exports.push({
+          name: methodM[1],
+          kind: 'method',
+          line: lineNo,
+          signature: line.trim().slice(0, 120),
+        });
+      }
+    } else if (lang === 'cs') {
+      const typeM = line.match(
+        /^\s*public\s+(?:static\s+|abstract\s+|sealed\s+|partial\s+)?(class|interface|struct|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)/,
+      );
+      if (typeM?.[2]) {
+        exports.push({
+          name: typeM[2],
+          kind:
+            typeM[1] === 'interface'
+              ? 'interface'
+              : typeM[1] === 'enum'
+                ? 'enum'
+                : typeM[1] === 'struct'
+                  ? 'struct'
+                  : 'class',
+          line: lineNo,
+          signature: line.trim().slice(0, 120),
+        });
+      }
+    } else if (lang === 'php' || lang === 'rb' || lang === 'swift' || lang === 'dart') {
+      const typeM = line.match(
+        /^\s*(?:public\s+|open\s+|abstract\s+|final\s+)?(class|interface|trait|struct|protocol|enum|module|mixin)\s+([A-Za-z_][A-Za-z0-9_]*)/,
+      );
+      if (typeM?.[2]) {
+        exports.push({
+          name: typeM[2],
+          kind:
+            typeM[1] === 'interface' || typeM[1] === 'protocol' || typeM[1] === 'trait'
+              ? 'interface'
+              : typeM[1] === 'enum'
+                ? 'enum'
+                : typeM[1] === 'struct'
+                  ? 'struct'
+                  : 'class',
+          line: lineNo,
+          signature: line.trim().slice(0, 120),
+        });
+        continue;
+      }
+      const fnM = line.match(
+        /^\s*(?:public\s+)?(?:static\s+)?(?:async\s+)?(?:function|def|func)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/,
+      );
+      if (fnM?.[1] && !fnM[1].startsWith('_')) {
+        exports.push({
+          name: fnM[1],
+          kind: 'function',
           line: lineNo,
           signature: line.trim().slice(0, 120),
         });

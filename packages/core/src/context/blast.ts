@@ -29,7 +29,8 @@ export interface BlastRadiusReport {
   suggestedContextRefs: string[];
 }
 
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+const TEST_FILE_RE =
+  /(?:^|\/)(?:__tests__|tests?|spec|src\/test)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|_test\.(?:go|py|rs|dart)$|_spec\.rb$|Tests?\.(?:java|kt|cs|php|swift)$/i;
 
 function isTestFile(relPath: string): boolean {
   return TEST_FILE_RE.test(relPath);

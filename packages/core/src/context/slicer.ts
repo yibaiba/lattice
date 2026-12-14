@@ -145,7 +145,7 @@ export function sliceReference(repoRoot: string, ref: string, maxBytes = 4096): 
   } else if (mode === 'symbol') {
     const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const symRe = new RegExp(
-      `(?:^|\\s)(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?(?:function|class|interface|type|const|let|enum|def|func|struct|trait)\\s+${escaped}\\b`,
+      `(?:^|\\s)(?:export\\s+)?(?:default\\s+)?(?:public\\s+|internal\\s+|protected\\s+|open\\s+|abstract\\s+|final\\s+|sealed\\s+|data\\s+|static\\s+)?(?:async\\s+|suspend\\s+)?(?:function|class|interface|type|const|let|enum|def|func|fun|fn|struct|trait|record|protocol|module|mixin)\\s+${escaped}\\b|\\b(?:public|protected|internal)\\s+(?:static\\s+|final\\s+)?[A-Za-z0-9_<>,?\\[\\]]+\\s+${escaped}\\s*\\(`,
     );
     const foundIdx = lines.findIndex((l) => symRe.test(l));
     if (foundIdx === -1) {
