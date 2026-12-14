@@ -427,6 +427,16 @@ export function completeStep(
 ): TaskRecord {
   const task = getTaskById(db, taskId);
   if (!task) throw new Error(`Task not found: ${taskId}`);
+  if (task.status === 'draft') {
+    throw new Error(
+      `Cannot complete step on draft task ${task.id}. Validate & lock spec via 'lt spec ready ${task.id}' and claim first.`,
+    );
+  }
+  if (task.rigor === 'L2' && !ACTIVE_STATUSES.has(task.status)) {
+    throw new Error(
+      `Cannot complete step on unclaimed L2 task ${task.id} (status: ${task.status}). Run 'lt task claim ${task.id}' first.`,
+    );
+  }
   const step = task.steps.find((s) => s.id === stepId);
   if (!step) throw new Error(`Step ${stepId} not found on task ${taskId}`);
 
@@ -662,6 +672,17 @@ export function submitTask(
 ): TaskRecord {
   const task = getTaskById(db, params.taskId);
   if (!task) throw new Error(`Task not found: ${params.taskId}`);
+
+  if (task.status === 'draft') {
+    throw new Error(
+      `Cannot submit draft task ${task.id}. Validate & lock spec via 'lt spec ready ${task.id}' and claim first.`,
+    );
+  }
+  if (task.rigor === 'L2' && !ACTIVE_STATUSES.has(task.status)) {
+    throw new Error(
+      `Cannot submit L2 task ${task.id} in status '${task.status}'. Claim and implement the task first ('lt task claim ${task.id}').`,
+    );
+  }
 
   const incompleteStep = getNextStep(task);
   if (incompleteStep) {

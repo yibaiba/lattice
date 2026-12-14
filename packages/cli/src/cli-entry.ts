@@ -928,17 +928,67 @@ export async function runMainCli(argv: string[]): Promise<void> {
     });
 
   specCmd
-    .command('ready <taskId>')
-    .description('Atomically sync, strictly validate, and lock a change spec into ready status')
+    .command('ready [taskId]')
+    .description(
+      'Atomically sync, strictly validate, and lock a change spec (or --all drafts) into ready status',
+    )
+    .option('--all', 'Promote all draft tasks that pass validation to ready', false)
     .option('--role <role>', 'Role', 'architect')
     .option('--actor <actor>', 'Actor')
-    .action((taskId: string, opts) => {
+    .action((taskId: string | undefined, opts) => {
       const { paths, config, identity, db } = openCtx(globalCwd());
       try {
+        const actor = (opts.actor as string | undefined) ?? identity.actor;
+        const role = opts.role as Role;
+        if (opts.all) {
+          const drafts = listAllTasks(db).filter((t) => t.status === 'draft');
+          if (drafts.length === 0) {
+            printOut({ promoted: [], failed: [] }, globalJson(), 'No draft tasks to promote.');
+            return;
+          }
+          const promoted: Array<{ taskId: string; specHash: string; warns: number }> = [];
+          const failed: Array<{ taskId: string; error: string }> = [];
+          for (const d of drafts) {
+            try {
+              const res = promoteChangeSpecToReady(db, paths, config, {
+                taskId: d.id,
+                actor,
+                role,
+              });
+              promoted.push({
+                taskId: res.task.id,
+                specHash: res.sync.specHash,
+                warns: res.validation.summary.warns,
+              });
+            } catch (err) {
+              failed.push({
+                taskId: d.id,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+          printOut(
+            { promoted, failed },
+            globalJson(),
+            [
+              `Promoted ${promoted.length}/${drafts.length} draft spec(s) to ready:`,
+              ...promoted.map(
+                (p) =>
+                  `  OK   ${p.taskId} -> ready (hash ${p.specHash.slice(0, 10)}, ${p.warns} warn(s))`,
+              ),
+              ...failed.map((f) => `  FAIL ${f.taskId}: ${f.error}`),
+            ].join('\n'),
+          );
+          if (failed.length > 0) process.exitCode = 1;
+          return;
+        }
+        if (!taskId) {
+          throw new Error('Specify <taskId> or pass --all to promote all draft specs.');
+        }
         const res = promoteChangeSpecToReady(db, paths, config, {
           taskId,
-          actor: (opts.actor as string | undefined) ?? identity.actor,
-          role: opts.role as Role,
+          actor,
+          role,
         });
         printOut(
           res,

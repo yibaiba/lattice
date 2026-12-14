@@ -678,8 +678,22 @@ export function computeNextAction(
   }
 
   // 5. Draft L2 specs waiting to be validated & locked
-  const draft = allTasks.find((t) => t.status === 'draft');
+  const drafts = allTasks.filter((t) => t.status === 'draft');
+  const draft = drafts[0];
   if (draft) {
+    if (drafts.length > 1) {
+      return {
+        priority: 'action',
+        headline: `Validate and lock ${drafts.length} draft L2 specs (${drafts
+          .slice(0, 3)
+          .map((d) => d.id)
+          .join(', ')})`,
+        reason: 'L2 drafts must pass anti-laziness validation & grounding before claiming.',
+        command: 'lt spec ready --all',
+        taskId: draft.id,
+        secondaryCommands: [`lt spec ready ${draft.id}`, `lt spec validate ${draft.id}`],
+      };
+    }
     return {
       priority: 'action',
       headline: `Validate and lock draft spec ${draft.id}: ${draft.title}`,
@@ -697,15 +711,16 @@ export function computeNextAction(
     const wavePlan = computeExecutionWaves(allTasks, { includeDraft: false });
     const runnableWave = wavePlan.waves[0]?.tasks.filter((t) => t.runnableNow) ?? [];
     if (runnableWave.length >= 2) {
+      const waveLead = runnableWave[0]!;
       return {
         priority: 'action',
         headline: `Dispatch ${runnableWave.length} non-conflicting ready tasks in Wave 1`,
         reason: `Parallel-safe tasks: ${runnableWave.map((t) => t.id).join(', ')}.`,
         command: 'lt wave plan',
-        taskId: ready.id,
+        taskId: waveLead.id,
         secondaryCommands: [
           `lt wave run --target claude --auto-merge`,
-          `lt task claim ${ready.id}`,
+          `lt task claim ${waveLead.id}`,
         ],
       };
     }

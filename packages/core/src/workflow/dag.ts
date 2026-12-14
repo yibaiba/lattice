@@ -168,15 +168,43 @@ export function computeExecutionWaves(
   const waves: ExecutionWave[] = [];
   const unscheduled: Array<{ id: string; reason: string }> = [];
 
+  // Precompute reverse adjacency & downstream critical-path depth so bottleneck tasks
+  // that unlock downstream work win earlier waves over leaf tasks when allowGlobs overlap
+  const dependents = new Map<string, string[]>();
+  for (const t of pending) {
+    for (const depId of t.dependsOn) {
+      if (!remaining.has(depId)) continue;
+      const list = dependents.get(depId) ?? [];
+      list.push(t.id);
+      dependents.set(depId, list);
+    }
+  }
+  const criticalDepthMemo = new Map<string, number>();
+  const getCriticalDepth = (id: string): number => {
+    const cached = criticalDepthMemo.get(id);
+    if (cached !== undefined) return cached;
+    const children = dependents.get(id) ?? [];
+    const depth =
+      children.length === 0 ? 0 : 1 + Math.max(...children.map((cid) => getCriticalDepth(cid)));
+    criticalDepthMemo.set(id, depth);
+    return depth;
+  };
+
   // Track which tasks were deferred by conflict from a previous frontier
   const deferredReasons = new Map<string, Set<string>>();
 
   let waveIndex = 1;
   while (remaining.size > 0) {
-    // Collect all remaining tasks whose dependencies are satisfied
+    // Collect all remaining tasks whose dependencies are satisfied, prioritized by critical path
     const frontier = [...remaining.values()]
       .filter((t) => t.dependsOn.every((depId) => scheduled.has(depId)))
-      .sort((a, b) => a.id.localeCompare(b.id));
+      .sort((a, b) => {
+        const depthDiff = getCriticalDepth(b.id) - getCriticalDepth(a.id);
+        if (depthDiff !== 0) return depthDiff;
+        const fanDiff = (dependents.get(b.id)?.length ?? 0) - (dependents.get(a.id)?.length ?? 0);
+        if (fanDiff !== 0) return fanDiff;
+        return a.id.localeCompare(b.id);
+      });
 
     if (frontier.length === 0) {
       for (const stuck of remaining.values()) {

@@ -236,7 +236,15 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
       );
       const taskId = report.taskId ?? evt.taskId;
       if (taskId) {
-        const nextStatus = report.passed ? 'gated' : undefined;
+        // Only promote status to 'gated' when task is already actively being implemented;
+        // never let a passing gate bypass 'draft' / 'ready' / 'open' workflow states.
+        const existingRow = db.prepare('SELECT status FROM tasks WHERE id = ?').get(taskId) as
+          { status: string } | undefined;
+        const canPromoteToGated =
+          report.passed &&
+          existingRow &&
+          ['claimed', 'in_progress', 'rework', 'gated'].includes(existingRow.status);
+        const nextStatus = canPromoteToGated ? 'gated' : undefined;
         db.prepare(
           `UPDATE tasks SET
              last_gate_sha = ?,

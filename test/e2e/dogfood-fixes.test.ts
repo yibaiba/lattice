@@ -9,8 +9,11 @@ import {
   buildTaskExplainBrief,
   claimTask,
   completeStep,
+  computeExecutionWaves,
+  computeNextAction,
   createTask,
   findUnmodifiedDownstreamCallers,
+  getTaskById,
   indexSingleRepoFile,
   loadConfig,
   openStateDb,
@@ -246,5 +249,135 @@ describe('Dogfooding Fixes: Markdown Anti-Laziness, Clean CLI Errors, Review Sho
     );
     expect(ver.status).toBe(0);
     expect(ver.stdout).toContain('Recorded verify (approve)');
+  });
+
+  it('closes L2 draft/unclaimed bypass, prioritizes critical-path waves, aligns lt next, and supports lt spec ready --all', () => {
+    const repo = makeTempRepo('lattice-dogfood-sm-');
+    initProject({ cwd: repo, targets: ['claude'], auto: true, actor: 'alice' });
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'chore: init lattice']);
+
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      // 1. L2 draft task MUST reject completeStep, MUST NOT be promoted to 'gated' by gate, and MUST reject submitTask
+      createTask(db, paths, config, {
+        id: 'T-DRAFT-L2',
+        title: 'Unvalidated L2 draft',
+        rigor: 'L2',
+        allow: ['src/**'],
+        steps: [{ id: 'S1', title: 'Step 1' }],
+        actor: 'alice',
+      });
+      expect(() => completeStep(db, paths, config, 'T-DRAFT-L2', 'S1', 'alice')).toThrow(
+        /draft task T-DRAFT-L2/,
+      );
+      runDeterministicGate(db, paths, config, { taskId: 'T-DRAFT-L2', actor: 'alice' });
+      expect(getTaskById(db, 'T-DRAFT-L2')?.status).toBe('draft');
+      expect(() => submitTask(db, paths, config, { taskId: 'T-DRAFT-L2', actor: 'alice' })).toThrow(
+        /draft task T-DRAFT-L2/,
+      );
+
+      // Even after ready, unclaimed L2 MUST reject completeStep and submitTask until claimed!
+      transitionTask(db, paths, config, 'T-DRAFT-L2', 'ready', 'alice', 'architect');
+      expect(() => completeStep(db, paths, config, 'T-DRAFT-L2', 'S1', 'alice')).toThrow(
+        /unclaimed L2 task T-DRAFT-L2/,
+      );
+      expect(() => submitTask(db, paths, config, { taskId: 'T-DRAFT-L2', actor: 'alice' })).toThrow(
+        /Claim and implement/,
+      );
+
+      // 2. Critical-path wave priority: T-TAX unlocks T-CHECKOUT while T-DISCOUNT is a leaf overlapping src/billing/**
+      const wp = computeExecutionWaves([
+        {
+          id: 'T-DISCOUNT',
+          title: 'Leaf discount',
+          rigor: 'L1',
+          status: 'open',
+          dependsOn: [],
+          allowGlobs: ['src/billing/**'],
+        },
+        {
+          id: 'T-EMAIL',
+          title: 'Receipt email',
+          rigor: 'L1',
+          status: 'open',
+          dependsOn: [],
+          allowGlobs: ['src/notify/**'],
+        },
+        {
+          id: 'T-TAX',
+          title: 'Critical tax helper',
+          rigor: 'L1',
+          status: 'open',
+          dependsOn: [],
+          allowGlobs: ['src/billing/**'],
+        },
+        {
+          id: 'T-CHECKOUT',
+          title: 'Checkout fan-in',
+          rigor: 'L1',
+          status: 'open',
+          dependsOn: ['T-TAX', 'T-EMAIL'],
+          allowGlobs: ['src/checkout.mjs'],
+        },
+      ]);
+      // Compresses 3 waves down to 2 waves by running critical-path T-TAX ahead of leaf T-DISCOUNT!
+      expect(wp.waves).toHaveLength(2);
+      expect(wp.waves[0]!.tasks.map((t) => t.id).sort()).toEqual(['T-EMAIL', 'T-TAX']);
+      expect(wp.waves[1]!.tasks.map((t) => t.id).sort()).toEqual(['T-CHECKOUT', 'T-DISCOUNT']);
+
+      // 3. Batch `lt spec ready --all` + `lt next` alignment
+      transitionTask(db, paths, config, 'T-DRAFT-L2', 'archived', 'alice', 'admin');
+      createTask(db, paths, config, {
+        id: 'T-D1',
+        title: 'Valid draft 1',
+        rigor: 'L2',
+        goal: 'Add helper 1 cleanly',
+        allow: ['src/a.mjs'],
+        steps: [{ id: 'S1', title: 'Write helper 1' }],
+        acs: [{ id: 'AC-1', text: 'Tests pass', verify: 'node --test math.test.mjs' }],
+        actor: 'alice',
+      });
+      createTask(db, paths, config, {
+        id: 'T-D2',
+        title: 'Valid draft 2',
+        rigor: 'L2',
+        goal: 'Add helper 2 cleanly',
+        allow: ['src/b.mjs'],
+        steps: [{ id: 'S1', title: 'Write helper 2' }],
+        acs: [{ id: 'AC-1', text: 'Tests pass', verify: 'node --test math.test.mjs' }],
+        actor: 'alice',
+      });
+
+      const nextDraft = computeNextAction(db, paths, config, 'alice');
+      expect(nextDraft.command).toBe('lt spec ready --all');
+    } finally {
+      db.close();
+    }
+
+    const readyAll = spawnSync(
+      process.execPath,
+      [BIN_PATH, '--cwd', repo, '--json', 'spec', 'ready', '--all'],
+      { encoding: 'utf8' },
+    );
+    expect(readyAll.status).toBe(0);
+    const parsed = JSON.parse(readyAll.stdout) as {
+      promoted: Array<{ taskId: string }>;
+      failed: unknown[];
+    };
+    expect(parsed.failed).toHaveLength(0);
+    expect(parsed.promoted.map((p) => p.taskId).sort()).toEqual(['T-D1', 'T-D2']);
+
+    // Verify `lt next` aligns secondary claim target with runnableWave[0]
+    const db2 = openStateDb(paths.stateDbPath);
+    try {
+      const nextWave = computeNextAction(db2, paths, config, 'alice');
+      expect(nextWave.command).toBe('lt wave plan');
+      expect(nextWave.secondaryCommands).toContain(`lt task claim ${nextWave.taskId}`);
+    } finally {
+      db2.close();
+    }
   });
 });
