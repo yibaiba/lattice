@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -10,6 +11,7 @@ import {
   buildSurgicalBrief,
   classifyModelToProfile,
   createTask,
+  detectPreferredOllamaRunner,
   evaluateHookEvent,
   loadConfig,
   loadLocalIdentity,
@@ -23,6 +25,7 @@ import {
   resolveEffectiveProfile,
   resolveEffectiveRoute,
   resolveRepoPaths,
+  resolveWindowsShimExec,
   runDeterministicGate,
   runExecutionWave,
   runRepoDoctor,
@@ -830,11 +833,13 @@ execFileSync('git', ['commit', '-m', 'feat: mul'], { cwd: process.cwd() });
         'utf8',
       );
 
-      // 3. Boot War Room HTTP server on ephemeral loopback port and test interactive APIs
-      const srv = await startWarRoomServer({ cwd: repo, port: 0 });
+      // 3. Boot War Room HTTP server (test-only allowCommandOverride for live wave test)
+      const srv = await startWarRoomServer({ cwd: repo, port: 0, allowCommandOverride: true });
       try {
         const htmlRes = await fetch(srv.url + '/');
         expect(htmlRes.status).toBe(200);
+        expect(htmlRes.headers.get('x-frame-options')).toBe('DENY');
+        expect(htmlRes.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
         const htmlText = await htmlRes.text();
         expect(htmlText).toContain('id="control-bar"');
         expect(htmlText).toContain('id="route-dialog"');
@@ -948,6 +953,160 @@ execFileSync('git', ['commit', '-m', 'feat: mul'], { cwd: process.cwd() });
       } finally {
         await srv.close();
       }
+    } finally {
+      if (prevHome === undefined) delete process.env.LATTICE_HOME;
+      else process.env.LATTICE_HOME = prevHome;
+    }
+  });
+
+  it('guards security & audit fixes: War Room Host/repo/commandOverride blocking, wave claim release on exit!=0, live model family priority, Windows shim resolution, and Ollama runner auto-detect', async () => {
+    const repo = makeTempGitRepo();
+    const uninitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-uninit-ui-'));
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-home-audit-'));
+    const fakeBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-bin-'));
+    temps.push(repo, uninitDir, fakeHome, fakeBinDir);
+    const prevHome = process.env.LATTICE_HOME;
+    process.env.LATTICE_HOME = fakeHome;
+
+    try {
+      initProject({ cwd: repo, targets: ['claude'], actor: 'dev', modelFamily: 'claude' });
+      const paths = resolveRepoPaths(repo);
+      const cfg = loadConfig(paths);
+      cfg.gates.commands = [];
+      saveConfig(paths, cfg);
+
+      // 1. War Room default server rejects commandOverride, non-loopback Host (DNS rebinding), and unregistered repo paths
+      const lockedSrv = await startWarRoomServer({ cwd: repo, port: 0 });
+      try {
+        // 1a. commandOverride blocked by default (403)
+        const cmdRes = await fetch(lockedSrv.url + '/api/RunWave', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repo, dryRun: false, commandOverride: 'echo pwned' }),
+        });
+        expect(cmdRes.status).toBe(403);
+
+        // 1b. Non-loopback Host header blocked on GET (DNS rebinding defense)
+        const dnsRebindStatus = await new Promise<number>((resolve, reject) => {
+          const req = http.request(
+            {
+              host: lockedSrv.host,
+              port: lockedSrv.port,
+              path: '/api/GetSnapshot',
+              method: 'GET',
+              headers: { Host: 'evil.example:4173' },
+            },
+            (res) => {
+              res.resume();
+              resolve(res.statusCode ?? 0);
+            },
+          );
+          req.on('error', reject);
+          req.end();
+        });
+        expect(dnsRebindStatus).toBe(403);
+
+        // 1c. Unregistered/uninitialized repo rejected on both GET and POST without creating .lattice/
+        const badSnap = await fetch(
+          lockedSrv.url + '/api/GetSnapshot?repo=' + encodeURIComponent(uninitDir),
+        );
+        expect(badSnap.status).toBe(403);
+        expect(fs.existsSync(path.join(uninitDir, '.lattice'))).toBe(false);
+
+        const badMode = await fetch(lockedSrv.url + '/api/SetMode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repo: uninitDir, mode: 'quiet', scope: 'local' }),
+        });
+        expect(badMode.status).toBe(403);
+        expect(fs.existsSync(path.join(uninitDir, '.lattice'))).toBe(false);
+      } finally {
+        await lockedSrv.close();
+      }
+
+      // 2. Wave worker exiting non-zero releases task claim immediately so user can retry `lt wave`
+      const db = openStateDb(paths.stateDbPath);
+      try {
+        createTask(db, paths, cfg, {
+          id: 'T-FAIL-REL',
+          title: 'Failing worker releases claim',
+          rigor: 'L1',
+          allow: ['src/util/**'],
+          steps: [{ id: 'S1', title: 'Step 1' }],
+          acs: [
+            { id: 'AC-1', text: 'ok', kind: 'functional', verify: 'node -e "process.exit(0)"' },
+          ],
+          actor: 'dev',
+        });
+        git(repo, ['add', '.']);
+        git(repo, ['commit', '-m', 'add failing wave task']);
+
+        const failWave = await runExecutionWave(db, paths, cfg, {
+          target: 'claude',
+          commandOverride: `${JSON.stringify(process.execPath)} -e "process.exit(2)"`,
+          autoMerge: false,
+        });
+        const failOutcome = failWave.wavesExecuted[0]?.outcomes.find(
+          (o) => o.taskId === 'T-FAIL-REL',
+        );
+        expect(failOutcome?.status).toBe('relay_failed');
+        expect(failOutcome?.finalTaskStatus).toBe('open');
+
+        // 3. Live model/client family overrides stale identity.modelFamily, and gemini-3.1-pro -> frontier
+        expect(classifyModelToProfile('gemini-3.1-pro')).toBe('frontier');
+        const identity = loadLocalIdentity(paths);
+        expect(identity.modelFamily).toBe('claude');
+        const codexLive = resolveEffectiveProfile(db, paths, cfg, identity, null, {
+          client: 'codex',
+          modelId: 'gpt-6.3-astra',
+        });
+        expect(codexLive.modelFamily).toBe('openai');
+        expect(codexLive.profile).toBe('frontier');
+
+        // Claude proxying local Ollama model maps to `other` rather than misattributing to `claude`
+        const localViaClaude = resolveEffectiveProfile(db, paths, cfg, identity, null, {
+          client: 'claude',
+          modelId: 'ollama/qwen2.5-coder:14b',
+        });
+        expect(localViaClaude.modelFamily).toBe('other');
+        expect(localViaClaude.profile).toBe('guided');
+      } finally {
+        db.close();
+      }
+
+      // 4. Windows `.cmd` npm (`%dp0%`) and pnpm/install.ps1 (`%~dp0`) shims resolve directly to `node <script.js>`
+      const shimTarget = path.join(fakeBinDir, 'node_modules', 'demo', 'cli.mjs');
+      fs.mkdirSync(path.dirname(shimTarget), { recursive: true });
+      fs.writeFileSync(shimTarget, 'console.log("ok");\n', 'utf8');
+      fs.writeFileSync(
+        path.join(fakeBinDir, 'demo-agent.cmd'),
+        '@ECHO off\r\nnode "%~dp0\\node_modules\\demo\\cli.mjs" %*\r\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(fakeBinDir, 'npm-agent.cmd'),
+        '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\demo\\cli.mjs" %*\r\n',
+        'utf8',
+      );
+      expect(resolveWindowsShimExec('demo-agent', fakeBinDir, '/mock/bin/node')).toEqual({
+        file: '/mock/bin/node',
+        prefixArgs: [shimTarget],
+      });
+      expect(resolveWindowsShimExec('npm-agent', fakeBinDir, '/mock/bin/node')).toEqual({
+        file: '/mock/bin/node',
+        prefixArgs: [shimTarget],
+      });
+
+      // 5. `detectPreferredOllamaRunner` picks installed runner (`pi` > `opencode` > `ollama`)
+      const onlyOllamaDir = path.join(fakeBinDir, 'only-ollama');
+      fs.mkdirSync(onlyOllamaDir, { recursive: true });
+      fs.writeFileSync(path.join(onlyOllamaDir, 'ollama'), '#!/bin/sh\n', 'utf8');
+      expect(detectPreferredOllamaRunner({ pathEnv: onlyOllamaDir })).toBe('ollama');
+      fs.writeFileSync(path.join(onlyOllamaDir, 'opencode'), '#!/bin/sh\n', 'utf8');
+      expect(detectPreferredOllamaRunner({ pathEnv: onlyOllamaDir })).toBe('opencode');
+      fs.writeFileSync(path.join(onlyOllamaDir, 'pi'), '#!/bin/sh\n', 'utf8');
+      expect(detectPreferredOllamaRunner({ pathEnv: onlyOllamaDir })).toBe('pi');
+      expect(detectPreferredOllamaRunner({ pathEnv: '' })).toBe('pi');
     } finally {
       if (prevHome === undefined) delete process.env.LATTICE_HOME;
       else process.env.LATTICE_HOME = prevHome;

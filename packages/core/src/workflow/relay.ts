@@ -1,4 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { buildSurgicalBrief } from '../context/brief.js';
 import { buildTaskExplainBrief } from '../context/explain.js';
@@ -345,12 +347,75 @@ function extractVerdictJson(raw: string): {
   };
 }
 
+/**
+ * Resolves a Windows `.cmd`/`.bat` npm/pnpm CLI shim (or `.exe`) to a direct executable so
+ * multi-line prompts are passed via `CreateProcessW` without `cmd.exe` newline truncation or
+ * shell metacharacter expansion.
+ */
+export function resolveWindowsShimExec(
+  command: string,
+  pathEnv: string = process.env.PATH ?? '',
+  nodeExecPath: string = process.execPath,
+): { file: string; prefixArgs: string[] } | null {
+  const candidates: string[] = [];
+  const hasSep = command.includes('/') || command.includes('\\');
+  if (hasSep) {
+    candidates.push(command);
+    if (!/\.(?:exe|cmd|bat)$/i.test(command)) {
+      candidates.push(`${command}.exe`, `${command}.cmd`, `${command}.bat`);
+    }
+  } else {
+    const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+    for (const dir of dirs) {
+      candidates.push(
+        path.join(dir, `${command}.exe`),
+        path.join(dir, `${command}.cmd`),
+        path.join(dir, `${command}.bat`),
+      );
+    }
+  }
+
+  for (const cand of candidates) {
+    try {
+      if (!fs.existsSync(cand) || !fs.statSync(cand).isFile()) continue;
+      if (/\.exe$/i.test(cand)) {
+        return { file: cand, prefixArgs: [] };
+      }
+      if (/\.(?:cmd|bat)$/i.test(cand)) {
+        const stat = fs.statSync(cand);
+        if (stat.size > 16 * 1024) continue;
+        const raw = fs.readFileSync(cand, 'utf8');
+        const m = raw.match(/"(?:%dp0%|%~dp0)[\\/]*([^"\r\n]+\.(?:m|c)?js)"/i);
+        if (m?.[1]) {
+          const relScript = m[1].replace(/\\/g, path.sep);
+          const resolvedScript = path.resolve(path.dirname(cand), relScript);
+          if (fs.existsSync(resolvedScript) && fs.statSync(resolvedScript).isFile()) {
+            return { file: nodeExecPath, prefixArgs: [resolvedScript] };
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable candidates and continue searching
+    }
+  }
+  return null;
+}
+
 function buildPlatformExec(command: string, args: string[]): { file: string; args: string[] } {
   if (process.platform === 'win32' && !/\.exe$/i.test(command)) {
-    // Route npm-installed .cmd/.bat CLI shims through cmd.exe without DEP0190 shell+args warning
+    const direct = resolveWindowsShimExec(command);
+    if (direct) {
+      return {
+        file: direct.file,
+        args: [...direct.prefixArgs, ...args],
+      };
+    }
+    // Fallback for custom non-Node .bat/.cmd wrappers: flatten raw newlines so cmd.exe cannot
+    // split commands mid-prompt (full multi-line prompt is also passed via LATTICE_RELAY_PROMPT & stdin)
+    const safeArgs = args.map((a) => a.replace(/\r?\n/g, ' '));
     return {
       file: process.env.ComSpec || 'cmd.exe',
-      args: ['/d', '/s', '/c', command, ...args],
+      args: ['/d', '/s', '/c', command, ...safeArgs],
     };
   }
   return { file: command, args };

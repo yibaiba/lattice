@@ -530,7 +530,7 @@ export function renderWarRoomHtml(): string {
   </dialog>
 
   <script type="module">
-    const state = { repo: null, tab: 'tasks', selectedTaskId: null, snapshot: null, sse: null, workerSse: null, wavePoll: null, draftFindings: [] };
+    const state = { repo: null, tab: 'tasks', selectedTaskId: null, snapshot: null, sse: null, workerSse: null, wavePoll: null, toastTimer: null, draftFindings: [] };
 
     const $ = (id) => document.getElementById(id);
     const el = (tag, attrs = {}, children = []) => {
@@ -551,7 +551,14 @@ export function renderWarRoomHtml(): string {
       const t = $('toast');
       t.textContent = msg;
       t.classList.remove('hidden');
-      setTimeout(() => t.classList.add('hidden'), 4000);
+      if (typeof document.ariaNotify === 'function') {
+        try { document.ariaNotify(msg); } catch {}
+      }
+      if (state.toastTimer) clearTimeout(state.toastTimer);
+      state.toastTimer = setTimeout(() => {
+        t.classList.add('hidden');
+        state.toastTimer = null;
+      }, 4000);
     }
 
     async function apiGet(url) {
@@ -722,9 +729,26 @@ export function renderWarRoomHtml(): string {
             className: 'repo-btn',
             'aria-current': r.repoRoot === snap.activeRepo.repoRoot ? 'true' : 'false',
             onClick: () => {
+              if (state.repo === r.repoRoot) return;
               state.repo = r.repoRoot;
               state.selectedTaskId = null;
-              loadSnapshot();
+              state.draftFindings = [];
+              if (state.workerSse) {
+                state.workerSse.close();
+                state.workerSse = null;
+              }
+              if (state.wavePoll) {
+                clearInterval(state.wavePoll);
+                state.wavePoll = null;
+              }
+              const previewEl = $('wave-preview-bar');
+              previewEl.textContent = '';
+              previewEl.classList.add('hidden');
+              $('mem-search-results').replaceChildren();
+              $('task-detail').replaceChildren(
+                el('p', { className: 'muted', text: 'Select a task to inspect Explain Brief, Flight Replay, or record an Approve/Reject verdict.' })
+              );
+              loadSnapshot().catch((e) => showToast('Error: ' + e.message));
               connectSse();
             },
           }, [
@@ -1150,11 +1174,16 @@ export function renderWarRoomHtml(): string {
             'aria-pressed': prof.mode === m ? 'true' : 'false',
             text: m[0].toUpperCase() + m.slice(1),
             onClick: async () => {
+              const btns = [...modeGroup.querySelectorAll('button')];
+              btns.forEach((b) => { b.disabled = true; });
               try {
                 const res = await apiPost('/api/SetMode', { repo: state.repo, mode: m, scope: 'local' });
                 showToast('Harness mode set to ' + res.mode + ' -> profile ' + res.profile.profile);
                 await loadSnapshot();
-              } catch (e) { showToast('Mode error: ' + e.message); }
+              } catch (e) {
+                btns.forEach((b) => { b.disabled = false; });
+                showToast('Mode error: ' + e.message);
+              }
             },
           })
         )
@@ -1173,12 +1202,18 @@ export function renderWarRoomHtml(): string {
         text: job.running ? 'Wave Running…' : 'Run Wave',
         ...(job.running ? { disabled: 'true' } : {}),
         onClick: async () => {
+          waveBtn.disabled = true;
+          waveBtn.textContent = 'Starting…';
           try {
             const res = await apiPost('/api/RunWave', { repo: state.repo, dryRun: false });
             showToast('Wave dispatched (' + res.route.l1Worker + (res.route.l2Worker !== res.route.l1Worker ? '/' + res.route.l2Worker : '') + ')');
             startWavePolling();
             await loadSnapshot();
-          } catch (e) { showToast('Wave error: ' + e.message); }
+          } catch (e) {
+            waveBtn.disabled = false;
+            waveBtn.textContent = 'Run Wave';
+            showToast('Wave error: ' + e.message);
+          }
         },
       });
 
@@ -1187,6 +1222,8 @@ export function renderWarRoomHtml(): string {
         className: 'btn',
         text: 'Preview Wave',
         onClick: async () => {
+          previewBtn.disabled = true;
+          previewBtn.textContent = 'Previewing…';
           try {
             const res = await apiPost('/api/RunWave', { repo: state.repo, dryRun: true });
             const w0 = res.result?.wavesExecuted?.[0];
@@ -1199,7 +1236,12 @@ export function renderWarRoomHtml(): string {
                 w0.outcomes.map((o) => o.taskId + ' [' + o.rigor + ' -> ' + (o.target || '?') + '/' + (o.profile || 'balanced') + ']').join('  |  ');
             }
             previewEl.classList.remove('hidden');
-          } catch (e) { showToast('Preview error: ' + e.message); }
+          } catch (e) {
+            showToast('Preview error: ' + e.message);
+          } finally {
+            previewBtn.disabled = false;
+            previewBtn.textContent = 'Preview Wave';
+          }
         },
       });
 

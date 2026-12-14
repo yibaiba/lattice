@@ -19,7 +19,10 @@ import { getLatticeHome } from './registry.js';
 
 const HEADLESS_CLIENTS = ['codex', 'claude', 'pi', 'gemini', 'opencode'] as const;
 
-function commandExistsOnPath(bin: string, pathEnv: string = process.env.PATH ?? ''): boolean {
+export function commandExistsOnPath(
+  bin: string,
+  pathEnv: string = process.env.PATH ?? '',
+): boolean {
   const dirs = pathEnv.split(path.delimiter).filter(Boolean);
   const exts =
     process.platform === 'win32'
@@ -36,6 +39,20 @@ function commandExistsOnPath(bin: string, pathEnv: string = process.env.PATH ?? 
     }
   }
   return false;
+}
+
+/**
+ * Picks the best installed local runner for `--ollama` presets (`pi` > `opencode` > `ollama`),
+ * falling back cleanly to `pi` when none is on PATH yet.
+ */
+export function detectPreferredOllamaRunner(opts?: {
+  pathEnv?: string;
+}): 'pi' | 'opencode' | 'ollama' {
+  const pathEnv = opts?.pathEnv ?? process.env.PATH ?? '';
+  if (commandExistsOnPath('pi', pathEnv)) return 'pi';
+  if (commandExistsOnPath('opencode', pathEnv)) return 'opencode';
+  if (commandExistsOnPath('ollama', pathEnv)) return 'ollama';
+  return 'pi';
 }
 
 /**

@@ -1,6 +1,6 @@
 # Lattice
 
-> **Next-generation, zero-bloat AI coding harness** — OpenSpec Living Specs, 7-Client Unified Hooks, Anti-Laziness & Diff Mutation Gates, AutoDream Memory, Cross-Model Relay/Arena, and a zero-dependency local War Room UI.
+> **Next-generation, zero-bloat AI coding harness** — Adaptive AIMD Harness Profiles, OpenSpec Living Specs, 7-Client Unified Hooks, 10-Language Grounding & Anti-Laziness/Mutation Gates, AutoDream Memory, Zero-Flag Parallel Waves (`lt route` + `lt wave`), and an interactive zero-dependency local War Room UI.
 
 [中文文档 (README.zh-CN.md)](./README.zh-CN.md)
 
@@ -10,28 +10,29 @@
 
 Most legacy AI coding harnesses (like Trellis) suffer from template sprawl, hundreds of markdown files polluting Git, slow multi-second hooks, blind context dumping, and zero defense against models that write `// ... existing code`, `.skip()` tests, or hallucinated imports.
 
-| Dimension                          | Legacy Harnesses (e.g. Trellis)                         | **Lattice**                                                                                                      |
-| :--------------------------------- | :------------------------------------------------------ | :--------------------------------------------------------------------------------------------------------------- |
-| **Git Footprint**                  | Dozens of prompts, commands, `index.md` merge conflicts | **3 tracked concepts**: `.lattice/{lattice.yaml, specs/, stream.jsonl}` (`merge=union`, zero conflicts)          |
-| **Runtime & Storage**              | Python / native SQLite compilation issues               | **Pure TypeScript (Node ≥ 22.13)** + built-in `node:sqlite` WAL & FTS5                                           |
-| **Tool & Skill Surface**           | 10+ slash commands & bloated tool schemas               | **Zero-MCP progressive default (~180 always-on tokens: Hooks + 3 Skills + CLI)**; opt-in `--with-mcp` (11 tools) |
-| **Anti-Laziness & Anti-Fake-Test** | Prompt reminders easily ignored by LLMs                 | **Deterministic Pre/Post Hooks + Symbol-Level Import Probe + Worktree Diff Mutation Probe** (`lt gate --mutate`) |
-| **Multi-Client Sync**              | Siloed per IDE / CLI                                    | **7 native clients sharing one memory & task stream**                                                            |
-| **Hook Latency**                   | Multi-second scripts                                    | **Single-file esbuild fast-path** (`~13ms` engine, `~25ms` JS overhead)                                          |
+| Dimension                          | Legacy Harnesses (e.g. Trellis)                         | **Lattice**                                                                                                        |
+| :--------------------------------- | :------------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------- |
+| **Git Footprint**                  | Dozens of prompts, commands, `index.md` merge conflicts | **3 tracked concepts**: `.lattice/{lattice.yaml, specs/, stream.jsonl}` (`merge=union`, zero conflicts)            |
+| **Runtime & Storage**              | Python / native SQLite compilation issues               | **Pure TypeScript (Node ≥ 22.13)** + built-in `node:sqlite` WAL & FTS5                                             |
+| **Tool & Skill Surface**           | 10+ slash commands & bloated tool schemas               | **Zero-MCP progressive default (~180 always-on tokens: Hooks + 3 Skills + CLI)**; opt-in `--with-mcp` (11 tools)   |
+| **Model Adaptation**               | Same noisy rules degrade frontier models                | **5-layer Adaptive AIMD Profiles (`frontier`/`balanced`/`guided`)** + `lt mode auto\|quiet\|strict` + Risk Floor   |
+| **Anti-Laziness & Anti-Fake-Test** | Prompt reminders easily ignored by LLMs                 | **Deterministic Pre/Post Hooks + 10-Lang Symbol/Import Probe + Worktree Diff Mutation Probe** (`lt gate --mutate`) |
+| **Multi-Client & Routing**         | Siloed per IDE; verbose per-run CLI flags               | **7 native clients sharing one brain + one-time `lt route` (L1/L2 split & `--ollama`) → zero-flag `lt wave`**      |
+| **Hook Latency**                   | Multi-second scripts                                    | **Single-file esbuild fast-path** (`~13ms` engine, `~40ms` cold CLI)                                               |
 
 ---
 
 ## Supported Clients (All Synced via One Shared Brain)
 
-| Client                | Hooks                                                                                                       | Opt-in MCP (`--with-mcp`)                          | Skills / Plugin                           |
-| :-------------------- | :---------------------------------------------------------------------------------------------------------- | :------------------------------------------------- | :---------------------------------------- |
-| **Claude Code**       | `SessionStart`, `PreToolUse`, `PostToolUse`, `Subagent*`, `PreCompact`, `Stop`                              | `.mcp.json` (11 tools, opt-in)                     | `.claude/skills/lattice-{spec,dev,audit}` |
-| **Antigravity (AGY)** | Strict `protojson` `SessionStart`, `PreToolUse`, `PostToolUse → PreInvocation`, `Stop`                      | `.agents/plugins/lattice/mcp_config.json` (opt-in) | Native `.agents/plugins/lattice/` bundle  |
-| **Gemini CLI**        | `SessionStart` (`startup/resume/clear`), `BeforeTool`, `AfterTool`, **`PreCompress`**, `AfterAgent`         | `.gemini/settings.json` `mcpServers` (opt-in)      | `.agents/skills/lattice-{spec,dev,audit}` |
-| **Codex CLI**         | `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`                                                         | `.codex/config.toml` (opt-in)                      | `.agents/skills/lattice-{spec,dev,audit}` |
-| **Pi Coding Agent**   | Native `.pi/extensions/lattice.ts` (`tool_call`, `tool_result`, `session_before_compact/tree`, `agent_end`) | Native `pi.registerTool` + `.pi/mcp.json` (opt-in) | `.pi/skills/` + `/lattice-*` TUI commands |
-| **Cursor**            | `beforeShellExecution`, `afterFileEdit`, `stop`                                                             | `.cursor/mcp.json` (opt-in)                        | `.agents/skills/lattice-{spec,dev,audit}` |
-| **OpenCode**          | Git `pre-commit` safety net + CLI                                                                           | `opencode.json` (opt-in)                           | `.agents/skills/lattice-{spec,dev,audit}` |
+| Client                | Hooks                                                                                                                       | Opt-in MCP (`--with-mcp`)                          | Skills / Plugin                           |
+| :-------------------- | :-------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------- | :---------------------------------------- |
+| **Claude Code**       | `SessionStart`, `PreToolUse`, `PostToolUse`, `Subagent*`, `PreCompact`, `Stop`                                              | `.mcp.json` (11 tools, opt-in)                     | `.claude/skills/lattice-{spec,dev,audit}` |
+| **Antigravity (AGY)** | Strict `protojson` `SessionStart`, `PreToolUse`, `PostToolUse → PreInvocation`, `Stop`                                      | `.agents/plugins/lattice/mcp_config.json` (opt-in) | Native `.agents/plugins/lattice/` bundle  |
+| **Gemini CLI**        | `SessionStart` (`startup/resume/clear`), `BeforeTool`, `AfterTool`, **`PreCompress`**, `AfterAgent`                         | `.gemini/settings.json` `mcpServers` (opt-in)      | `.agents/skills/lattice-{spec,dev,audit}` |
+| **Codex CLI**         | `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`                                                                         | `.codex/config.toml` (opt-in)                      | `.agents/skills/lattice-{spec,dev,audit}` |
+| **Pi Coding Agent**   | Native `.pi/extensions/lattice.ts` (`model_select`, `tool_call`, `tool_result`, `session_before_compact/tree`, `agent_end`) | Native `pi.registerTool` + `.pi/mcp.json` (opt-in) | `.pi/skills/` + `/lattice-*` TUI commands |
+| **Cursor**            | `beforeShellExecution`, `afterFileEdit`, `stop`                                                                             | `.cursor/mcp.json` (opt-in)                        | `.agents/skills/lattice-{spec,dev,audit}` |
+| **OpenCode**          | Git `pre-commit` safety net + CLI                                                                                           | `opencode.json` (opt-in)                           | `.agents/skills/lattice-{spec,dev,audit}` |
 
 ---
 
@@ -77,15 +78,18 @@ pnpm link:global   # registers `lattice` and `lt` globally
 
 ### Initialize Any Repository (Non-Destructive)
 
-`lt init --auto` automatically detects your installed AI clients, package scripts, monorepo workspaces, and inoculates matching stack lessons from `~/.lattice/brain.sqlite`:
+`lt init --auto` automatically detects your installed AI clients, polyglot stack (TypeScript/JS, Python, Go, Rust, Java, Kotlin, C#, Ruby, PHP, Swift), project conventions (`lt pack scan`), and inoculates matching lessons from `~/.lattice/brain.sqlite`:
 
 ```bash
 cd /path/to/your-repo
 lt init --auto --dry-run                             # preview planned changes first
-lt init --auto --git-hooks --pack ts-esm-strict      # zero-MCP progressive default (~180 always-on tokens)
+lt init --auto --git-hooks                           # zero-MCP progressive default (~180 always-on tokens) + auto-scanned rules
+# Optional: configure cross-repo worker/reviewer routing once (or register a local Ollama model):
+lt route                                             # interactive wizard (or zero-config auto-detect)
+lt route add-driver local-qwen --ollama qwen2.5-coder:14b --set-l1
 # Need 11-tool MCP server configs for restricted/non-shell clients? Add --with-mcp:
-lt init --auto --with-mcp --all --git-hooks --pack nestjs-layered -u your-name
-lt doctor
+lt init --auto --with-mcp --all --git-hooks -u your-name
+lt doctor                                            # includes AGENTS.md/CLAUDE.md prompt-bloat hygiene check
 ```
 
 Cleanly uninstall at any time (restores `AGENTS.md` and strips only Lattice entries):
@@ -126,7 +130,9 @@ lt explain <taskId>
 lt relay <taskId> --to claude --mode review
 lt archive <taskId>
 
-# 6. Open the zero-dependency local War Room Control Plane (http://127.0.0.1:4173)
+# 6. Dispatch multi-task DAG waves with zero flags (auto-splits L1/L2 models + auto-merge) or open the War Room UI
+lt wave --dry-run
+lt wave
 lt ui
 ```
 
@@ -134,16 +140,17 @@ lt ui
 
 ## Core Command Reference
 
+- **Adaptive Harness & Global Routing**: `lt mode [auto|quiet|strict] [--global]`, `lt route [show|set|reset]`, `lt route add-driver <name> --ollama <model> [--via pi|opencode|ollama] [--set-l1|--set-l2|--set-worker]`, `lt route remove-driver <name>`, `lt brief [id]` (open-book Surgical Briefing Pack for guided/local workers)
 - **OpenSpec Authoring**: `lt spec init|list|show|sync|validate|ready|blast|stale`
-- **Task & DAG Orchestration**: `lt task create|list|ready|show|claim|release|reap|step|transition`, `lt plan preview|apply <plan.yaml>`, `lt wave plan|run [--max-repair-rounds 2] [--mutate] [--auto-merge]`, `lt merge-queue [--resolve-with <client>]`
-- **Grounding & Impact (Personalized PageRank)**: `lt map [query] [--no-seed]`, `lt slice <file#symbol|file#heading|file:line>`, `lt blast <file[#symbol]>`
-- **Deterministic Gates**: `lt ground <id>`, `lt gate [id] [--quick|--staged|--mutate]` (symbol-level import probe + detached-worktree mutation sandbox)
-- **Review & Cross-Model**: `lt explain [id] [--trailers]`, `lt submit <id> [--direct-push]`, `lt review`, `lt verify`, `lt relay <id> --to <client>`, `lt arena run [--concurrency <n>]|pick`, `lt archive <id>`
+- **Task & DAG Orchestration**: `lt task create|list|ready|show|claim|release|reap|step|transition`, `lt plan preview|apply <plan.yaml>`, `lt wave [--dry-run|--no-merge|--no-review|--mutate]` / `lt wave plan`, `lt merge-queue [--resolve-with <client>]`
+- **Polyglot Grounding & Impact (10 Languages + Personalized PageRank)**: `lt map [query] [--no-seed]`, `lt slice <file#symbol|file#heading|file:line>`, `lt blast <file[#symbol]>`
+- **Deterministic Gates**: `lt ground <id>`, `lt gate [id] [--quick|--staged|--mutate]` (symbol-level import probe + detached-worktree mutation sandbox + automatic mutation proofing on `guided` profile)
+- **Review & Cross-Model (Anti-Sycophancy Audit)**: `lt explain [id] [--trailers]`, `lt submit <id> [--direct-push]`, `lt review`, `lt verify`, `lt relay <id> --to <client>`, `lt arena run [--concurrency <n>]|pick`, `lt archive <id>`
 - **FTS5 Log Sandbox (Auto-Redacted)**: `lt run <cmd...>`, `lt log search|read`
 - **Unified Memory & Brain (FTS5 + CJK + Aliases + Optional Pure-JS Vector RRF)**: `lt mem set|facts|search|timeline|get|export|recall|note|lesson|graduate|inoculate|compact [--llm]|stale`
-- **Worktrees, Leases & GC-Safe Time-Travel**: `lt wt create|list|clean`, `lt lock acquire|renew|release|list`, `lt ckpt [--list|prune]`, `lt diff`, `lt replay [id]`, `lt fork <ckpt> --reason "..."`, `lt rollback <ckpt> --apply`
-- **Team Rule Packs**: `lt pack list|apply <ts-esm-strict|nestjs-layered|python-pytest|custom.yaml>`
-- **Autopilot, Cost ROI & War Room v2**: `lt next`, `lt status [--all]`, `lt stats [--all|--by-model]`, `lt doctor [--fix]`, `lt ui [--port 4173]` (live SSE, inline diff review & worker log stream), `lt mcp`
+- **Worktrees, Leases & GC-Safe Time-Travel**: `lt wt create|list|clean`, `lt lock acquire|renew|release|list`, `lt ckpt [list|prune]`, `lt diff`, `lt replay [id]`, `lt fork <ckpt> --reason "..."`, `lt rollback <ckpt> --apply`
+- **Rule Packs & Pluggable External Skills**: `lt pack scan|list|apply|add <path|url>`, `lt skill list|add <path|url>|remove <name>`
+- **Autopilot, Cost ROI & Interactive War Room**: `lt next`, `lt status [--all]`, `lt stats [--all|--by-model]`, `lt doctor [--fix]` (includes `agents-md-hygiene` bloat audit), `lt ui [--port 4173]` (Mode switcher, Route modal, Preview/Run Wave, live SSE, inline diff review & worker log stream), `lt mcp`
 
 ---
 

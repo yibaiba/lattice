@@ -32,6 +32,7 @@ import {
   claimTask,
   cleanManagedWorktree,
   collectRepoMapSeedFiles,
+  commandExistsOnPath,
   compactMemory,
   completeStep,
   computeBlastRadius,
@@ -39,6 +40,7 @@ import {
   createCheckpoint,
   createManagedWorktree,
   createTask,
+  detectPreferredOllamaRunner,
   diffSinceCheckpoint,
   ensureSynced,
   finishSessionHandoff,
@@ -1123,7 +1125,10 @@ export async function runMainCli(argv: string[]): Promise<void> {
       'Register a reusable local Ollama/vLLM or custom headless driver without editing YAML',
     )
     .option('--ollama <model>', 'Preset for a local Ollama model (e.g. qwen2.5-coder:14b)')
-    .option('--via <runner>', 'Runner for --ollama preset: pi | opencode | ollama', 'pi')
+    .option(
+      '--via <runner>',
+      'Runner for --ollama preset: pi | opencode | ollama (auto-detects installed runner if omitted)',
+    )
     .option('--cmd <command>', 'Custom executable/binary name or path')
     .option('--arg <arg...>', 'Arguments passed to --cmd (supports {{prompt}} placeholder)')
     .option('--family <family>', 'Model family: claude | openai | gemini | other', 'other')
@@ -1150,7 +1155,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           "Lattice is not initialized in this repo. Run 'lt init' first, or omit '--local' to save globally.",
         );
       }
-      const via = String(opts.via ?? 'pi').toLowerCase();
+      const via = String(opts.via ?? detectPreferredOllamaRunner()).toLowerCase();
       if (via !== 'pi' && via !== 'opencode' && via !== 'ollama') {
         throw new Error(`Invalid --via '${opts.via}'. Choose one of: pi, opencode, ollama`);
       }
@@ -1189,10 +1194,14 @@ export async function runMainCli(argv: string[]): Promise<void> {
       const resolved = resolveEffectiveRoute(paths, config, detected, {
         localIdentityMode: identity.mode,
       });
+      const binaryInstalled = commandExistsOnPath(driver.command) || fs.existsSync(driver.command);
+      const installNote = binaryInstalled
+        ? ''
+        : `\nNote: '${driver.command}' was not found on PATH yet; install it before running 'lt wave'.`;
       printOut(
-        { path: targetPath, driverName: cleanName, driver, saved, resolved },
+        { path: targetPath, driverName: cleanName, driver, binaryInstalled, saved, resolved },
         globalJson(),
-        `Added driver '${cleanName}' (${driver.command} ${driver.args.join(' ')}) to ${targetPath}\n${formatRouteHuman(resolved)}`,
+        `Added driver '${cleanName}' (${driver.command} ${driver.args.join(' ')}) to ${targetPath}${installNote}\n${formatRouteHuman(resolved)}`,
       );
     });
 

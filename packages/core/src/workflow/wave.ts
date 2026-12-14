@@ -414,7 +414,7 @@ export async function runExecutionWave(
           `Wave ${waveNum} implementer ${item.target}${item.profile ? ` (${item.profile})` : ''}`,
         );
         try {
-          const res = await runCrossModelRelayAsync(db, paths, config, {
+          const res = await runCrossModelRelayAsync(db, item.wtControlPaths, config, {
             taskId: item.task.id,
             target: item.target,
             profile: item.profile,
@@ -477,6 +477,17 @@ export async function runExecutionWave(
       }
 
       if (initialRes.exitCode !== 0) {
+        try {
+          releaseTask(db, paths, config, {
+            taskId: item.task.id,
+            actor,
+            role: 'admin',
+            reason: `wave worker '${item.target}' exited ${initialRes.exitCode}`,
+            force: true,
+          });
+        } catch {
+          // Keep existing task state if worker already transitioned it before failing
+        }
         emitWorker(item.task.id, 'failed', 0, `Exit ${initialRes.exitCode}`);
         outcomes.push({
           taskId: item.task.id,
@@ -529,7 +540,7 @@ export async function runExecutionWave(
                 `\n[${nowIso()}] --- Repair Round ${repairAttempts}/${maxRepairRounds} (gate) ---\n${feedback}\n`,
               );
               emitWorker(item.task.id, 'repair_started', repairAttempts, feedback.slice(0, 160));
-              const repRes = await runCrossModelRelayAsync(db, paths, config, {
+              const repRes = await runCrossModelRelayAsync(db, item.wtControlPaths, config, {
                 taskId: item.task.id,
                 target: item.target,
                 profile: item.profile,
@@ -648,7 +659,7 @@ export async function runExecutionWave(
         // 4. Optional cross-model review relay for L2 tasks (with Repair Loop on reject!)
         if (submitted.status === 'reviewing' && opts.reviewTarget) {
           try {
-            const revRes = await runCrossModelRelayAsync(db, paths, config, {
+            const revRes = await runCrossModelRelayAsync(db, item.wtControlPaths, config, {
               taskId: item.task.id,
               target: opts.reviewTarget,
               profile: opts.workerProfiles?.[opts.reviewTarget] ?? 'frontier',
@@ -688,7 +699,7 @@ export async function runExecutionWave(
                   `\n[${nowIso()}] --- Repair Round ${repairAttempts}/${maxRepairRounds} (review) ---\n${feedback}\n`,
                 );
                 emitWorker(item.task.id, 'repair_started', repairAttempts, feedback.slice(0, 160));
-                const repRes = await runCrossModelRelayAsync(db, paths, config, {
+                const repRes = await runCrossModelRelayAsync(db, item.wtControlPaths, config, {
                   taskId: item.task.id,
                   target: item.target,
                   profile: item.profile,

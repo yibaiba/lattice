@@ -307,7 +307,7 @@ function handleSessionStart(
   }
 
   const lines: string[] = ['[Lattice Session Context]'];
-  const activeModel = task?.assigneeModel ?? identity.modelFamily ?? 'other';
+  const activeModel = resolvedProfile.modelFamily;
   const adaptive = config.adaptiveHarness[activeModel];
   if (adaptive?.extraGroundReminder) {
     lines.push(
@@ -392,7 +392,8 @@ function handleSessionStart(
   }
 
   const useCompactInject =
-    Boolean(adaptive?.compactInject) || resolvedProfile.profile === 'frontier';
+    resolvedProfile.profile === 'frontier' ||
+    (resolvedProfile.profile !== 'guided' && Boolean(adaptive?.compactInject));
   const injectCap = useCompactInject
     ? Math.max(400, Math.round(config.budget.maxSessionInjectBytes * 0.6))
     : config.budget.maxSessionInjectBytes;

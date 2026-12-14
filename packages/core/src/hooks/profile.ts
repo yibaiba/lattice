@@ -55,7 +55,7 @@ const SMALL_OR_LOCAL_MODEL_RE =
   /(?:^|[:/_.-])(?:ollama|local|vllm|lmstudio|mini|nano|flash|haiku|lite|small|tiny|[1-9]b|1[0-9]b|2[0-9]b|3[0-2]b)(?:$|[:/_.-])/i;
 
 const FRONTIER_MODEL_RE =
-  /(?:gpt-[6-9]|gpt-5\.[3-9]|claude-(?:opus|sonnet)-4|claude-4|opus|sonnet-4|codex-max|gemini-(?:2\.5|3|4)-pro|\bo3(?:-pro)?\b)/i;
+  /(?:gpt-[6-9]|gpt-5\.[3-9]|claude-(?:opus|sonnet)-4|claude-4|opus|sonnet-4|codex-max|gemini-(?:2\.5|3(?:\.\d+)?|4(?:\.\d+)?)-pro|\bo3(?:-pro)?\b)/i;
 
 const TAIL_READ_BYTES = 8192;
 
@@ -185,6 +185,7 @@ export function inferModelFamilyFromId(modelId?: string, client?: string): Model
     if (/\b(?:claude|opus|sonnet|haiku)\b|anthropic/.test(clean)) return 'claude';
     if (/\b(?:gpt|o1|o3|o4|codex)\b|openai/.test(clean)) return 'openai';
     if (/\bgemini\b/.test(clean)) return 'gemini';
+    return 'other';
   }
   if (client === 'claude') return 'claude';
   if (client === 'codex') return 'openai';
@@ -396,9 +397,9 @@ export function resolveEffectiveProfile(
   }
 
   const modelFamily: ModelFamily =
+    inferModelFamilyFromId(modelId, input.client) ??
     task?.assigneeModel ??
     (identity.modelFamily !== 'other' ? identity.modelFamily : undefined) ??
-    inferModelFamilyFromId(modelId, input.client) ??
     'other';
 
   const aimd = readAimdState(db, task?.id, input.sessionId);

@@ -36,6 +36,7 @@ import {
   loadRoutingFile,
   openStateDb,
   proposeRuleGraduations,
+  readRegistry,
   reapStaleClaims,
   recordVerdict,
   releaseTask,
@@ -112,6 +113,15 @@ export interface WarRoomServerHandle {
   close: () => Promise<void>;
 }
 
+class HttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 interface WaveJobState {
   running: boolean;
   startedAt?: string;
@@ -120,17 +130,64 @@ interface WaveJobState {
   lastError?: string;
 }
 
-function isAllowedLoopbackOrigin(originHeader?: string): boolean {
+function isLoopbackHostname(hostname: string, boundHost?: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (lower === '127.0.0.1' || lower === 'localhost' || lower === '[::1]' || lower === '::1') {
+    return true;
+  }
+  return Boolean(boundHost && lower === boundHost.toLowerCase());
+}
+
+function isAllowedHostHeader(hostHeader: string | undefined, boundHost: string): boolean {
+  if (!hostHeader) return false;
+  try {
+    const u = new URL(`http://${hostHeader}`);
+    return isLoopbackHostname(u.hostname, boundHost);
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedLoopbackOrigin(originHeader: string | undefined, boundHost: string): boolean {
   if (!originHeader) return true; // Non-browser clients / same-origin CLI tests
   try {
     const u = new URL(originHeader);
     return (
       (u.protocol === 'http:' || u.protocol === 'https:') &&
-      (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]')
+      isLoopbackHostname(u.hostname, boundHost)
     );
   } catch {
     return false;
   }
+}
+
+function resolveAllowedRepoPaths(requestedRepo: string | undefined, defaultCwd: string) {
+  const defaultPaths = resolveRepoPaths(defaultCwd);
+  const target =
+    typeof requestedRepo === 'string' && requestedRepo.trim() ? requestedRepo.trim() : defaultCwd;
+  const candidate = resolveRepoPaths(target);
+
+  const isDefault = candidate.mainRepoRoot === defaultPaths.mainRepoRoot;
+  if (!isDefault) {
+    const registered = readRegistry().repos;
+    const isRegistered = registered.some((r) => {
+      try {
+        return resolveRepoPaths(r.path).mainRepoRoot === candidate.mainRepoRoot;
+      } catch {
+        return false;
+      }
+    });
+    if (!isRegistered) {
+      throw new HttpError(403, `Forbidden repository path (not registered in Lattice): ${target}`);
+    }
+  }
+  if (!fs.existsSync(candidate.latticeDir)) {
+    throw new HttpError(
+      400,
+      `Repository is not initialized with Lattice (.lattice/ not found): ${candidate.mainRepoRoot}`,
+    );
+  }
+  return candidate;
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -167,8 +224,12 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   });
 }
 
-function buildSnapshotForRepo(targetCwd: string, waveJobs: Map<string, WaveJobState>) {
-  const paths = resolveRepoPaths(targetCwd);
+function buildSnapshotForRepo(
+  targetCwd: string,
+  defaultCwd: string,
+  waveJobs: Map<string, WaveJobState>,
+) {
+  const paths = resolveAllowedRepoPaths(targetCwd, defaultCwd);
   const config = loadConfig(paths);
   const db = openStateDb(paths.stateDbPath);
   try {
@@ -243,21 +304,30 @@ export async function startWarRoomServer(opts: {
   cwd: string;
   host?: string;
   port?: number;
+  /** Test-only opt-in allowing commandOverride on POST /api/RunWave (disabled by default) */
+  allowCommandOverride?: boolean;
 }): Promise<WarRoomServerHandle> {
   const defaultCwd = opts.cwd;
   const host = opts.host ?? '127.0.0.1';
   const requestedPort = opts.port ?? 4173;
+  const allowCommandOverride = Boolean(opts.allowCommandOverride);
   const html = renderWarRoomHtml();
   const sseCleanups = new Set<() => void>();
   const waveJobs = new Map<string, WaveJobState>();
 
   const server = http.createServer(async (req, res) => {
     try {
+      // Defend against DNS rebinding on all GET/POST endpoints
+      if (!isAllowedHostHeader(req.headers.host, host)) {
+        sendJson(res, 403, { error: 'Forbidden non-loopback Host header' });
+        return;
+      }
+
       const url = new URL(req.url ?? '/', `http://${host}`);
       const repoParam = url.searchParams.get('repo') || defaultCwd;
 
       // Reject cross-site POST attempts from non-loopback origins
-      if (req.method === 'POST' && !isAllowedLoopbackOrigin(req.headers.origin)) {
+      if (req.method === 'POST' && !isAllowedLoopbackOrigin(req.headers.origin, host)) {
         sendJson(res, 403, { error: 'Forbidden cross-origin mutation request' });
         return;
       }
@@ -266,20 +336,21 @@ export async function startWarRoomServer(opts: {
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Content-Security-Policy':
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
           'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
         });
         res.end(html);
         return;
       }
 
       if (req.method === 'GET' && url.pathname === '/api/GetSnapshot') {
-        sendJson(res, 200, buildSnapshotForRepo(repoParam, waveJobs));
+        sendJson(res, 200, buildSnapshotForRepo(repoParam, defaultCwd, waveJobs));
         return;
       }
 
       if (req.method === 'GET' && url.pathname === '/api/GetWaveStatus') {
-        const paths = resolveRepoPaths(repoParam);
+        const paths = resolveAllowedRepoPaths(repoParam, defaultCwd);
         const db = openStateDb(paths.stateDbPath);
         try {
           sendJson(res, 200, {
@@ -295,7 +366,7 @@ export async function startWarRoomServer(opts: {
 
       if (req.method === 'GET' && url.pathname === '/api/SearchMemory') {
         const q = (url.searchParams.get('q') ?? '').trim();
-        const paths = resolveRepoPaths(repoParam);
+        const paths = resolveAllowedRepoPaths(repoParam, defaultCwd);
         const config = loadConfig(paths);
         const db = openStateDb(paths.stateDbPath);
         try {
@@ -309,7 +380,7 @@ export async function startWarRoomServer(opts: {
       }
 
       if (req.method === 'GET' && url.pathname === '/api/WavePlan') {
-        const paths = resolveRepoPaths(repoParam);
+        const paths = resolveAllowedRepoPaths(repoParam, defaultCwd);
         const config = loadConfig(paths);
         const db = openStateDb(paths.stateDbPath);
         try {
@@ -332,7 +403,7 @@ export async function startWarRoomServer(opts: {
           sendJson(res, 400, { error: 'taskId query parameter is required' });
           return;
         }
-        const paths = resolveRepoPaths(repoParam);
+        const paths = resolveAllowedRepoPaths(repoParam, defaultCwd);
         const config = loadConfig(paths);
         const db = openStateDb(paths.stateDbPath);
         try {
@@ -359,7 +430,7 @@ export async function startWarRoomServer(opts: {
           sendJson(res, 400, { error: 'taskId query parameter is required' });
           return;
         }
-        const paths = resolveRepoPaths(repoParam);
+        const paths = resolveAllowedRepoPaths(repoParam, defaultCwd);
         const config = loadConfig(paths);
         const db = openStateDb(paths.stateDbPath);
         try {
@@ -402,7 +473,7 @@ export async function startWarRoomServer(opts: {
           sendJson(res, 400, { error: 'taskId query parameter is required' });
           return;
         }
-        const paths = resolveRepoPaths(repoParam);
+        const paths = resolveAllowedRepoPaths(repoParam, defaultCwd);
         const logPath = getWorkerLogPath(paths, taskId);
 
         res.writeHead(200, {
@@ -451,6 +522,7 @@ export async function startWarRoomServer(opts: {
       }
 
       if (req.method === 'GET' && url.pathname === '/api/SubscribeEvents') {
+        const initPaths = resolveAllowedRepoPaths(repoParam, defaultCwd);
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
@@ -463,8 +535,7 @@ export async function startWarRoomServer(opts: {
 
         const checkAndPush = () => {
           try {
-            const paths = resolveRepoPaths(repoParam);
-            const db = openStateDb(paths.stateDbPath);
+            const db = openStateDb(initPaths.stateDbPath);
             try {
               const row = db
                 .prepare('SELECT COUNT(*) AS cnt, MAX(ts) AS last_ts FROM events')
@@ -491,7 +562,6 @@ export async function startWarRoomServer(opts: {
         };
 
         // Prefer event-driven fs.watch on .lattice/ and .lattice/.local/ with 5s fallback heartbeat
-        const initPaths = resolveRepoPaths(repoParam);
         for (const watchDir of [initPaths.latticeDir, initPaths.localDir]) {
           if (fs.existsSync(watchDir)) {
             try {
@@ -524,7 +594,7 @@ export async function startWarRoomServer(opts: {
       if (req.method === 'POST' && url.pathname === '/api/RecordVerdict') {
         const body = await readJsonBody(req);
         const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
-        const paths = resolveRepoPaths(targetRepo);
+        const paths = resolveAllowedRepoPaths(targetRepo, defaultCwd);
         const config = loadConfig(paths);
         const identity = loadLocalIdentity(paths);
         const db = openStateDb(paths.stateDbPath);
@@ -550,7 +620,7 @@ export async function startWarRoomServer(opts: {
       if (req.method === 'POST' && url.pathname === '/api/ForkCheckpoint') {
         const body = await readJsonBody(req);
         const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
-        const paths = resolveRepoPaths(targetRepo);
+        const paths = resolveAllowedRepoPaths(targetRepo, defaultCwd);
         const config = loadConfig(paths);
         const identity = loadLocalIdentity(paths);
         const db = openStateDb(paths.stateDbPath);
@@ -571,7 +641,7 @@ export async function startWarRoomServer(opts: {
       if (req.method === 'POST' && url.pathname === '/api/ArchiveTask') {
         const body = await readJsonBody(req);
         const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
-        const paths = resolveRepoPaths(targetRepo);
+        const paths = resolveAllowedRepoPaths(targetRepo, defaultCwd);
         const config = loadConfig(paths);
         const identity = loadLocalIdentity(paths);
         const db = openStateDb(paths.stateDbPath);
@@ -594,7 +664,7 @@ export async function startWarRoomServer(opts: {
       if (req.method === 'POST' && url.pathname === '/api/GraduateVaccines') {
         const body = await readJsonBody(req);
         const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
-        const paths = resolveRepoPaths(targetRepo);
+        const paths = resolveAllowedRepoPaths(targetRepo, defaultCwd);
         const config = loadConfig(paths);
         const identity = loadLocalIdentity(paths);
         const db = openStateDb(paths.stateDbPath);
@@ -613,7 +683,7 @@ export async function startWarRoomServer(opts: {
       if (req.method === 'POST' && url.pathname === '/api/DoctorFix') {
         const body = await readJsonBody(req);
         const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
-        const paths = resolveRepoPaths(targetRepo);
+        const paths = resolveAllowedRepoPaths(targetRepo, defaultCwd);
         const config = loadConfig(paths);
         const db = openStateDb(paths.stateDbPath);
         try {
@@ -628,7 +698,7 @@ export async function startWarRoomServer(opts: {
       if (req.method === 'POST' && url.pathname === '/api/ReleaseTask') {
         const body = await readJsonBody(req);
         const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
-        const paths = resolveRepoPaths(targetRepo);
+        const paths = resolveAllowedRepoPaths(targetRepo, defaultCwd);
         const config = loadConfig(paths);
         const identity = loadLocalIdentity(paths);
         const db = openStateDb(paths.stateDbPath);
@@ -651,7 +721,7 @@ export async function startWarRoomServer(opts: {
       if (req.method === 'POST' && url.pathname === '/api/ReapClaims') {
         const body = await readJsonBody(req);
         const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
-        const paths = resolveRepoPaths(targetRepo);
+        const paths = resolveAllowedRepoPaths(targetRepo, defaultCwd);
         const config = loadConfig(paths);
         const identity = loadLocalIdentity(paths);
         const db = openStateDb(paths.stateDbPath);
@@ -677,7 +747,7 @@ export async function startWarRoomServer(opts: {
           return;
         }
         const scope = body.scope === 'global' ? 'global' : 'local';
-        const paths = resolveRepoPaths(targetRepo);
+        const paths = resolveAllowedRepoPaths(targetRepo, defaultCwd);
         if (scope === 'global') {
           const globalPath = getGlobalRoutingPath();
           const prev = loadRoutingFile(globalPath) ?? {};
@@ -704,7 +774,7 @@ export async function startWarRoomServer(opts: {
       if (req.method === 'POST' && url.pathname === '/api/SetRoute') {
         const body = await readJsonBody(req);
         const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
-        const paths = resolveRepoPaths(targetRepo);
+        const paths = resolveAllowedRepoPaths(targetRepo, defaultCwd);
         const scope = body.scope === 'local' ? 'local' : 'global';
         const targetPath = scope === 'local' ? getLocalRoutingPath(paths) : getGlobalRoutingPath();
         const prev = loadRoutingFile(targetPath) ?? { version: 1, workerProfiles: {}, drivers: {} };
@@ -756,7 +826,22 @@ export async function startWarRoomServer(opts: {
       if (req.method === 'POST' && url.pathname === '/api/RunWave') {
         const body = await readJsonBody(req);
         const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
-        const paths = resolveRepoPaths(targetRepo);
+        const paths = resolveAllowedRepoPaths(targetRepo, defaultCwd);
+        const rawCmdOverride =
+          typeof body.commandOverride === 'string' && body.commandOverride.trim()
+            ? body.commandOverride
+            : undefined;
+        const rawRevCmdOverride =
+          typeof body.reviewCommandOverride === 'string' && body.reviewCommandOverride.trim()
+            ? body.reviewCommandOverride
+            : undefined;
+        if ((rawCmdOverride || rawRevCmdOverride) && !allowCommandOverride) {
+          sendJson(res, 403, {
+            error:
+              'Arbitrary commandOverride is disabled on the War Room HTTP API; configure a driver via `lt route add-driver` instead.',
+          });
+          return;
+        }
         const config = loadConfig(paths);
         const identity = loadLocalIdentity(paths);
         const dryRun = Boolean(body.dryRun);
@@ -782,10 +867,8 @@ export async function startWarRoomServer(opts: {
           maxRepairRounds: route.maxRepairRounds,
           mutate: Boolean(body.mutate),
           autoMerge: route.autoMerge,
-          commandOverride:
-            typeof body.commandOverride === 'string' ? body.commandOverride : undefined,
-          reviewCommandOverride:
-            typeof body.reviewCommandOverride === 'string' ? body.reviewCommandOverride : undefined,
+          commandOverride: rawCmdOverride,
+          reviewCommandOverride: rawRevCmdOverride,
           dryRun,
         };
 
@@ -840,7 +923,8 @@ export async function startWarRoomServer(opts: {
 
       sendJson(res, 404, { error: `Not found: ${url.pathname}` });
     } catch (err) {
-      sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      const status = err instanceof HttpError ? err.status : 400;
+      sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
     }
   });
 

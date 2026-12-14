@@ -1,6 +1,6 @@
 # Lattice
 
-> **下一代零膨胀 AI 编程工程护栏** —— OpenSpec 活体规范、7 端统一实时 Hook、反偷懒与定向微变异门禁、AutoDream 跨端记忆、跨模型无头接力/竞速与零依赖本地战情室。
+> **下一代零膨胀 AI 编程工程护栏** —— 自适应 AIMD 模型分级护栏、OpenSpec 活体规范、7 端统一实时 Hook、10 语言锚定与定向微变异门禁、AutoDream 跨端记忆、零参数多模型并行波次（`lt route` + `lt wave`）与交互式零依赖本地战情室。
 
 [English Documentation (README.md)](./README.md)
 
@@ -15,9 +15,10 @@ Trellis 等传统 AI 规范框架存在模板膨胀、数十个提示词文件�
 | **Git 污染面**          | 大量模板目录、`index.md` 频繁合并冲突   | **仅 3 项进 Git**：`.lattice/{lattice.yaml, specs/, stream.jsonl}`（`merge=union` 零冲突）                        |
 | **运行与存储**          | Python 依赖或原生编译 SQLite 易报错     | **纯 TypeScript（Node ≥ 22.13）** + 原生内置 `node:sqlite` WAL & FTS5                                             |
 | **工具与提示面**        | 10+ 命令与冗长工具定义破坏 Prompt Cache | **默认零 MCP 全渐进加载（常驻 ~180 tokens：Hooks + 3 Skills + CLI）**，受限客户端可按需 `--with-mcp` 开启 11 工具 |
-| **专治模型偷懒/假测试** | 靠文字叮嘱，Gemini 等模型经常无视       | **写前实时拦断 + 符号级防幻觉导入探针 + Detached Worktree 隔离微变异探针（`lt gate --mutate`）**                  |
-| **跨端记忆互通**        | 各客户端隔离，切窗口就失忆              | **7 大客户端共享同一套 SQLite + `stream.jsonl` + `~/.lattice/brain.sqlite` 跨仓大脑**                             |
-| **Hook 性能**           | 脚本冷启动动辄数秒                      | **esbuild 单文件极速快路径**（引擎 ~13ms，附加 JS 开销 ~25ms）                                                    |
+| **强弱模型自适应**      | 同一套唠叨规则反而把强模型降智          | **5 层自适应 AIMD 分级（`frontier`/`balanced`/`guided`）** + `lt mode auto\|quiet\|strict` + 高危路径风险保底     |
+| **专治模型偷懒/假测试** | 靠文字叮嘱，小模型与偷懒模型经常无视    | **写前实时拦断 + 10 语言符号/导入探针 + Detached Worktree 隔离微变异探针（`lt gate --mutate`）**                  |
+| **跨端与零参数路由**    | 客户端隔离，跑多任务要敲一长串参数      | **7 端共享同一大脑 + `lt route` 一次配好 L1/L2 分流与 `--ollama` 本地模型 → 零参数 `lt wave` 直接跑**             |
+| **Hook 性能**           | 脚本冷启动动辄数秒                      | **esbuild 单文件极速快路径**（引擎 ~13ms，冷启动总耗时 ~40ms）                                                    |
 
 ---
 
@@ -27,7 +28,7 @@ Trellis 等传统 AI 规范框架存在模板膨胀、数十个提示词文件�
 - **Antigravity (AGY)**：官方标准工作区插件 `.agents/plugins/lattice/` + 严格 camelCase `protojson` Hook（`PostToolUse → PreInvocation` 队列接力不覆写输出）
 - **Gemini CLI**：`.gemini/settings.json`（含 `PreCompress` 压缩前快照 + `startup/resume/clear`）+ 纯 JSON 合规输出
 - **Codex CLI**：`.codex/config.toml` + `.codex/hooks.json` + 3 Skills
-- **Pi Coding Agent**：零依赖原生扩展 `.pi/extensions/lattice.ts`（含原生 `pi.registerTool`、`session_before_compact/tree` 快照重注、`/lattice-*` TUI 命令）
+- **Pi Coding Agent**：零依赖原生扩展 `.pi/extensions/lattice.ts`（含 `model_select` 实时模型上报、可选原生 `pi.registerTool`、`session_before_compact/tree` 快照重注、`/lattice-*` TUI 命令）
 - **Cursor / OpenCode**：原生配置 + Git `pre-commit` 兜底门禁
 
 ---
@@ -62,15 +63,18 @@ pnpm link:global   # 全局注册 `lattice` 与 `lt` 命令
 
 ### 在任意仓库无损启用
 
-`lt init --auto` 会自动探测本机已安装的 AI 客户端、识别项目脚本与 Monorepo 包结构，并自动从个人跨仓大脑 `~/.lattice/brain.sqlite` 接种匹配技术栈的历史避坑疫苗：
+`lt init --auto` 会自动探测本机已安装的 AI 客户端、识别 10 种主流语言（TS/JS、Python、Go、Rust、Java、Kotlin、C#、Ruby、PHP、Swift）与项目规范（`lt pack scan`），并自动从个人跨仓大脑 `~/.lattice/brain.sqlite` 接种匹配技术栈的历史避坑疫苗：
 
 ```bash
 cd /path/to/your-repo
 lt init --auto --dry-run                             # 先预览，不改任何文件
-lt init --auto --git-hooks --pack ts-esm-strict      # 默认零 MCP 纯渐进模式（常驻 ~180 tokens，0 常驻进程）
+lt init --auto --git-hooks                           # 默认零 MCP 纯渐进模式（常驻 ~180 tokens）+ 自动扫描生成项目规则包
+# 可选：全局一次配好 L1/L2 分流或一键注册本地 Ollama 模型，此后所有仓直接零参数跑 lt wave：
+lt route                                             # 交互式向导（未配时自动零配置探测本机已装 CLI）
+lt route add-driver local-qwen --ollama qwen2.5-coder:14b --set-l1
 # 如在无终端/受限客户端需要 11 个 MCP 工具，显式加 --with-mcp：
-lt init --auto --with-mcp --all --git-hooks --pack nestjs-layered -u your-name
-lt doctor
+lt init --auto --with-mcp --all --git-hooks -u your-name
+lt doctor                                            # 内置 AGENTS.md / CLAUDE.md 防降智膨胀体检
 ```
 
 随时无痕卸载（精准还原 `AGENTS.md` 与客户端配置中的 Lattice 片段）：
@@ -111,7 +115,9 @@ lt explain <taskId>
 lt relay <taskId> --to claude --mode review
 lt archive <taskId>
 
-# 6. 打开零依赖本地战情室（http://127.0.0.1:4173），多仓库切换 + 页面一键审批/分叉/晋升硬规则
+# 6. 零参数一键调度并行 DAG 波次（自动按 L1/L2 分流模型并自动合并），或打开本地交互战情室（http://127.0.0.1:4173）
+lt wave --dry-run
+lt wave
 lt ui
 ```
 
@@ -119,14 +125,15 @@ lt ui
 
 ## 常用进阶命令
 
-- **零心智负担副驾驶与自愈**：`lt next`（一眼告诉你当下最该跑哪条命令）、`lt doctor --fix`（自动修复 `.gitignore`/`.gitattributes`、同步事件流、清理孤立 worktree 与 Checkpoint GC ref）
-- **黑匣子回放 & GC 安全时间旅行**：`lt ckpt [--list|prune]`（锚定 `refs/lattice/checkpoints/*` 防 `git gc` 回收）、`lt replay [taskId]` / `lt fork <checkpointId> --reason "换方案避免死循环"`
+- **强弱模型自适应 & 零参数全局路由**：`lt mode [auto|quiet|strict] [--global]`（强模型自动 `frontier` 静音防降智，小模型或连续出错 2 次自动 AIMD 升级 `guided` 强护航，高危路径/高影响面强制风险保底）、`lt route [show|set|reset]`、`lt route add-driver <name> --ollama <model> [--via pi|opencode|ollama] [--set-l1|--set-l2|--set-worker]`、`lt route remove-driver <name>`、`lt brief [id]`（为本地/小模型预烘焙开卷手术包）
+- **零心智负担副驾驶与自愈**：`lt next`（一眼告诉你当下最该跑哪条命令）、`lt doctor [--fix]`（自动修复 `.gitignore`/`.gitattributes`、同步事件流、清理孤立 worktree 与 Checkpoint GC ref，并体检根 `AGENTS.md`/`CLAUDE.md` 是否膨胀）
+- **黑匣子回放 & GC 安全时间旅行**：`lt ckpt [list|prune]`（锚定 `refs/lattice/checkpoints/*` 防 `git gc` 回收）、`lt replay [taskId]` / `lt fork <checkpointId> --reason "换方案避免死循环"`
 - **多模型并行隔离竞速**：`lt arena run <taskId> --models claude,codex [--concurrency 2] --mutate` → `lt arena pick <taskId> <winner>`
-- **多任务 DAG 自愈波次编排与智能合并队列**：`lt plan apply <plan.yaml>`（批量建图 + 环检测）、`lt wave plan|run --max-repair-rounds 2 --auto-merge`（冲突感知多 Worktree 并发调度 + 门禁/审校打回自动修复循环 + 实时流日志）、`lt merge-queue [--resolve-with <client>]`（串行 Rebase + 可选隔离冲突自解 + 整合复跑门禁）、`lt task release|reap`
-- **图感知定位 & 审计 Trailers**：`lt map [query]`（基于 `repo_edges` 的 Personalized PageRank 自动聚焦当前任务邻域）、`lt explain [id] --trailers`（输出可验证 Git Commit 审计 Trailers）
-- **记忆 3 层渐进检索（FTS5 + 中文双通道 + 可选纯 JS 向量 RRF）& AutoDream**：`lt mem search/timeline/get`、`lt mem set key value`、`lt mem export`、`lt mem compact [--llm]`、`lt mem graduate --apply`（日志与 Hook 遥测入库前自动密钥脱敏，并发锁保护 + byte-offset 增量同步）
-- **模型质量 & 成本 ROI 遥测雷达 & 战情室 v2**：`lt stats --by-model`（按模型族统计拦截、幻觉、Tokens 与美元成本）、`lt ui`（`fs.watch` 事件驱动 SSE、行级 Diff 评论打回与实时 Worker 日志流）
-- **团队规则包**：`lt pack list` / `lt pack apply nestjs-layered`（支持自定义 `.lattice/packs/*.yaml`）
+- **多任务 DAG 自愈波次编排与智能合并队列**：`lt plan apply <plan.yaml>`（批量建图 + 环检测）、`lt wave [--dry-run|--no-merge|--no-review|--mutate]` / `lt wave plan`（零参数按全局路由自动分派多 Worktree 并发、L1/L2 分流、门禁/抗讨好审校打回自动修复循环 + 默认串行自动合并）、`lt merge-queue [--resolve-with <client>]`、`lt task release|reap`
+- **10 语言图感知定位 & 审计 Trailers**：`lt map [query]`（基于 `repo_edges` 的 Personalized PageRank 自动聚焦当前任务邻域）、`lt slice <file#symbol>`、`lt blast <file#symbol>`、`lt explain [id] --trailers`
+- **记忆 3 层渐进检索（FTS5 + 中文双通道 + 可选纯 JS 向量 RRF）& AutoDream**：`lt mem search/timeline/get`、`lt mem set key value`、`lt mem export`、`lt mem compact [--llm]`、`lt mem graduate --apply`
+- **规则包自动扫描 & 外置可插拔 Skills**：`lt pack scan|list|apply|add <path|url>`（支持按当前项目代码自动推导规则包或导入外部 `.yaml`）、`lt skill list|add <path|url>|remove <name>`（一键安装/同步跨端外部技能）
+- **模型质量 & 成本 ROI 遥测雷达 & 交互式战情室**：`lt stats --by-model`（按模型族统计拦截、幻觉、Tokens 与美元成本）、`lt ui`（页面一键切 Mode、配 Route、Preview/Run Wave、实时 SSE、行级 Diff 评论打回与 Worker 日志流）
 
 ## 开源协议
 
