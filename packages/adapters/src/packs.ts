@@ -311,7 +311,7 @@ export function applyRulePackToRepo(
 
 export interface ScannedRuleEvidence {
   ruleId: string;
-  source: 'package.json' | 'tsconfig.json' | 'layout' | 'docs';
+  source: 'package.json' | 'tsconfig.json' | 'build-file' | 'layout' | 'docs';
   reason: string;
 }
 
@@ -657,7 +657,7 @@ export function scanRepoForRulePack(
 
   if (profile.ecosystem === 'python') {
     for (const r of BUILTIN_RULE_PACKS['python-pytest']!.rules) {
-      addRule(r, 'package.json', 'Detected Python project (pyproject.toml / pytest.ini)');
+      addRule(r, 'build-file', 'Detected Python project (pyproject.toml / pytest.ini)');
     }
     forbiddenPaths.push('**/.venv/**');
   }
@@ -674,7 +674,7 @@ export function scanRepoForRulePack(
         message: 'Prefer returning errors instead of calling panic() in Go library packages.',
         failClosed: false,
       },
-      'package.json',
+      'build-file',
       'Detected Go module (go.mod)',
     );
   }
@@ -691,7 +691,7 @@ export function scanRepoForRulePack(
         message: 'Review unsafe block carefully and document safety invariants.',
         failClosed: false,
       },
-      'package.json',
+      'build-file',
       'Detected Rust crate (Cargo.toml)',
     );
   }
@@ -709,7 +709,7 @@ export function scanRepoForRulePack(
           'Avoid Runtime.getRuntime().exec(); use ProcessBuilder with explicit argument arrays.',
         failClosed: true,
       },
-      'package.json',
+      'build-file',
       'Detected JVM build file (pom.xml / build.gradle)',
     );
     addRule(
@@ -723,7 +723,7 @@ export function scanRepoForRulePack(
           'Avoid System.out/err in production JVM code; use structured SLF4J/Logback logger.',
         failClosed: false,
       },
-      'package.json',
+      'build-file',
       'Detected JVM project (Java / Kotlin)',
     );
     if (stackTags.includes('spring-boot')) {
