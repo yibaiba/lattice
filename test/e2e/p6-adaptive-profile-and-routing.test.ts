@@ -596,4 +596,123 @@ process.stdout.write(JSON.stringify({ decision: 'approve', summary: 'Verified di
       db.close();
     }
   });
+
+  it('guards review regression fixes: --no-reviewer persistence, local auto over global strict, --worker sync, uninitialized lt mode, and JSONL-safe transcript tail', () => {
+    const repo = makeTempGitRepo();
+    const uninitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-uninit-'));
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-home-'));
+    temps.push(repo, uninitDir, fakeHome);
+
+    // 1. Uninitialized dir: `lt mode` does not create .lattice/, and local write fails cleanly
+    const uninitRead = runCli(uninitDir, ['--json', 'mode'], { LATTICE_HOME: fakeHome });
+    expect(uninitRead.status).toBe(0);
+    expect(JSON.parse(uninitRead.stdout).initialized).toBe(false);
+    expect(fs.existsSync(path.join(uninitDir, '.lattice'))).toBe(false);
+
+    const uninitWrite = runCli(uninitDir, ['mode', 'quiet'], { LATTICE_HOME: fakeHome });
+    expect(uninitWrite.status).toBe(1);
+    expect(fs.existsSync(path.join(uninitDir, '.lattice'))).toBe(false);
+
+    // 2. Global `strict` overridden cleanly by repo-local `lt mode auto`
+    initProject({ cwd: repo, targets: ['claude'], actor: 'dev' });
+    expect(runCli(repo, ['mode', 'strict', '--global'], { LATTICE_HOME: fakeHome }).status).toBe(0);
+    const inherited = JSON.parse(
+      runCli(repo, ['--json', 'mode'], { LATTICE_HOME: fakeHome }).stdout,
+    );
+    expect(inherited.mode).toBe('strict');
+    expect(inherited.profile).toBe('guided');
+
+    expect(runCli(repo, ['mode', 'auto'], { LATTICE_HOME: fakeHome }).status).toBe(0);
+    const overridden = JSON.parse(
+      runCli(repo, ['--json', 'mode'], { LATTICE_HOME: fakeHome }).stdout,
+    );
+    expect(overridden.mode).toBe('auto');
+    expect(overridden.profile).toBe('balanced');
+
+    // 3. `--no-reviewer` persists opt-out even when multiple CLIs are detected; `--worker` updates L1/L2
+    expect(
+      runCli(repo, ['route', 'set', '--l1', 'pi', '--l2', 'claude', '--reviewer', 'codex'], {
+        LATTICE_HOME: fakeHome,
+      }).status,
+    ).toBe(0);
+    const noRev = JSON.parse(
+      runCli(repo, ['--json', 'route', 'set', '--no-reviewer', '--worker', 'codex'], {
+        LATTICE_HOME: fakeHome,
+      }).stdout,
+    );
+    expect(noRev.resolved.l1Worker).toBe('codex');
+    expect(noRev.resolved.l2Worker).toBe('codex');
+    expect(noRev.resolved.reviewer).toBeUndefined();
+
+    // Re-read through resolveEffectiveRoute with multiple detected CLIs -> reviewer MUST remain undefined!
+    const prevHome = process.env.LATTICE_HOME;
+    process.env.LATTICE_HOME = fakeHome;
+    try {
+      const rechecked = resolveEffectiveRoute(
+        resolveRepoPaths(repo),
+        loadConfig(resolveRepoPaths(repo)),
+        ['claude', 'codex', 'pi'],
+      );
+      expect(rechecked.reviewer).toBeUndefined();
+      expect(rechecked.l1Worker).toBe('codex');
+      expect(rechecked.l2Worker).toBe('codex');
+    } finally {
+      if (prevHome === undefined) delete process.env.LATTICE_HOME;
+      else process.env.LATTICE_HOME = prevHome;
+    }
+
+    // 4. Transcript JSONL parser ignores `"model"` embedded inside tool output strings
+    const transcript = path.join(fakeHome, 'tool-noise.jsonl');
+    fs.writeFileSync(
+      transcript,
+      [
+        JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-4' } }),
+        JSON.stringify({
+          type: 'tool_result',
+          content: 'stdout example: {"model":"ollama/qwen-7b"} should NOT fool parser',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    expect(readLatestModelFromTranscript(transcript)).toBe('claude-opus-4');
+
+    // 5. `runDeterministicGate(..., { profile: 'guided' })` honors explicit worker profile
+    const paths = resolveRepoPaths(repo);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      const cfg = loadConfig(paths);
+      cfg.gates.commands = [];
+      const t = createTask(db, paths, cfg, {
+        id: 'T-GUIDED-GATE',
+        title: 'Check explicit profile gate',
+        rigor: 'L1',
+        allow: ['src/util/**'],
+        steps: [{ id: 'S1', title: 'Touch math' }],
+        acs: [
+          {
+            id: 'AC-1',
+            text: 'ok',
+            kind: 'functional',
+            verify: 'node -e "process.exit(0)"',
+          },
+        ],
+        actor: 'dev',
+      });
+      fs.appendFileSync(path.join(repo, 'src/util/math.ts'), 'export const k = 42;\n');
+      git(repo, ['add', '.']);
+      git(repo, ['commit', '-m', 'touch math']);
+      const report = runDeterministicGate(db, paths, cfg, {
+        taskId: t.id,
+        baseRef: 'HEAD~1',
+        profile: 'guided',
+        actor: 'dev',
+      });
+      // Mutation probe was invoked (records skippedReason when no test cmd configured) instead of undefined
+      expect(report.issues.filter((i) => i.severity === 'block')).toEqual([]);
+      expect(report.passed).toBe(true);
+      expect(report.mutation).toBeDefined();
+    } finally {
+      db.close();
+    }
+  });
 });

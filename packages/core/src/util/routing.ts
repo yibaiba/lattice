@@ -195,9 +195,15 @@ export function resolveEffectiveRoute(
   const l1Worker = overrides.l1Target ?? overrides.target ?? r.l1Worker ?? defaultWorker;
   const l2Worker = overrides.l2Target ?? overrides.target ?? r.l2Worker ?? defaultWorker;
 
-  // Auto-pick a distinct-family installed headless client as L2 reviewer when >= 2 families exist
-  let reviewer = overrides.reviewTarget ?? r.reviewer;
-  if (!reviewer && detectedHeadless.length >= 2) {
+  // Auto-pick a distinct-family installed headless client as L2 reviewer when >= 2 families exist,
+  // unless explicitly opted out via `reviewer: 'none'` (`--no-reviewer` or wizard `none`).
+  const rawReviewer = overrides.reviewTarget ?? r.reviewer;
+  let reviewer: string | undefined;
+  if (rawReviewer && rawReviewer.toLowerCase() === 'none') {
+    reviewer = undefined;
+  } else if (rawReviewer) {
+    reviewer = rawReviewer;
+  } else if (detectedHeadless.length >= 2) {
     const l2Fam = inferFamily(l2Worker, drivers);
     const distinct = detectedHeadless.find(
       (c) => c !== l2Worker && inferFamily(c, drivers) !== l2Fam,
@@ -219,12 +225,7 @@ export function resolveEffectiveRoute(
       ? (envModeRaw as HarnessMode)
       : undefined;
 
-  const localMode =
-    overrides.localIdentityMode && overrides.localIdentityMode !== 'auto'
-      ? overrides.localIdentityMode
-      : undefined;
-
-  const mode: HarnessMode = envMode ?? localMode ?? r.mode ?? 'auto';
+  const mode: HarnessMode = envMode ?? overrides.localIdentityMode ?? r.mode ?? 'auto';
 
   return {
     mode,

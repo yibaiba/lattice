@@ -57,7 +57,7 @@ const SMALL_OR_LOCAL_MODEL_RE =
 const FRONTIER_MODEL_RE =
   /(?:gpt-[6-9]|gpt-5\.[3-9]|claude-(?:opus|sonnet)-4|claude-4|opus|sonnet-4|codex-max|gemini-(?:2\.5|3|4)-pro|\bo3(?:-pro)?\b)/i;
 
-const TAIL_READ_BYTES = 4096;
+const TAIL_READ_BYTES = 8192;
 
 export function normalizeProfileAlias(raw?: string): HarnessProfile | undefined {
   if (!raw) return undefined;
@@ -76,9 +76,36 @@ export function sanitizeModelId(raw?: unknown): string | undefined {
   return cleaned;
 }
 
+function extractModelFromRecord(obj: Record<string, unknown>): string | undefined {
+  const pick = (v: unknown): string | undefined => {
+    if (typeof v === 'string') return sanitizeModelId(v);
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const o = v as Record<string, unknown>;
+      const provider = typeof o.provider === 'string' ? o.provider.trim() : '';
+      const id =
+        typeof o.id === 'string' ? o.id.trim() : typeof o.name === 'string' ? o.name.trim() : '';
+      return sanitizeModelId(provider && id ? `${provider}/${id}` : id);
+    }
+    return undefined;
+  };
+  const direct = pick(obj.model ?? obj.modelName ?? obj.model_id);
+  if (direct) return direct;
+  const msg = obj.message;
+  if (msg && typeof msg === 'object' && !Array.isArray(msg)) {
+    const m = pick((msg as Record<string, unknown>).model);
+    if (m) return m;
+  }
+  const payload = obj.payload;
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    const m = pick((payload as Record<string, unknown>).model);
+    if (m) return m;
+  }
+  return undefined;
+}
+
 /**
- * O(1) tail-reader (<0.3ms) extracting the latest `"model"` / `"modelName"` field
- * from a documented client JSONL transcript without parsing the whole file.
+ * O(1) tail-reader (<0.3ms) extracting the latest structured `model` field from complete JSONL
+ * transcript records without parsing the whole file or matching arbitrary tool stdout text.
  */
 export function readLatestModelFromTranscript(transcriptPath?: string): string | undefined {
   if (!transcriptPath) return undefined;
@@ -92,13 +119,20 @@ export function readLatestModelFromTranscript(transcriptPath?: string): string |
     fd = fs.openSync(transcriptPath, 'r');
     const actual = fs.readSync(fd, buf, 0, bytesToRead, offset);
     const chunk = buf.subarray(0, actual).toString('utf8');
+    const lines = chunk.split(/\r?\n/);
+    const startIdx = offset > 0 ? 1 : 0; // Skip potentially mid-line first fragment when seeking
 
-    const matches = [
-      ...chunk.matchAll(/"(?:model|modelName|model_id)"\s*:\s*"([^"\r\n]{2,120})"/g),
-    ];
-    for (let i = matches.length - 1; i >= 0; i--) {
-      const candidate = sanitizeModelId(matches[i]?.[1]);
-      if (candidate) return candidate;
+    for (let i = lines.length - 1; i >= startIdx; i--) {
+      const line = lines[i]?.trim();
+      if (!line || !line.startsWith('{')) continue;
+      try {
+        const parsed = JSON.parse(line) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        const candidate = extractModelFromRecord(parsed as Record<string, unknown>);
+        if (candidate) return candidate;
+      } catch {
+        // Skip malformed or partial line
+      }
     }
     return undefined;
   } catch {
@@ -370,15 +404,13 @@ export function resolveEffectiveProfile(
   const aimd = readAimdState(db, task?.id, input.sessionId);
   const risk = assessEditRisk(db, input.relPaths ?? [], task);
 
-  // Resolve active mode (env > repo local.yaml > global routing.yaml > auto)
+  // Resolve active mode (env > explicit repo local.yaml > global routing.yaml > auto)
   const envMode = process.env.LATTICE_MODE?.trim().toLowerCase();
   const routingMode = loadRoutingConfig(paths).routing.mode;
   const mode: HarnessMode =
     envMode === 'quiet' || envMode === 'strict' || envMode === 'auto'
       ? envMode
-      : identity.mode && identity.mode !== 'auto'
-        ? identity.mode
-        : (routingMode ?? 'auto');
+      : (identity.mode ?? routingMode ?? 'auto');
 
   // Layer 1: Explicit env profile override (used by `lt wave` / `lt relay` per-worker isolation)
   const envProfile = normalizeProfileAlias(process.env.LATTICE_PROFILE);

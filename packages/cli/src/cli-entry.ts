@@ -881,6 +881,11 @@ export async function runMainCli(argv: string[]): Promise<void> {
           );
           return;
         }
+        if (!fs.existsSync(paths.latticeDir)) {
+          throw new Error(
+            "Lattice is not initialized in this repo. Run 'lt init' first, or pass '--global'.",
+          );
+        }
         const identity = loadLocalIdentity(paths);
         saveLocalIdentity(paths, { ...identity, mode: nextMode });
         printOut(
@@ -893,6 +898,27 @@ export async function runMainCli(argv: string[]): Promise<void> {
 
       const config = loadConfig(paths);
       const identity = loadLocalIdentity(paths);
+      const isInitialized = fs.existsSync(paths.configPath) || fs.existsSync(paths.stateDbPath);
+      if (!isInitialized) {
+        const route = resolveEffectiveRoute(paths, config, [], {
+          localIdentityMode: identity.mode,
+        });
+        const effProfile =
+          route.mode === 'quiet' ? 'frontier' : route.mode === 'strict' ? 'guided' : 'balanced';
+        const summary = {
+          mode: route.mode,
+          profile: effProfile,
+          source: route.mode === 'auto' ? 'default:balanced' : `mode:${route.mode}`,
+          initialized: false,
+        };
+        const human = [
+          `Harness Mode: ${summary.mode} -> Effective Profile: ${summary.profile} (${summary.source})`,
+          `Repo: not initialized with Lattice yet (showing global/env defaults)`,
+          `Switch anytime: lt mode auto|quiet|strict --global`,
+        ].join('\n');
+        printOut(summary, globalJson(), human);
+        return;
+      }
       const db = openStateDb(paths.stateDbPath);
       try {
         const task = resolveActiveTask(db, paths, identity.actor);
@@ -962,7 +988,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
 
         const l1Worker = l1Ans || current.l1Worker;
         const l2Worker = l2Ans || l1Ans || current.l2Worker;
-        const reviewer = revAns.toLowerCase() === 'none' ? undefined : revAns || current.reviewer;
+        const reviewer = revAns.toLowerCase() === 'none' ? 'none' : revAns || current.reviewer;
 
         const globalPath = getGlobalRoutingPath();
         const prev = loadRoutingFile(globalPath) ?? {};
@@ -1022,6 +1048,11 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .action((opts) => {
       const cwd = globalCwd();
       const paths = resolveRepoPaths(cwd);
+      if (opts.local && !fs.existsSync(paths.latticeDir)) {
+        throw new Error(
+          "Lattice is not initialized in this repo. Run 'lt init' first, or omit '--local' to save globally.",
+        );
+      }
       const targetPath = opts.local ? getLocalRoutingPath(paths) : getGlobalRoutingPath();
       const prev = loadRoutingFile(targetPath) ?? { version: 1, workerProfiles: {}, drivers: {} };
       const nextProfiles: Record<string, HarnessProfile> = { ...(prev.workerProfiles ?? {}) };
@@ -1042,15 +1073,16 @@ export async function runMainCli(argv: string[]): Promise<void> {
       const nextMode = opts.mode
         ? HarnessModeSchema.parse(String(opts.mode).toLowerCase())
         : prev.mode;
+      const explicitWorker = opts.worker as string | undefined;
       const saved = saveRoutingFile(targetPath, {
         ...prev,
         mode: nextMode,
-        defaultWorker: (opts.worker as string | undefined) ?? prev.defaultWorker,
-        l1Worker: (opts.l1 as string | undefined) ?? prev.l1Worker,
-        l2Worker: (opts.l2 as string | undefined) ?? prev.l2Worker,
+        defaultWorker: explicitWorker ?? prev.defaultWorker,
+        l1Worker: (opts.l1 as string | undefined) ?? explicitWorker ?? prev.l1Worker,
+        l2Worker: (opts.l2 as string | undefined) ?? explicitWorker ?? prev.l2Worker,
         reviewer:
           opts.reviewer === false
-            ? undefined
+            ? 'none'
             : typeof opts.reviewer === 'string'
               ? opts.reviewer
               : prev.reviewer,

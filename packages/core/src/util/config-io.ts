@@ -58,8 +58,9 @@ export function loadLocalIdentity(paths: RepoPaths): LocalIdentity {
       'other',
     mode:
       (envMode && HarnessModeSchema.safeParse(envMode).success ? envMode : undefined) ??
-      fileData.mode ??
-      'auto',
+      (typeof fileData.mode === 'string' && HarnessModeSchema.safeParse(fileData.mode).success
+        ? fileData.mode
+        : undefined),
   };
   return LocalIdentitySchema.parse(merged);
 }

@@ -4,6 +4,7 @@ import {
   type GateIssue,
   type GateMutationSummary,
   type GateReport,
+  type HarnessProfile,
   type LatticeConfig,
   type TaskRecord,
 } from '../schema/index.js';
@@ -36,6 +37,7 @@ export interface RunGateOptions {
   mutate?: boolean;
   maxMutants?: number;
   testCommand?: string;
+  profile?: HarnessProfile;
   actor: string;
   manualEvidence?: Record<string, string>;
 }
@@ -245,6 +247,7 @@ export function runDeterministicGate(
     const resolvedProfile = resolveEffectiveProfile(db, paths, config, identity, task, {
       relPaths: touchedFiles,
     });
+    const effectiveProfile = opts.profile ?? resolvedProfile.profile;
     const risk = assessEditRisk(db, touchedFiles, task);
     const shouldMutate =
       Boolean(opts.mutate) ||
@@ -253,7 +256,7 @@ export function runDeterministicGate(
         task.rigor === 'L2' &&
         config.adaptiveHarness[task.assigneeModel]?.mutateOnGate,
       ) ||
-      Boolean(resolvedProfile.profile === 'guided' && task && task.rigor !== 'L0');
+      Boolean(effectiveProfile === 'guided' && task && task.rigor !== 'L0');
     if (shouldMutate && !issues.some((i) => i.severity === 'block')) {
       const mut = runTargetedMutationProbe(db, paths, config, {
         taskId: task?.id,
