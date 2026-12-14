@@ -77,9 +77,11 @@ lt init --auto --with-mcp --all --git-hooks -u your-name
 lt doctor                                            # 内置 AGENTS.md / CLAUDE.md 防降智膨胀体检
 ```
 
-随时无痕卸载（精准还原 `AGENTS.md` 与客户端配置中的 Lattice 片段）：
+随时一键升级或无痕卸载（`lt self-update` 更新本机全局 CLI 与垫片，`lt upgrade` 刷新仓库内 hooks/skills，`lt uninstall` 精准还原 `AGENTS.md` 与客户端配置中的 Lattice 片段）：
 
 ```bash
+lt self-update        # 升级本机全局 Lattice 本体（加 --check 可先检查是否有新版）
+lt upgrade            # 升级当前仓库的托管 hooks 与 skills
 lt uninstall
 ```
 

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { isSupportedNodeVersion } from './version.js';
 import { compactMemory, listVaccineCandidates, proposeRuleGraduations } from './memory/index.js';
 import type { LatticeConfig } from './schema/index.js';
 import { checkStaleSpecs, computeChangeSpecHash, getChangeFilePath } from './specs/index.js';
@@ -401,10 +402,9 @@ export function auditAgentsMdHygiene(repoRoot: string): DoctorCheck {
 export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[] {
   const checks: DoctorCheck[] = [];
 
-  const nodeMajor = Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10);
   checks.push({
     name: 'node-runtime',
-    ok: nodeMajor >= 22,
+    ok: isSupportedNodeVersion(process.versions.node),
     detail: `Node ${process.versions.node} (requires >= 22.13)`,
   });
 

@@ -92,9 +92,11 @@ lt init --auto --with-mcp --all --git-hooks -u your-name
 lt doctor                                            # includes AGENTS.md/CLAUDE.md prompt-bloat hygiene check
 ```
 
-Cleanly uninstall at any time (restores `AGENTS.md` and strips only Lattice entries):
+Cleanly upgrade or uninstall at any time (`lt self-update` updates the global CLI; `lt upgrade` refreshes repo hooks/skills; `lt uninstall` restores `AGENTS.md` and strips only Lattice entries):
 
 ```bash
+lt self-update        # update global Lattice CLI + shims (--check to inspect first)
+lt upgrade            # refresh repo-managed hooks & skills
 lt uninstall
 ```
 

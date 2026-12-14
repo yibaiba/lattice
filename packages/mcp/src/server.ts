@@ -34,6 +34,7 @@ import {
   initLivingSpec,
   inoculateRepoFromBrain,
   isWorkingTreeClean,
+  LATTICE_VERSION,
   listAllTasks,
   listCheckpoints,
   listLeases,
@@ -97,7 +98,7 @@ function errText(err: unknown) {
 export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
   const server = new McpServer({
     name: 'lattice',
-    version: '0.1.0',
+    version: LATTICE_VERSION,
   });
 
   const withCtx = <T>(

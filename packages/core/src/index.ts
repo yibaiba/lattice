@@ -1,3 +1,4 @@
+export * from './version.js';
 export * from './schema/index.js';
 export * from './util/index.js';
 export * from './store/index.js';

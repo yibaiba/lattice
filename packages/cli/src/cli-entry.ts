@@ -64,6 +64,7 @@ import {
   initLivingSpec,
   inoculateRepoFromBrain,
   isWorkingTreeClean,
+  LATTICE_VERSION,
   listAllTasks,
   listCheckpoints,
   listLeases,
@@ -136,6 +137,7 @@ import {
 } from '@lattice/core';
 import { startLatticeMcpStdio } from '@lattice/mcp';
 import { startWarRoomServer } from '@lattice/ui';
+import { runSelfUpdate, type SelfUpdateResult } from './self-update.js';
 
 function printOut(data: unknown, asJson: boolean, humanText?: string): void {
   if (asJson) {
@@ -180,7 +182,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
   program
     .name('lattice')
     .description('Next-gen zero-bloat AI coding harness (CLI + MCP + Unified Hooks + Memory)')
-    .version('0.1.0')
+    .version(LATTICE_VERSION)
     .option('--cwd <dir>', 'Working directory override')
     .option('--json', 'Output machine-readable JSON', false)
     .configureHelp({
@@ -189,7 +191,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           return Object.getPrototypeOf(helper).formatHelp.call(helper, cmd, helper);
         }
         return [
-          'Lattice (v0.1.0) — Zero-bloat AI coding harness (7-Client Hooks + 3 Progressive Skills + opt-in MCP)',
+          `Lattice (v${LATTICE_VERSION}) — Zero-bloat AI coding harness (7-Client Hooks + 3 Progressive Skills + opt-in MCP)`,
           '',
           'Usage: lt [options] <command>   (alias: lattice)',
           'Global Options:  --cwd <dir>   --json   -V, --version   -h, --help',
@@ -201,6 +203,11 @@ export async function runMainCli(argv: string[]): Promise<void> {
           '  gate [id] [--mutate]   7-in-1 deterministic gate + diff mutation probe',
           '  explain [id]           Generate intent-level PR review walkthrough',
           '  ui [--port 4173]       Open zero-dependency local War Room Control Plane',
+          '',
+          'Adaptive Harness, Routing & Briefings:',
+          '  mode [auto|quiet|strict]   Toggle local/global AIMD harness strictness',
+          '  route [show|set|add-driver|remove-driver|reset]   Configure L1/L2 & Ollama routing',
+          '  brief [id]                 Generate open-book Surgical Briefing Pack for workers',
           '',
           'Specs, Tasks & Orchestration:',
           '  spec                   init|list|show|sync|validate|ready|blast|stale',
@@ -216,7 +223,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           'Time-Travel, Multi-Model & Maintenance:',
           '  ckpt | diff | replay | fork | rollback   Invisible Git shadow time-travel',
           '  relay | arena | wt | lock                Cross-model handoff, race & worktrees',
-          '  pack | skill | doctor [--fix] | stats [--by-model] | upgrade | uninstall | hook | sync | mcp',
+          '  pack | skill | doctor [--fix] | stats [--by-model] | upgrade | self-update | uninstall | hook | sync | mcp',
           '',
           'Run `lt <command> --help` for full options on any command.',
           '',
@@ -357,9 +364,55 @@ export async function runMainCli(argv: string[]): Promise<void> {
       );
     });
 
+  const formatSelfUpdate = (res: SelfUpdateResult): string => {
+    if (res.checkOnly || res.dryRun) {
+      const tag = res.dryRun ? '[DRY RUN] ' : '';
+      return res.upToDate
+        ? `${tag}Lattice is up to date (v${res.beforeVersion} @ ${res.beforeSha}, ${res.upstream}) at ${res.installDir}`
+        : `${tag}Update available: ${res.beforeSha} -> ${res.remoteSha} (${res.behindCount} commit(s) behind ${res.upstream}) at ${res.installDir}`;
+    }
+    if (!res.updated) {
+      return `Lattice is already up to date (v${res.beforeVersion} @ ${res.beforeSha}, ${res.upstream}) at ${res.installDir}`;
+    }
+    return `Updated Lattice at ${res.installDir}: v${res.beforeVersion} (${res.beforeSha}) -> v${res.afterVersion} (${res.afterSha})\n  Steps: ${res.steps.join(' -> ')}`;
+  };
+
+  program
+    .command('self-update')
+    .description(
+      'Update the global Lattice CLI installation (git pull --ff-only, pnpm install/build, relink shims)',
+    )
+    .option('--check', 'Check whether a newer upstream commit is available without updating', false)
+    .option('--dry-run', 'Preview update steps without modifying files', false)
+    .option(
+      '--force',
+      'Rebuild and relink even if already up to date or working tree is dirty',
+      false,
+    )
+    .option('--dir <path>', 'Explicit Lattice installation repo path')
+    .action((opts) => {
+      const res = runSelfUpdate({
+        installDir: opts.dir as string | undefined,
+        checkOnly: Boolean(opts.check),
+        dryRun: Boolean(opts.dryRun),
+        force: Boolean(opts.force),
+      });
+      printOut(res, globalJson(), formatSelfUpdate(res));
+    });
+
   program
     .command('upgrade')
-    .description('Upgrade managed Lattice skills & hooks while preserving lattice.yaml and specs')
+    .description(
+      'Upgrade managed repo skills & hooks (preserving lattice.yaml & specs), or pass --self to update the Lattice CLI itself',
+    )
+    .option(
+      '--self',
+      'Update the global Lattice CLI installation instead of repo hooks/skills',
+      false,
+    )
+    .option('--check', 'With --self: only check if an upstream update is available', false)
+    .option('--force', 'With --self: rebuild/relink even when already up to date', false)
+    .option('--dir <path>', 'With --self: explicit Lattice installation repo path')
     .option('--dry-run', 'Preview upgrade changes', false)
     .option('--claude', 'Claude Code')
     .option('--gemini', 'Gemini CLI')
@@ -375,6 +428,16 @@ export async function runMainCli(argv: string[]): Promise<void> {
     )
     .option('--no-with-mcp', 'Strip optional MCP configs and switch to zero-MCP progressive mode')
     .action((opts) => {
+      if (opts.self) {
+        const res = runSelfUpdate({
+          installDir: opts.dir as string | undefined,
+          checkOnly: Boolean(opts.check),
+          dryRun: Boolean(opts.dryRun),
+          force: Boolean(opts.force),
+        });
+        printOut(res, globalJson(), formatSelfUpdate(res));
+        return;
+      }
       const res = upgradeProject({
         cwd: globalCwd(),
         targets: collectTargets(opts, globalCwd()),

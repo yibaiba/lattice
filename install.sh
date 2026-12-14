@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-line installer for Lattice (requires Node >= 22.13 and pnpm)
+# One-line installer for Lattice (requires Node >= 22.13, git, and pnpm)
 REPO_URL="${LATTICE_REPO_URL:-https://github.com/yibaiba/lattice.git}"
 INSTALL_DIR="${LATTICE_INSTALL_DIR:-$HOME/.local/share/lattice}"
 BIN_DIR="${LATTICE_BIN_DIR:-$HOME/.local/bin}"
@@ -11,9 +11,16 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
-NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-if [ "${NODE_MAJOR}" -lt 22 ]; then
-  echo "Error: Node.js >= 22.13 is required (found $(node -v))." >&2
+NODE_VER="$(node -p 'process.versions.node')"
+NODE_MAJOR="$(printf '%s' "$NODE_VER" | cut -d. -f1)"
+NODE_MINOR="$(printf '%s' "$NODE_VER" | cut -d. -f2)"
+if [ "${NODE_MAJOR}" -lt 22 ] || { [ "${NODE_MAJOR}" -eq 22 ] && [ "${NODE_MINOR}" -lt 13 ]; }; then
+  echo "Error: Node.js >= 22.13.0 is required (found v${NODE_VER})." >&2
+  exit 1
+fi
+
+if ! command -v git >/dev/null 2>&1; then
+  echo "Error: git is required." >&2
   exit 1
 fi
 
@@ -35,34 +42,9 @@ fi
 echo "Installing & building standalone bundles..."
 (cd "$INSTALL_DIR" && pnpm install --frozen-lockfile && pnpm build)
 
-TARGET_BIN="$INSTALL_DIR/packages/cli/dist/bin.js"
-ln -sf "$TARGET_BIN" "$BIN_DIR/lattice"
-
-# Only link shorthand `lt` if no external non-Lattice `lt` exists on PATH or BIN_DIR
-EXISTING_LT=""
-if [ -e "$BIN_DIR/lt" ] || [ -L "$BIN_DIR/lt" ]; then
-  REAL_LT="$(node -p "try{require('fs').realpathSync(process.argv[1])}catch{''}" "$BIN_DIR/lt")"
-  if [ "$REAL_LT" != "$TARGET_BIN" ]; then
-    EXISTING_LT="$BIN_DIR/lt"
-  fi
-elif command -v lt >/dev/null 2>&1; then
-  CANDIDATE_LT="$(command -v lt)"
-  REAL_LT="$(node -p "try{require('fs').realpathSync(process.argv[1])}catch{''}" "$CANDIDATE_LT")"
-  if [ "$REAL_LT" != "$TARGET_BIN" ]; then
-    EXISTING_LT="$CANDIDATE_LT"
-  fi
-fi
+# Delegate linking/shim generation to link-global.mjs (handles POSIX symlinks, Git Bash shims & lt collision guard)
+LATTICE_BIN_DIR="$BIN_DIR" node "$INSTALL_DIR/scripts/link-global.mjs"
 
 echo ""
-if [ -n "$EXISTING_LT" ] && [ "${LATTICE_FORCE_LT:-0}" != "1" ]; then
-  echo "Installed Lattice CLI to $BIN_DIR/lattice"
-  echo "Skipped shorthand 'lt' to avoid colliding with existing binary at $EXISTING_LT (use 'lattice' or set LATTICE_FORCE_LT=1)."
-else
-  ln -sf "$TARGET_BIN" "$BIN_DIR/lt"
-  echo "Installed Lattice CLI to $BIN_DIR/{lattice,lt}"
-fi
-
-if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
-  echo "Add to your shell profile: export PATH=\"$BIN_DIR:\$PATH\""
-fi
-"$BIN_DIR/lattice" --version
+echo "Lattice installed successfully!"
+node "$INSTALL_DIR/packages/cli/dist/bin.js" --version

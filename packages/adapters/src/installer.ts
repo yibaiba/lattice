@@ -176,11 +176,11 @@ function mergeClaudeSettings(
   hooks.SessionStart = [...stripOld(hooks.SessionStart), makeEntry('session_start')];
   hooks.PreToolUse = [
     ...stripOld(hooks.PreToolUse),
-    makeEntry('pre_tool', 'Write|Edit|MultiEdit|Bash|Agent|Task'),
+    makeEntry('pre_tool', 'Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|Agent|Task'),
   ];
   hooks.PostToolUse = [
     ...stripOld(hooks.PostToolUse),
-    makeEntry('post_tool', 'Write|Edit|MultiEdit|Bash'),
+    makeEntry('post_tool', 'Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell'),
   ];
   hooks.SubagentStart = [...stripOld(hooks.SubagentStart), makeEntry('subagent_start')];
   hooks.SubagentStop = [...stripOld(hooks.SubagentStop), makeEntry('subagent_stop')];
@@ -243,7 +243,7 @@ function mergeGeminiSettings(
     makeEntry(
       'before-tool',
       'pre_tool',
-      'write_file|edit_file|replace|run_command|run_shell_command',
+      'write_file|edit_file|replace|run_command|run_shell_command|run_powershell',
     ),
   ];
   hooks.AfterTool = [
@@ -251,7 +251,7 @@ function mergeGeminiSettings(
     makeEntry(
       'after-tool',
       'post_tool',
-      'write_file|edit_file|replace|run_command|run_shell_command',
+      'write_file|edit_file|replace|run_command|run_shell_command|run_powershell',
     ),
   ];
   hooks.PreCompress = [
@@ -993,11 +993,19 @@ export function uninstallProject(cwd: string, dryRun = false): PlannedAction[] {
       }
       changed = true;
     }
+    const isLatticeHookItem = (item: unknown): boolean => {
+      const s = JSON.stringify(item);
+      if (!s.includes(' hook ')) return false;
+      return (
+        /--client\s+(?:claude|gemini|codex|cursor|antigravity|pi)\b/.test(s) ||
+        /\b(?:lattice|lt)(?:\.(?:cmd|ps1|exe))?\s+hook\s+/.test(s)
+      );
+    };
     if (obj.hooks && typeof obj.hooks === 'object') {
       const hooks = obj.hooks as Record<string, unknown>;
       for (const [k, v] of Object.entries(hooks)) {
         if (Array.isArray(v)) {
-          const filtered = v.filter((item) => !JSON.stringify(item).includes(' hook '));
+          const filtered = v.filter((item) => !isLatticeHookItem(item));
           if (filtered.length !== v.length) {
             if (filtered.length === 0) {
               delete hooks[k];
@@ -1037,7 +1045,7 @@ export function uninstallProject(cwd: string, dryRun = false): PlannedAction[] {
   stripMcpFromJson('.pi/mcp.json', 'mcpServers');
   stripMcpFromJson('opencode.json', 'mcp');
 
-  // 4. Clean Codex config.toml block & Git pre-commit block
+  // 4. Clean Codex config.toml block & Git pre-commit block (delete if only Lattice scaffolding remains)
   for (const target of [
     path.join(paths.worktreeRoot, '.codex', 'config.toml'),
     path.join(paths.mainRepoRoot, '.git', 'hooks', 'pre-commit'),
@@ -1046,8 +1054,24 @@ export function uninstallProject(cwd: string, dryRun = false): PlannedAction[] {
     const raw = fs.readFileSync(target, 'utf8');
     if (raw.includes('# lattice:start')) {
       const cleaned = removeMarkedBlock(raw, '# lattice:start', '# lattice:end');
-      actions.push({ op: 'update', path: target, detail: 'Strip Lattice marker block' });
-      if (!dryRun) fs.writeFileSync(target, cleaned, 'utf8');
+      const isEmptyToml = target.endsWith('config.toml') && cleaned.trim().length === 0;
+      const isEmptyPreCommit =
+        target.endsWith('pre-commit') &&
+        cleaned
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l.length > 0 && !/^#!\s*\//.test(l)).length === 0;
+      if (isEmptyToml || isEmptyPreCommit) {
+        actions.push({
+          op: 'delete',
+          path: target,
+          detail: `Remove Lattice-only ${path.basename(target)}`,
+        });
+        if (!dryRun) fs.unlinkSync(target);
+      } else {
+        actions.push({ op: 'update', path: target, detail: 'Strip Lattice marker block' });
+        if (!dryRun) fs.writeFileSync(target, cleaned, 'utf8');
+      }
     }
   }
 
