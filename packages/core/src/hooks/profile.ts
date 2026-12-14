@@ -40,13 +40,19 @@ export interface ResolvedProfile {
 
 export const DEFAULT_HIGH_RISK_GLOBS = [
   '**/auth/**',
+  '**/(auth)/**',
   '**/security/**',
+  '**/(security)/**',
   '**/payment*/**',
+  '**/(payment*)/**',
   '**/billing/**',
+  '**/(billing)/**',
   '**/migrations/**',
   '**/*.sql',
   '**/crypto/**',
+  '**/(crypto)/**',
   '**/rbac/**',
+  '**/(rbac)/**',
 ];
 
 const GENERIC_MODEL_NAMES = new Set(['auto', 'default', 'unknown', 'none', 'null', 'undefined']);

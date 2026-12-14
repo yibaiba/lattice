@@ -25,7 +25,12 @@ import { createCheckpoint } from '../workspace/checkpoint.js';
 import { assessEditRisk, recordAimdClean, resolveEffectiveProfile } from '../hooks/profile.js';
 import { loadLocalIdentity } from '../util/config-io.js';
 import { scanLinesForLaziness } from './anti-laziness.js';
-import { checkFileBoundaries, checkSpecTamper, scanAddedLinesForSecrets } from './boundary.js';
+import {
+  checkFileBoundaries,
+  checkSpecTamper,
+  isHarnessScaffoldPath,
+  scanAddedLinesForSecrets,
+} from './boundary.js';
 import { verifyTaskGrounding } from './ground.js';
 import { probeFileImports } from './import-probe.js';
 
@@ -88,7 +93,7 @@ export function runDeterministicGate(
   // Working tree cleanliness check (only on full gate, not staged pre-commit)
   if (!stagedOnly && !opts.quick && config.gates.requireCleanTree && paths.isGitRepo) {
     const clean = isWorkingTreeClean(paths.worktreeRoot);
-    const nonLatticeDirty = clean.dirtyFiles.filter((f) => !f.startsWith('.lattice/'));
+    const nonLatticeDirty = clean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
     if (nonLatticeDirty.length > 0) {
       issues.push({
         gate: 'hygiene',
@@ -132,7 +137,7 @@ export function runDeterministicGate(
 
   // 7. Sub-second import probe across touched source files
   for (const file of touchedFiles) {
-    if (file.startsWith('.lattice/')) continue;
+    if (isHarnessScaffoldPath(file)) continue;
     const importIssues = probeFileImports(paths.worktreeRoot, file);
     for (const imp of importIssues) {
       issues.push({

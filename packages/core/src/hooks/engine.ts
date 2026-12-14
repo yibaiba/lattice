@@ -6,6 +6,7 @@ import { collectDependencyContext } from '../context/handoff.js';
 import { storeLogOutput } from '../context/log-sandbox.js';
 import {
   checkFileBoundaries,
+  isHarnessScaffoldPath,
   redactSecrets,
   scanContentForLaziness,
   scanLinesForLaziness,
@@ -942,7 +943,7 @@ function handleStop(
       const clean = isWorkingTreeClean(paths.worktreeRoot);
       const dirtyCode = clean.dirtyFiles.filter(
         (f) =>
-          !/^(?:\.lattice|\.claude|\.agents|\.codex|\.cursor|\.gemini|\.pi)(?:\/|$)/.test(f) &&
+          !isHarnessScaffoldPath(f) &&
           f !== '.mcp.json' &&
           f !== 'opencode.json' &&
           f !== 'AGENTS.md',
@@ -996,7 +997,7 @@ function handleStop(
 
     // 3. Check if code changed without passing deterministic gate on current HEAD
     const clean = isWorkingTreeClean(paths.worktreeRoot);
-    const dirtyCode = clean.dirtyFiles.filter((f) => !f.startsWith('.lattice/'));
+    const dirtyCode = clean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
     if (dirtyCode.length > 0 || !task.lastGatePassed || task.lastGateSha !== headSha) {
       gaps.push(`Deterministic gate not yet passed for current changes (run 'lt gate ${task.id}')`);
     }
@@ -1062,7 +1063,7 @@ function handlePreCompact(
   t0: number,
 ): HookDecision {
   const dirty = paths.isGitRepo
-    ? isWorkingTreeClean(paths.worktreeRoot).dirtyFiles.filter((f) => !f.startsWith('.lattice/'))
+    ? isWorkingTreeClean(paths.worktreeRoot).dirtyFiles.filter((f) => !isHarnessScaffoldPath(f))
     : [];
   const nextStep = task ? getNextStep(task) : null;
 
@@ -1070,6 +1071,7 @@ function handlePreCompact(
     ? `PreCompact snapshot on ${task.id} (${task.status})${nextStep ? `, active step ${nextStep.id}` : ''}`
     : `PreCompact snapshot on branch ${paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : 'n/a'}`;
   const cured = collectRecentCuredCommands(db, task?.id);
+  const facts = listStateFacts(db, 5);
 
   saveSessionMemory(db, paths, config, {
     actor: identity.actor,
@@ -1081,9 +1083,16 @@ function handlePreCompact(
     nextStep: nextStep ? `Continue ${nextStep.id}: ${nextStep.title}` : '',
   });
 
+  const factPart =
+    facts.length > 0 ? ` | Facts: ${facts.map((f) => `${f.topicKey}=${f.value}`).join(', ')}` : '';
+  const contextText = capTextBytes(
+    `[Lattice PreCompact] State snapshotted. Preserve: ${summary}${nextStep ? ` | Next: ${nextStep.id} ${nextStep.title}` : ''}${factPart}`,
+    config.budget.maxSessionInjectBytes,
+  );
+
   return {
     decision: 'allow',
-    additionalContext: `[Lattice PreCompact] State snapshotted. Preserve: ${summary}${nextStep ? ` | Next: ${nextStep.id} ${nextStep.title}` : ''}`,
+    additionalContext: contextText,
     latencyMs: performance.now() - t0,
   };
 }

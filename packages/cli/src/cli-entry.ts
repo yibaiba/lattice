@@ -1324,7 +1324,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .description('Serial anti-regression merge queue: rebase -> re-gate -> merge -> cleanup')
     .option('--task <id...>', 'Explicit task IDs to merge (defaults to all mergeable branch tasks)')
     .option('--target-branch <branch>', 'Target branch override (defaults to current main branch)')
-    .option('--no-ff', 'Use --no-ff merge commit instead of fast-forward', false)
+    .option('--no-ff', 'Use --no-ff merge commit instead of fast-forward')
     .option('--skip-gate', 'Skip post-rebase integration gate (not recommended)', false)
     .option('--no-cleanup', 'Keep worktree and branch after merge')
     .option(
@@ -1340,7 +1340,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           taskIds: opts.task as string[] | undefined,
           targetBranch: opts.targetBranch as string | undefined,
           actor: identity.actor,
-          noFastForward: Boolean(opts.noFf),
+          noFastForward: opts.ff === false,
           skipGate: Boolean(opts.skipGate),
           cleanup: opts.cleanup !== false,
           resolveWith: opts.resolveWith as RelayTarget | undefined,
