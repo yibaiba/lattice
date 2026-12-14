@@ -47,6 +47,7 @@ import {
   forkFromCheckpoint,
   getAllRegisteredRepoStats,
   getAllRegisteredRepoStatuses,
+  getCurrentBranch,
   getGlobalRoutingPath,
   getLocalRoutingPath,
   getMemoryDetail,
@@ -370,15 +371,15 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--all', 'All clients')
     .option(
       '--with-mcp',
-      'Keep/install optional 11-tool MCP configs (default: strip stale MCP entries for zero-MCP progressive mode)',
-      false,
+      'Install/keep optional 11-tool MCP configs (preserves existing repo setting if omitted)',
     )
+    .option('--no-with-mcp', 'Strip optional MCP configs and switch to zero-MCP progressive mode')
     .action((opts) => {
       const res = upgradeProject({
         cwd: globalCwd(),
         targets: collectTargets(opts, globalCwd()),
         dryRun: Boolean(opts.dryRun),
-        withMcp: Boolean(opts.withMcp),
+        withMcp: typeof opts.withMcp === 'boolean' ? opts.withMcp : undefined,
       });
       printOut(
         res,
@@ -814,6 +815,23 @@ export async function runMainCli(argv: string[]): Promise<void> {
         ]),
       ].join('\n');
       printOut({ ...res, route }, globalJson(), human);
+      const anyFailed = res.wavesExecuted.some((w) =>
+        w.outcomes.some(
+          (o) =>
+            o.status === 'error' ||
+            o.status === 'relay_failed' ||
+            o.status === 'gate_failed' ||
+            o.status === 'review_rejected',
+        ),
+      );
+      if (
+        !res.dryRun &&
+        (res.stoppedReason === 'no_progress_in_wave' ||
+          res.stoppedReason.startsWith('dag_cycle:') ||
+          anyFailed)
+      ) {
+        process.exitCode = 1;
+      }
     } finally {
       db.close();
     }
@@ -2298,14 +2316,23 @@ export async function runMainCli(argv: string[]): Promise<void> {
   program
     .command('run <command...>')
     .description('Run command into SQLite FTS5 log sandbox and print compact multi-language digest')
+    .allowUnknownOption(true)
     .option('--timeout <sec>', 'Timeout seconds', '120')
     .action((cmdParts: string[], opts) => {
       const { paths, identity, db } = openCtx(globalCwd());
       try {
         const task = resolveActiveTask(db, paths, identity.actor);
+        const command =
+          cmdParts.length === 1
+            ? cmdParts[0]!
+            : cmdParts
+                .map((part) =>
+                  /\s/.test(part) && !/^['"].*['"]$/.test(part) ? JSON.stringify(part) : part,
+                )
+                .join(' ');
         const digest = runCapturedCommand(db, {
           cwd: paths.worktreeRoot,
-          command: cmdParts.join(' '),
+          command,
           timeoutSec: Number.parseInt(opts.timeout as string, 10),
           taskId: task?.id,
         });
@@ -2816,6 +2843,27 @@ export async function runMainCli(argv: string[]): Promise<void> {
         );
         return;
       }
+      const checkPaths = resolveRepoPaths(globalCwd());
+      if (!fs.existsSync(checkPaths.configPath) && !fs.existsSync(checkPaths.stateDbPath)) {
+        const uninitStatus = {
+          repoRoot: checkPaths.mainRepoRoot,
+          repoName: path.basename(checkPaths.mainRepoRoot),
+          branch: checkPaths.isGitRepo ? getCurrentBranch(checkPaths.worktreeRoot) : 'n/a',
+          initialized: false,
+          activeTasks: 0,
+          escalatedTasks: 0,
+          readyTasks: 0,
+          activeLeases: 0,
+          managedWorktrees: 0,
+          staleSpecs: 0,
+        };
+        printOut(
+          uninitStatus,
+          globalJson(),
+          `${uninitStatus.repoName} (${uninitStatus.branch}) | not initialized (run 'lt init --auto')`,
+        );
+        return;
+      }
       const { paths, db } = openCtx(globalCwd());
       try {
         const s = getRepoStatus(db, paths);
@@ -2890,6 +2938,22 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .command('next')
     .description('Autopilot: deterministically show the single highest-priority next action')
     .action(() => {
+      const checkPaths = resolveRepoPaths(globalCwd());
+      if (!fs.existsSync(checkPaths.configPath) && !fs.existsSync(checkPaths.stateDbPath)) {
+        const rec = {
+          priority: 'action' as const,
+          headline: 'Initialize Lattice in this repository',
+          reason: 'No .lattice/lattice.yaml found yet.',
+          command: 'lt init --auto',
+          secondaryCommands: ['lt init --auto --dry-run', 'lt pack list'],
+        };
+        printOut(
+          rec,
+          globalJson(),
+          `[NEXT]   ${rec.headline}\n  why: ${rec.reason}\n  run: ${rec.command}\n  alt: ${rec.secondaryCommands.join('  |  ')}`,
+        );
+        return;
+      }
       const { paths, config, identity, db } = openCtx(globalCwd());
       try {
         const rec = computeNextAction(db, paths, config, identity.actor);

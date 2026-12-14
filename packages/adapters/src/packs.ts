@@ -452,7 +452,10 @@ export function scanRepoForRulePack(
       .replace(/^-+|-+$/g, '') || 'project-rules';
 
   const profile = detectRepoProfile(resolvedRoot);
-  const stackTags = detectStackTags(resolvedRoot);
+  const activeEcosystems = new Set<string>([profile.ecosystem, ...(profile.subEcosystems ?? [])]);
+  const stackTags = [
+    ...new Set([...detectStackTags(resolvedRoot), ...(profile.subEcosystems ?? [])]),
+  ];
   const { deps, hasTypeModule } = collectWorkspaceDeps(resolvedRoot);
   const docsText = readProjectInstructionDocs(resolvedRoot);
 
@@ -502,7 +505,7 @@ export function scanRepoForRulePack(
 
   if (hasNest) recommendedBuiltinPacks.push('nestjs-layered');
   else if (isNodeEsmTs) recommendedBuiltinPacks.push('ts-esm-strict');
-  if (profile.ecosystem === 'python') recommendedBuiltinPacks.push('python-pytest');
+  if (activeEcosystems.has('python')) recommendedBuiltinPacks.push('python-pytest');
 
   // 1. TypeScript security & ESM import hygiene
   if (hasTs) {
@@ -655,14 +658,14 @@ export function scanRepoForRulePack(
     );
   }
 
-  if (profile.ecosystem === 'python') {
+  if (activeEcosystems.has('python')) {
     for (const r of BUILTIN_RULE_PACKS['python-pytest']!.rules) {
       addRule(r, 'build-file', 'Detected Python project (pyproject.toml / pytest.ini)');
     }
     forbiddenPaths.push('**/.venv/**');
   }
 
-  if (profile.ecosystem === 'go') {
+  if (activeEcosystems.has('go')) {
     addRule(
       {
         id: 'scan-go-no-panic-in-pkg',
@@ -679,7 +682,7 @@ export function scanRepoForRulePack(
     );
   }
 
-  if (profile.ecosystem === 'rust') {
+  if (activeEcosystems.has('rust')) {
     addRule(
       {
         id: 'scan-rust-warn-unsafe',
@@ -696,7 +699,7 @@ export function scanRepoForRulePack(
     );
   }
 
-  if (profile.ecosystem === 'java') {
+  if (activeEcosystems.has('java')) {
     addRule(
       {
         id: 'scan-java-no-runtime-exec',
@@ -716,7 +719,7 @@ export function scanRepoForRulePack(
       {
         id: 'scan-java-no-sysout',
         when: 'pre_edit',
-        paths: ['src/main/**/*.java', 'src/main/**/*.kt'],
+        paths: ['**/src/main/**/*.java', '**/src/main/**/*.kt'],
         forbidRegex: '\\bSystem\\.(?:out|err)\\.print(?:ln)?\\s*\\(',
         action: 'warn',
         message:
@@ -736,11 +739,11 @@ export function scanRepoForRulePack(
     }
   }
 
-  if (profile.ecosystem === 'dotnet') {
+  if (activeEcosystems.has('dotnet')) {
     forbiddenPaths.push('**/appsettings.Production.json', '**/appsettings.Secrets.json');
   }
 
-  if (profile.ecosystem === 'node') {
+  if (activeEcosystems.has('node')) {
     forbiddenPaths.push('**/.env.production', '**/.env.local');
   }
 

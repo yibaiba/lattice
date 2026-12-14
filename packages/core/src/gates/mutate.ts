@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import type { GateIssue, LatticeConfig, TaskRecord } from '../schema/index.js';
 import { getTaskById } from '../store/index.js';
+import { HARNESS_SCAFFOLD_DIR_RE } from './boundary.js';
 import {
   getAddedDiffLines,
   isWorkingTreeClean,
@@ -160,6 +161,7 @@ export function extractMutationCandidates(
   for (const item of addedLines) {
     if (candidates.length >= maxMutants) break;
     const norm = normalizeRelPath(item.file);
+    if (HARNESS_SCAFFOLD_DIR_RE.test(norm)) continue;
     if (!CODE_EXT_RE.test(norm) || TEST_OR_NON_SOURCE_RE.test(norm)) continue;
     if (!isMutableCodeLine(item.text)) continue;
 

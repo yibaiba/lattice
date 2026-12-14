@@ -882,9 +882,42 @@ export function initProject(opts: InitOptions): InitResult {
   };
 }
 
+function detectRepoHasLatticeMcp(repoRoot: string): boolean {
+  const hasJsonMcp = (rel: string, key = 'mcpServers'): boolean => {
+    const abs = path.join(repoRoot, rel);
+    if (!fs.existsSync(abs)) return false;
+    const obj = readJsonObj(abs);
+    const map = obj[key];
+    return Boolean(map && typeof map === 'object' && 'lattice' in (map as Record<string, unknown>));
+  };
+  if (
+    hasJsonMcp('.mcp.json', 'mcpServers') ||
+    hasJsonMcp('.gemini/settings.json', 'mcpServers') ||
+    hasJsonMcp('.agents/plugins/lattice/mcp_config.json', 'mcpServers') ||
+    hasJsonMcp('.cursor/mcp.json', 'mcpServers') ||
+    hasJsonMcp('.pi/mcp.json', 'mcpServers') ||
+    hasJsonMcp('opencode.json', 'mcp')
+  ) {
+    return true;
+  }
+  const codexToml = path.join(repoRoot, '.codex', 'config.toml');
+  if (fs.existsSync(codexToml)) {
+    try {
+      const raw = fs.readFileSync(codexToml, 'utf8');
+      if (raw.includes('[mcp_servers.lattice]')) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
 export function upgradeProject(opts: Omit<InitOptions, 'auto'>): InitResult {
-  // Re-runs managed skill/hook/MCP updates while strictly preserving user's lattice.yaml & specs/
-  return initProject({ ...opts, auto: false });
+  // Re-runs managed skill/hook updates while preserving user's lattice.yaml, specs/, and existing MCP opt-in
+  const paths = resolveRepoPaths(opts.cwd);
+  const resolvedWithMcp =
+    opts.withMcp !== undefined ? opts.withMcp : detectRepoHasLatticeMcp(paths.worktreeRoot);
+  return initProject({ ...opts, auto: false, withMcp: resolvedWithMcp });
 }
 
 export function uninstallProject(cwd: string, dryRun = false): PlannedAction[] {
@@ -942,7 +975,7 @@ export function uninstallProject(cwd: string, dryRun = false): PlannedAction[] {
     if (!dryRun) fs.rmSync(agyPluginDir, { recursive: true, force: true });
   }
 
-  // 3. Remove lattice entries from JSON configs without losing user settings
+  // 3. Remove lattice entries from JSON configs without losing user settings; delete empty Lattice-only shells
   const stripMcpFromJson = (rel: string, key = 'mcpServers') => {
     const abs = path.join(paths.worktreeRoot, rel);
     if (!fs.existsSync(abs)) return;
@@ -953,7 +986,11 @@ export function uninstallProject(cwd: string, dryRun = false): PlannedAction[] {
       typeof obj[key] === 'object' &&
       'lattice' in (obj[key] as Record<string, unknown>)
     ) {
-      delete (obj[key] as Record<string, unknown>).lattice;
+      const mcpMap = obj[key] as Record<string, unknown>;
+      delete mcpMap.lattice;
+      if (Object.keys(mcpMap).length === 0) {
+        delete obj[key];
+      }
       changed = true;
     }
     if (obj.hooks && typeof obj.hooks === 'object') {
@@ -962,15 +999,32 @@ export function uninstallProject(cwd: string, dryRun = false): PlannedAction[] {
         if (Array.isArray(v)) {
           const filtered = v.filter((item) => !JSON.stringify(item).includes(' hook '));
           if (filtered.length !== v.length) {
-            hooks[k] = filtered;
+            if (filtered.length === 0) {
+              delete hooks[k];
+            } else {
+              hooks[k] = filtered;
+            }
             changed = true;
           }
         }
       }
+      if (Object.keys(hooks).length === 0) {
+        delete obj.hooks;
+      }
     }
     if (changed) {
-      actions.push({ op: 'update', path: abs, detail: `Strip Lattice entries from ${rel}` });
-      if (!dryRun) fs.writeFileSync(abs, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+      const remainingKeys = Object.keys(obj);
+      const isEmptyCursorHooksShell =
+        rel === '.cursor/hooks.json' &&
+        remainingKeys.length === 1 &&
+        remainingKeys[0] === 'version';
+      if (remainingKeys.length === 0 || isEmptyCursorHooksShell) {
+        actions.push({ op: 'delete', path: abs, detail: `Remove Lattice-only ${rel}` });
+        if (!dryRun) fs.unlinkSync(abs);
+      } else {
+        actions.push({ op: 'update', path: abs, detail: `Strip Lattice entries from ${rel}` });
+        if (!dryRun) fs.writeFileSync(abs, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+      }
     }
   };
 

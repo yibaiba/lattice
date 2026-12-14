@@ -246,6 +246,45 @@ function getTsPathsForDir(ctx: RepoResolveContext, fromDirAbs: string): TsPathMa
   return merged;
 }
 
+function findAncestorMarkerDirs(
+  repoRootAbs: string,
+  fromDirAbs: string,
+  markers: string[],
+): string[] {
+  const dirs: string[] = [];
+  let cur = fromDirAbs;
+  while (true) {
+    for (const marker of markers) {
+      if (fs.existsSync(path.join(cur, marker))) {
+        dirs.push(cur);
+        break;
+      }
+    }
+    if (cur === repoRootAbs || path.dirname(cur) === cur) break;
+    cur = path.dirname(cur);
+  }
+  if (!dirs.includes(repoRootAbs)) dirs.push(repoRootAbs);
+  return dirs;
+}
+
+function resolveRustPathUnder(
+  baseDirAbs: string,
+  segments: string[],
+  repoRootAbs: string,
+): string | null {
+  const trySegs = (segs: string[]): string | null => {
+    if (segs.length === 0) return null;
+    const rel = segs.join(path.sep);
+    for (const cand of [path.join(baseDirAbs, `${rel}.rs`), path.join(baseDirAbs, rel, 'mod.rs')]) {
+      if (cand.startsWith(repoRootAbs) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return normalizeRelPath(path.relative(repoRootAbs, cand));
+      }
+    }
+    return null;
+  };
+  return trySegs(segments) ?? (segments.length > 1 ? trySegs(segments.slice(0, -1)) : null);
+}
+
 export interface ModuleResolutionResult {
   resolvedRelPath: string | null;
   kind: 'relative' | 'ts-alias' | 'workspace' | 'python-local' | 'external';
@@ -383,41 +422,125 @@ export function resolveModuleSpecifier(
     }
 
     const relMod = cleaned.replace(/\./g, '/');
-    for (const prefix of ['', 'src/']) {
-      for (const rel of [`${prefix}${relMod}.py`, `${prefix}${relMod}/__init__.py`]) {
-        const abs = path.join(ctx.repoRootAbs, rel);
-        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-          return {
-            resolvedRelPath: normalizeRelPath(rel),
-            kind: 'python-local',
-            matchedAlias: false,
-          };
+    const pyRoots = findAncestorMarkerDirs(ctx.repoRootAbs, fromDirAbs, [
+      'pyproject.toml',
+      'setup.py',
+      'setup.cfg',
+      'pytest.ini',
+    ]);
+    for (const pyRoot of pyRoots) {
+      for (const sub of ['', 'src']) {
+        const base = sub ? path.join(pyRoot, sub) : pyRoot;
+        for (const cand of [
+          path.join(base, `${relMod}.py`),
+          path.join(base, relMod, '__init__.py'),
+        ]) {
+          if (
+            cand.startsWith(ctx.repoRootAbs) &&
+            fs.existsSync(cand) &&
+            fs.statSync(cand).isFile()
+          ) {
+            return {
+              resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, cand)),
+              kind: 'python-local',
+              matchedAlias: false,
+            };
+          }
         }
       }
+    }
+  }
+
+  if (lang === 'go') {
+    const goRoots = findAncestorMarkerDirs(ctx.repoRootAbs, fromDirAbs, ['go.mod']);
+    for (const goRoot of goRoots) {
+      const goModPath = path.join(goRoot, 'go.mod');
+      if (!fs.existsSync(goModPath)) continue;
+      try {
+        const raw = fs.readFileSync(goModPath, 'utf8');
+        const modM = raw.match(/^\s*module\s+(\S+)/m);
+        const modPath = modM?.[1]?.trim();
+        if (!modPath) continue;
+        if (cleaned === modPath || cleaned.startsWith(`${modPath}/`)) {
+          const sub = cleaned.slice(modPath.length).replace(/^\/+/, '');
+          const pkgDirAbs = sub ? path.join(goRoot, sub) : goRoot;
+          if (
+            pkgDirAbs.startsWith(ctx.repoRootAbs) &&
+            fs.existsSync(pkgDirAbs) &&
+            fs.statSync(pkgDirAbs).isDirectory()
+          ) {
+            const goFiles = fs
+              .readdirSync(pkgDirAbs)
+              .filter((f) => f.endsWith('.go') && !f.endsWith('_test.go'))
+              .sort();
+            if (goFiles[0]) {
+              return {
+                resolvedRelPath: normalizeRelPath(
+                  path.relative(ctx.repoRootAbs, path.join(pkgDirAbs, goFiles[0])),
+                ),
+                kind: 'relative',
+                matchedAlias: false,
+              };
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable go.mod
+      }
+    }
+  }
+
+  if (lang === 'rs') {
+    if (cleaned.startsWith('mod:')) {
+      const modName = cleaned.slice(4).trim();
+      const hit = resolveRustPathUnder(fromDirAbs, [modName], ctx.repoRootAbs);
+      if (hit) return { resolvedRelPath: hit, kind: 'relative', matchedAlias: false };
+    } else if (cleaned.startsWith('crate::')) {
+      const segs = cleaned.slice('crate::'.length).split('::').filter(Boolean);
+      const cargoRoots = findAncestorMarkerDirs(ctx.repoRootAbs, fromDirAbs, ['Cargo.toml']);
+      for (const cargoRoot of cargoRoots) {
+        const hit = resolveRustPathUnder(path.join(cargoRoot, 'src'), segs, ctx.repoRootAbs);
+        if (hit) return { resolvedRelPath: hit, kind: 'relative', matchedAlias: false };
+      }
+    } else if (cleaned.startsWith('super::')) {
+      const segs = cleaned.slice('super::'.length).split('::').filter(Boolean);
+      const hit = resolveRustPathUnder(path.dirname(fromDirAbs), segs, ctx.repoRootAbs);
+      if (hit) return { resolvedRelPath: hit, kind: 'relative', matchedAlias: false };
+    } else if (cleaned.startsWith('self::')) {
+      const segs = cleaned.slice('self::'.length).split('::').filter(Boolean);
+      const hit = resolveRustPathUnder(fromDirAbs, segs, ctx.repoRootAbs);
+      if (hit) return { resolvedRelPath: hit, kind: 'relative', matchedAlias: false };
     }
   }
 
   if (lang === 'java' || lang === 'kt') {
     const relMod = cleaned.replace(/\./g, '/');
     const exts = lang === 'kt' ? ['.kt', '.java'] : ['.java', '.kt'];
-    const roots = [
-      'src/main/java/',
-      'src/main/kotlin/',
-      'src/test/java/',
-      'src/test/kotlin/',
-      'src/',
+    const jvmRoots = findAncestorMarkerDirs(ctx.repoRootAbs, fromDirAbs, [
+      'pom.xml',
+      'build.gradle.kts',
+      'build.gradle',
+    ]);
+    const subRoots = [
+      'src/main/java',
+      'src/main/kotlin',
+      'src/test/java',
+      'src/test/kotlin',
+      'src',
       '',
     ];
-    for (const prefix of roots) {
-      for (const ext of exts) {
-        const rel = `${prefix}${relMod}${ext}`;
-        const abs = path.join(ctx.repoRootAbs, rel);
-        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-          return {
-            resolvedRelPath: normalizeRelPath(rel),
-            kind: 'relative',
-            matchedAlias: false,
-          };
+    for (const jvmRoot of jvmRoots) {
+      for (const sub of subRoots) {
+        const base = sub ? path.join(jvmRoot, sub) : jvmRoot;
+        for (const ext of exts) {
+          const abs = path.join(base, `${relMod}${ext}`);
+          if (abs.startsWith(ctx.repoRootAbs) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+            return {
+              resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, abs)),
+              kind: 'relative',
+              matchedAlias: false,
+            };
+          }
         }
       }
     }

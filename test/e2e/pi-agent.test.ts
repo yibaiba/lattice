@@ -354,15 +354,12 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
     commands.get('lattice-dream')!('', mockCtx);
     expect(notifications.some((n) => n.message.includes('Compacted memory'))).toBe(true);
 
-    // 7. Uninstall cleans up all `.pi/` managed artifacts without deleting `.pi/mcp.json` user fields
+    // 7. Uninstall cleans up all `.pi/` managed artifacts (including Lattice-only `.pi/mcp.json`)
     uninstallProject(repo);
     expect(fs.existsSync(extPath)).toBe(false);
     expect(fs.existsSync(specSkillPath)).toBe(false);
     expect(fs.existsSync(devSkillPath)).toBe(false);
     expect(fs.existsSync(auditSkillPath)).toBe(false);
-    const mcpAfter = JSON.parse(fs.readFileSync(mcpPath, 'utf8')) as {
-      mcpServers?: Record<string, unknown>;
-    };
-    expect(mcpAfter.mcpServers?.lattice).toBeUndefined();
+    expect(fs.existsSync(mcpPath)).toBe(false);
   });
 });

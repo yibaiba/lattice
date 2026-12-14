@@ -136,6 +136,34 @@ export function extractDetailedImports(content: string, lang: string): Extracted
     while ((m = impRe.exec(content)) !== null) {
       if (m[1]) results.push({ specifier: m[1], symbols: ['*'], kind: 'import' });
     }
+  } else if (lang === 'go') {
+    const singleRe = /(?:^|\n)\s*import\s+(?:[A-Za-z_.]\w*\s+)?"([^"\n]+)"/g;
+    let m: RegExpExecArray | null;
+    while ((m = singleRe.exec(content)) !== null) {
+      if (m[1]) results.push({ specifier: m[1], symbols: ['*'], kind: 'import' });
+    }
+    const blockRe = /(?:^|\n)\s*import\s*\(([\s\S]*?)\)/g;
+    while ((m = blockRe.exec(content)) !== null) {
+      const body = m[1] ?? '';
+      for (const line of body.split(/\r?\n/)) {
+        const trimmed = line.replace(/\/\/.*$/, '').trim();
+        const q = trimmed.match(/^(?:[A-Za-z_.]\w*\s+)?"([^"]+)"/);
+        if (q?.[1]) results.push({ specifier: q[1], symbols: ['*'], kind: 'import' });
+      }
+    }
+  } else if (lang === 'rs') {
+    const modRe = /(?:^|\n)\s*(?:pub(?:\([^)]+\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g;
+    let m: RegExpExecArray | null;
+    while ((m = modRe.exec(content)) !== null) {
+      if (m[1]) results.push({ specifier: `mod:${m[1]}`, symbols: ['*'], kind: 'import' });
+    }
+    const useRe = /(?:^|\n)\s*(?:pub(?:\([^)]+\))?\s+)?use\s+((?:crate|super|self)::[\w:]+)\s*;/g;
+    while ((m = useRe.exec(content)) !== null) {
+      const usePath = m[1];
+      if (!usePath) continue;
+      const sym = usePath.split('::').pop() ?? '*';
+      results.push({ specifier: usePath, symbols: [sym], kind: 'import' });
+    }
   } else if (lang === 'java' || lang === 'kt') {
     const impRe = /(?:^|\n)\s*import\s+(?:static\s+)?([\w.]+)(?:\.\*)?\s*;?/g;
     let m: RegExpExecArray | null;

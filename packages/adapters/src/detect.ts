@@ -16,7 +16,10 @@ export interface DetectedRepoProfile {
     | 'ruby'
     | 'dart'
     | 'swift'
+    | 'polyglot'
     | 'unknown';
+  /** Additional ecosystems found in 1-level monorepo sub-services/packages (`services/*`, `apps/*`, `packages/*`, `libs/*`) */
+  subEcosystems?: Array<Exclude<DetectedRepoProfile['ecosystem'], 'polyglot' | 'unknown'>>;
   packageManager:
     | 'pnpm'
     | 'npm'
@@ -38,7 +41,7 @@ export function detectRepoProfile(repoRoot: string): DetectedRepoProfile {
   const pkgJsonPath = path.join(repoRoot, 'package.json');
   const monorepoWorkspaces: string[] = [];
 
-  for (const dir of ['apps', 'packages']) {
+  for (const dir of ['apps', 'packages', 'services', 'libs']) {
     const abs = path.join(repoRoot, dir);
     if (!fs.existsSync(abs)) continue;
     try {
@@ -282,6 +285,51 @@ export function detectRepoProfile(repoRoot: string): DetectedRepoProfile {
       suggestedCommands: [
         { name: 'swift-test', cmd: 'swift test', timeoutSec: 180, requiredFor: ['L1', 'L2'] },
       ],
+    };
+  }
+
+  // Fallback for polyglot monorepos whose manifests live inside 1-level sub-services/packages
+  const subEcoSet = new Set<Exclude<DetectedRepoProfile['ecosystem'], 'polyglot' | 'unknown'>>();
+  for (const parent of ['services', 'apps', 'packages', 'libs']) {
+    const parentAbs = path.join(repoRoot, parent);
+    if (!fs.existsSync(parentAbs)) continue;
+    try {
+      for (const entry of fs.readdirSync(parentAbs, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const subDir = path.join(parentAbs, entry.name);
+        if (fs.existsSync(path.join(subDir, 'package.json'))) subEcoSet.add('node');
+        if (
+          fs.existsSync(path.join(subDir, 'pyproject.toml')) ||
+          fs.existsSync(path.join(subDir, 'pytest.ini'))
+        ) {
+          subEcoSet.add('python');
+        }
+        if (fs.existsSync(path.join(subDir, 'go.mod'))) subEcoSet.add('go');
+        if (fs.existsSync(path.join(subDir, 'Cargo.toml'))) subEcoSet.add('rust');
+        if (
+          fs.existsSync(path.join(subDir, 'pom.xml')) ||
+          fs.existsSync(path.join(subDir, 'build.gradle')) ||
+          fs.existsSync(path.join(subDir, 'build.gradle.kts'))
+        ) {
+          subEcoSet.add('java');
+        }
+        if (fs.existsSync(path.join(subDir, 'composer.json'))) subEcoSet.add('php');
+        if (fs.existsSync(path.join(subDir, 'Gemfile'))) subEcoSet.add('ruby');
+        if (fs.existsSync(path.join(subDir, 'pubspec.yaml'))) subEcoSet.add('dart');
+        if (fs.existsSync(path.join(subDir, 'Package.swift'))) subEcoSet.add('swift');
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const subEcosystems = [...subEcoSet];
+  if (subEcosystems.length > 0) {
+    return {
+      ecosystem: subEcosystems.length > 1 ? 'polyglot' : subEcosystems[0]!,
+      subEcosystems,
+      packageManager: null,
+      monorepoWorkspaces,
+      suggestedCommands: [],
     };
   }
 

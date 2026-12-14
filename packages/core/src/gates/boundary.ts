@@ -8,6 +8,12 @@ import {
   type RepoPaths,
 } from '../util/index.js';
 
+export const HARNESS_SCAFFOLD_DIR_RE =
+  /^(?:\.lattice|\.pi|\.claude|\.agents|\.codex|\.cursor|\.gemini)\//;
+
+const HIGH_CONFIDENCE_API_TOKEN_RE_SRC =
+  '\\b(?:sk-ant-[A-Za-z0-9_-]{24,}|sk-[A-Za-z0-9_-]{24,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{35})\\b';
+
 const SECRET_PATTERNS: Array<{ re: RegExp; ruleId: string; label: string }> = [
   {
     re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/,
@@ -15,7 +21,7 @@ const SECRET_PATTERNS: Array<{ re: RegExp; ruleId: string; label: string }> = [
     label: 'private key block',
   },
   {
-    re: /\b(?:sk-[A-Za-z0-9]{24,}|sk-ant-[A-Za-z0-9_-]{24,}|ghp_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16})\b/,
+    re: new RegExp(HIGH_CONFIDENCE_API_TOKEN_RE_SRC),
     ruleId: 'secret-api-token',
     label: 'high-confidence API key or token',
   },
@@ -50,11 +56,12 @@ export function checkFileBoundaries(
 
     if (!task) continue;
 
-    // Allow .lattice/ metadata paths through task allow/deny checks except spec tampering (checked separately)
-    if (file.startsWith('.lattice/')) continue;
-
-    // 2. Task explicit deny globs
-    if (task.denyGlobs.length > 0 && matchGlobList(file, task.denyGlobs)) {
+    // 2. Task explicit deny globs (always enforced even on hidden dirs)
+    if (
+      !file.startsWith('.lattice/') &&
+      task.denyGlobs.length > 0 &&
+      matchGlobList(file, task.denyGlobs)
+    ) {
       issues.push({
         gate: 'boundary',
         ruleId: 'task-deny-path',
@@ -64,6 +71,10 @@ export function checkFileBoundaries(
       });
       continue;
     }
+
+    // Allow Lattice & AI-client harness scaffolding dirs through task allow-glob checks
+    // (spec tampering is checked separately by checkSpecTamper)
+    if (HARNESS_SCAFFOLD_DIR_RE.test(file)) continue;
 
     // 3. Task allow globs (strict or warn)
     if (task.allowGlobs.length > 0 && !matchGlobList(file, task.allowGlobs)) {
@@ -164,7 +175,7 @@ const REDACT_TOKEN_PATTERNS: Array<{ re: RegExp; replacement: string }> = [
     replacement: '[REDACTED:private-key]',
   },
   {
-    re: /\b(?:sk-ant-[A-Za-z0-9_-]{24,}|sk-[A-Za-z0-9_-]{24,}|ghp_[A-Za-z0-9]{30,}|gho_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{35})\b/g,
+    re: new RegExp(HIGH_CONFIDENCE_API_TOKEN_RE_SRC, 'g'),
     replacement: '[REDACTED:api-token]',
   },
   {

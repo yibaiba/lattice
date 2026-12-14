@@ -161,14 +161,13 @@ export function saveLesson(
 
   if (lesson.scope === 'global') {
     appendGlobalLesson(lesson);
-  } else {
-    appendEvent(db, paths.streamPath, config.syncMode, {
-      type: 'memory.lesson',
-      actor: input.actor,
-      role: 'implementer',
-      payload: { lesson },
-    });
   }
+  appendEvent(db, paths.streamPath, config.syncMode, {
+    type: 'memory.lesson',
+    actor: input.actor,
+    role: 'implementer',
+    payload: { lesson },
+  });
 
   // Clear matching doom-loop vaccine candidate once crystallized
   if (lesson.errorFingerprint) {
@@ -315,7 +314,8 @@ export function matchVaccines(
     createdAt: String(r.created_at),
   }));
 
-  const combined = [...repoLessons, ...readGlobalLessons()];
+  const seenLessonIds = new Set(repoLessons.map((l) => l.id));
+  const combined = [...repoLessons, ...readGlobalLessons().filter((l) => !seenLessonIds.has(l.id))];
   const scored: Array<{ lesson: LessonRecord; score: number }> = [];
 
   for (const l of combined) {

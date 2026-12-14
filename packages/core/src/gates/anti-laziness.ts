@@ -21,6 +21,7 @@ const DOC_FILE_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
 
 const ALLOW_COMMENT_RE =
   /(?:\/\/|#)\s*lattice-allow(?::\s*|\s+)([a-z0-9_*-]+)(?:\s*(?:\(([^)]*)\)|:\s*(.*)|\s+(.*)))?$/i;
+const PURE_ALLOW_COMMENT_LINE_RE = /^\s*(?:\/\/|#)\s*lattice-allow(?::\s*|\s+)/i;
 
 const TRUNCATION_PATTERNS: Array<{ re: RegExp; label: string }> = [
   {
@@ -192,8 +193,9 @@ export function scanLinesForLaziness(
       const prev = i > 0 ? fileLines[i - 1] : undefined;
       const text = cur.text;
 
-      // Skip pure lattice-allow comment lines themselves
-      if (ALLOW_COMMENT_RE.test(text.trim())) continue;
+      // Skip pure standalone lattice-allow comment lines themselves; inline trailing escapes
+      // on code/comment lines must still be scanned so ruleId matching and audit trails run.
+      if (PURE_ALLOW_COMMENT_LINE_RE.test(text)) continue;
 
       // 1. Truncation & unimplemented stubs
       if (cfg.stubs !== 'off') {
