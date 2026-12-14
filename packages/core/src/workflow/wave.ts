@@ -26,6 +26,7 @@ import {
   claimTask,
   completeStep,
   reapStaleClaims,
+  recordVerdict,
   releaseTask,
   submitTask,
   type StaleClaimInfo,
@@ -755,6 +756,25 @@ export async function runExecutionWave(
                 detail: `Rejected by ${opts.reviewTarget} after ${repairAttempts} repair round(s): ${revRes.verdict?.summary ?? 'see verdict'}`,
               };
               break;
+            }
+
+            // When autoMerge is enabled and both deterministic gate (all AC verify commands on HEAD SHA)
+            // and independent cross-model review approved, advance L2 `verifying -> merge_ready` so
+            // serial merge-queue can merge and unlock downstream DAG waves.
+            if (reviewDecision === 'approve' && autoMerge && gateReport?.passed) {
+              const postRev = getTaskById(db, item.task.id);
+              if (postRev?.status === 'verifying') {
+                recordVerdict(db, paths, config, {
+                  taskId: item.task.id,
+                  kind: 'verify',
+                  decision: 'approve',
+                  actor: 'lattice-wave-verifier',
+                  role: 'verifier',
+                  modelFamily: revRes.modelFamily,
+                  summary:
+                    'Auto-verified: deterministic gate and AC verify commands passed on exact HEAD SHA after independent cross-model review.',
+                });
+              }
             }
           } catch (revErr) {
             finalOutcome = {

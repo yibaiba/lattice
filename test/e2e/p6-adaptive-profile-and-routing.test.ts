@@ -401,7 +401,14 @@ describe('Phase 4: Adaptive Profile, AIMD, Risk Floor, Routing & Zero-Flag Wave'
           rigor: 'L1',
           allow: ['src/util/**'],
           steps: [{ id: 'S1', title: 'Add subtract export' }],
-          acs: [{ id: 'AC-1', text: 'subtract works', kind: 'functional' }],
+          acs: [
+            {
+              id: 'AC-1',
+              text: 'subtract works',
+              kind: 'functional',
+              verify: 'node -e "process.exit(0)"',
+            },
+          ],
           context: { common: ['src/util/math.ts#add'], implement: [], review: [], debug: [] },
           actor: 'architect',
         });
@@ -430,6 +437,8 @@ describe('Phase 4: Adaptive Profile, AIMD, Risk Floor, Routing & Zero-Flag Wave'
           actor: 'architect',
         });
         promoteChangeSpecToReady(db, paths, cfg, { taskId: tL2.id, actor: 'architect' });
+        git(repo, ['add', '.']);
+        git(repo, ['commit', '-m', 'chore: init lattice and tasks']);
 
         // Verify pre-baked surgical briefing pack
         const brief = buildSurgicalBrief(db, paths, cfg, tL1.id);
@@ -539,6 +548,14 @@ process.stdout.write(JSON.stringify({ decision: 'approve', summary: 'Verified di
 
         expect(capRev.profile).toBe('frontier');
         expect(capRev.prompt).toContain('[Audit Discipline - Evidence Over Deference]');
+
+        // Dogfooding fix verification: L2 task T-L2 auto-verified (verifying -> merge_ready) and auto-merged!
+        const tL2WaveOutcome = waveRes.wavesExecuted[0]?.outcomes.find((o) => o.taskId === 'T-L2');
+        expect(tL2WaveOutcome?.finalTaskStatus).toBe('merge_ready');
+        expect(waveRes.wavesExecuted[0]?.mergeReport?.mergedCount).toBe(2);
+        expect(fs.readFileSync(path.join(repo, 'src/auth/login.ts'), 'utf8')).toContain(
+          'AUTH_HARDENED',
+        );
       } finally {
         db.close();
       }

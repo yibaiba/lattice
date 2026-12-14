@@ -225,12 +225,14 @@ function resolveMutationTestCommand(
   overrideCmd?: string,
 ): string | null {
   if (overrideCmd?.trim()) return overrideCmd.trim();
-  const acCmd = task?.acs.find((a) => a.verify && a.verify.trim().length > 0)?.verify;
-  if (acCmd) return acCmd.trim();
+  // Prefer the repository's configured test suite when available so mutating a reformatted
+  // sibling line in a touched file isn't falsely flagged by a narrow single-AC test command.
   const testGate = config.gates.commands.find((c) =>
     /test|vitest|jest|pytest|spec/i.test(c.name + ' ' + c.cmd),
   );
   if (testGate) return testGate.cmd;
+  const acCmd = task?.acs.find((a) => a.verify && a.verify.trim().length > 0)?.verify;
+  if (acCmd) return acCmd.trim();
   return config.gates.commands[0]?.cmd ?? null;
 }
 
