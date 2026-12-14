@@ -12,6 +12,7 @@ import {
   checkStaleSpecs,
   claimTask,
   cleanManagedWorktree,
+  collectRepoMapSeedFiles,
   compactMemory,
   completeStep,
   computeBlastRadius,
@@ -27,10 +28,12 @@ import {
   getMemoryTimeline,
   getReadyTasks,
   getRepoStatus,
+  getRoleContextRefs,
   getStateFactHistory,
   getTaskById,
   initLivingSpec,
   inoculateRepoFromBrain,
+  isWorkingTreeClean,
   listAllTasks,
   listCheckpoints,
   listLeases,
@@ -44,6 +47,7 @@ import {
   parseTaskPlanContent,
   promoteChangeSpecToReady,
   proposeRuleGraduations,
+  pruneCheckpoints,
   queryRepoMap,
   readLogLines,
   reapStaleClaims,
@@ -64,7 +68,7 @@ import {
   saveSessionMemory,
   saveStateFact,
   searchLogRun,
-  searchMemory,
+  searchMemoryHybrid,
   showSpec,
   sliceReference,
   submitTask,
@@ -517,6 +521,20 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
     },
     async (args) => {
       try {
+        if (args.action === 'search') {
+          if (!args.query) throw new Error('query is required');
+          const paths = resolveRepoPaths(cwd);
+          const config = loadConfig(paths);
+          const db = openStateDb(paths.stateDbPath);
+          try {
+            if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
+            return okJson(
+              await searchMemoryHybrid(db, paths, args.query, args.limit ?? 10, config),
+            );
+          } finally {
+            db.close();
+          }
+        }
         return withCtx(({ paths, config, identity, db }) => {
           switch (args.action) {
             case 'recall':
@@ -527,9 +545,6 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
                   limit: args.limit ?? 2,
                 }),
               );
-            case 'search':
-              if (!args.query) throw new Error('query is required');
-              return okJson(searchMemory(db, paths, args.query, args.limit ?? 10, config));
             case 'timeline':
               return okJson(
                 getMemoryTimeline(db, {
@@ -610,6 +625,8 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
                   dryRun: args.dryRun,
                 }),
               );
+            default:
+              throw new Error(`Unsupported memory action: ${String(args.action)}`);
           }
         });
       } catch (err) {
@@ -632,12 +649,20 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
     },
     async (args) => {
       try {
-        return withCtx(({ paths, config, db }) => {
+        return withCtx(({ paths, config, identity, db }) => {
           if (args.action === 'map') {
+            const active = resolveActiveTask(db, paths, identity.actor);
+            const dirty = paths.isGitRepo ? isWorkingTreeClean(paths.worktreeRoot).dirtyFiles : [];
+            const seedFiles = collectRepoMapSeedFiles(db, {
+              allowGlobs: active?.allowGlobs,
+              contextRefs: active ? getRoleContextRefs(active.context, 'implement') : [],
+              dirtyFiles: dirty,
+            });
             return okJson(
               queryRepoMap(db, paths.worktreeRoot, {
                 query: args.query,
                 pathPrefix: args.pathPrefix,
+                seedFiles,
                 maxBytes: args.maxBytes,
               }),
             );
@@ -778,13 +803,16 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
   // 10. checkpoint
   server.tool(
     'checkpoint',
-    'Invisible Git shadow checkpoints: save, list, diff since checkpoint, reversible rollback, or time-travel fork (rollback + dead-end pitfall vaccine)',
+    'GC-safe invisible Git shadow checkpoints: save, list, diff since checkpoint, prune expired/orphan refs, reversible rollback, or time-travel fork',
     {
-      action: z.enum(['save', 'list', 'diff', 'rollback', 'fork']),
+      action: z.enum(['save', 'list', 'diff', 'prune', 'rollback', 'fork']),
       taskId: z.string().optional(),
       label: z.string().optional(),
       checkpointId: z.string().optional(),
       apply: z.boolean().optional(),
+      keepLast: z.number().int().nonnegative().optional(),
+      maxAgeDays: z.number().int().nonnegative().optional(),
+      dryRun: z.boolean().optional(),
       reason: z.string().optional(),
       lessonRule: z.string().optional(),
     },
@@ -799,6 +827,15 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
           }
           if (args.action === 'diff') {
             return okJson(diffSinceCheckpoint(db, paths, args.checkpointId));
+          }
+          if (args.action === 'prune') {
+            return okJson(
+              pruneCheckpoints(db, paths, {
+                keepLast: args.keepLast,
+                maxAgeDays: args.maxAgeDays,
+                dryRun: args.dryRun,
+              }),
+            );
           }
           if (!args.checkpointId) throw new Error('checkpointId is required');
           if (args.action === 'fork') {

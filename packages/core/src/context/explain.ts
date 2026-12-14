@@ -21,6 +21,7 @@ export interface ExplainBrief {
   verdicts: VerdictRecord[];
   bypassCount: number;
   downstreamWarnings: GateIssue[];
+  auditTrailers: string[];
   markdown: string;
 }
 
@@ -199,6 +200,19 @@ export function buildTaskExplainBrief(
     md.push('');
   }
 
+  const auditTrailers: string[] = [`Lattice-Task: ${task.id}`];
+  if (latestGate) {
+    auditTrailers.push(
+      `Lattice-Gate: ${latestGate.id} (${latestGate.passed ? 'PASS' : 'FAIL'} @ ${latestGate.headSha.slice(0, 8)})`,
+    );
+  }
+  if (task.specHash) {
+    auditTrailers.push(`Lattice-Spec-Hash: ${task.specHash.slice(0, 12)}`);
+  }
+  if (tddProof.satisfied && tddProof.redRunId && tddProof.greenRunId) {
+    auditTrailers.push(`Lattice-TDD: ${tddProof.redRunId}->${tddProof.greenRunId}`);
+  }
+
   return {
     taskId: task.id,
     title: task.title,
@@ -214,6 +228,7 @@ export function buildTaskExplainBrief(
     verdicts,
     bypassCount,
     downstreamWarnings,
+    auditTrailers,
     markdown: md.join('\n').trim() + '\n',
   };
 }

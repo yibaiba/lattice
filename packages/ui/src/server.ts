@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
@@ -15,6 +16,8 @@ import {
   getRepoStats,
   getRepoStatus,
   getTaskById,
+  getTaskCostSummary,
+  getWorkerLogPath,
   listAllTasks,
   listCheckpoints,
   listLeases,
@@ -32,12 +35,59 @@ import {
   releaseTask,
   repairRepoDoctor,
   resolveRepoPaths,
+  runGit,
   runRepoDoctor,
-  searchMemory,
+  searchMemoryHybrid,
   type Role,
   type VerdictFinding,
 } from '@lattice/core';
 import { renderWarRoomHtml } from './html.js';
+
+interface ParsedDiffLine {
+  kind: 'ctx' | 'add' | 'del' | 'hunk';
+  newLine: number | null;
+  text: string;
+}
+
+interface ParsedDiffFile {
+  file: string;
+  lines: ParsedDiffLine[];
+}
+
+function parseUnifiedDiff(raw: string): ParsedDiffFile[] {
+  const files: ParsedDiffFile[] = [];
+  let current: ParsedDiffFile | null = null;
+  let newLineNo = 0;
+
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.startsWith('diff --git ')) {
+      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      current = { file: m?.[2] ?? 'unknown', lines: [] };
+      files.push(current);
+      newLineNo = 0;
+      continue;
+    }
+    if (!current) continue;
+    if (line.startsWith('+++ ') || line.startsWith('--- ') || line.startsWith('index ')) continue;
+    const hunkM = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (hunkM?.[1]) {
+      newLineNo = Number.parseInt(hunkM[1], 10);
+      current.lines.push({ kind: 'hunk', newLine: null, text: line });
+      continue;
+    }
+    if (line.startsWith('+')) {
+      current.lines.push({ kind: 'add', newLine: newLineNo, text: line });
+      newLineNo += 1;
+    } else if (line.startsWith('-')) {
+      current.lines.push({ kind: 'del', newLine: null, text: line });
+    } else if (line.startsWith(' ')) {
+      current.lines.push({ kind: 'ctx', newLine: newLineNo, text: line });
+      newLineNo += 1;
+    }
+    if (current.lines.length >= 250) break;
+  }
+  return files;
+}
 
 export interface WarRoomServerHandle {
   server: http.Server;
@@ -150,7 +200,7 @@ export async function startWarRoomServer(opts: {
   const host = opts.host ?? '127.0.0.1';
   const requestedPort = opts.port ?? 4173;
   const html = renderWarRoomHtml();
-  const sseTimers = new Set<ReturnType<typeof setInterval>>();
+  const sseCleanups = new Set<() => void>();
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -180,7 +230,7 @@ export async function startWarRoomServer(opts: {
         const db = openStateDb(paths.stateDbPath);
         try {
           if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
-          const hits = q ? searchMemory(db, paths, q, 20, config) : [];
+          const hits = q ? await searchMemoryHybrid(db, paths, q, 20, config) : [];
           sendJson(res, 200, { query: q, hits });
         } finally {
           db.close();
@@ -224,10 +274,98 @@ export async function startWarRoomServer(opts: {
           }
           const explain = buildTaskExplainBrief(db, paths, config, taskId);
           const replay = buildTaskReplay(db, taskId, 80);
-          sendJson(res, 200, { task, explain, replay });
+          const cost = getTaskCostSummary(db, taskId);
+          const hasWorkerLog = fs.existsSync(getWorkerLogPath(paths, taskId));
+          sendJson(res, 200, { task, explain, replay, cost, hasWorkerLog });
         } finally {
           db.close();
         }
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/GetTaskDiff') {
+        const taskId = url.searchParams.get('taskId');
+        if (!taskId) {
+          sendJson(res, 400, { error: 'taskId query parameter is required' });
+          return;
+        }
+        const paths = resolveRepoPaths(repoParam);
+        const config = loadConfig(paths);
+        const db = openStateDb(paths.stateDbPath);
+        try {
+          if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
+          const task = getTaskById(db, taskId);
+          if (!task) {
+            sendJson(res, 404, { error: `Task not found: ${taskId}` });
+            return;
+          }
+          const diffCwd =
+            task.worktreePath && fs.existsSync(task.worktreePath)
+              ? task.worktreePath
+              : paths.worktreeRoot;
+          const baseRef = task.baseSha && task.baseSha !== 'UNBORN' ? task.baseSha : 'HEAD';
+          const diffRes = paths.isGitRepo
+            ? runGit(diffCwd, ['diff', '-U3', baseRef, '--', '.', ':!.lattice'])
+            : { ok: false, stdout: '', stderr: '', code: 1 };
+          const files = diffRes.ok ? parseUnifiedDiff(diffRes.stdout) : [];
+          sendJson(res, 200, { taskId, baseRef, files });
+        } finally {
+          db.close();
+        }
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/StreamWorkerLog') {
+        const taskId = url.searchParams.get('taskId');
+        if (!taskId) {
+          sendJson(res, 400, { error: 'taskId query parameter is required' });
+          return;
+        }
+        const paths = resolveRepoPaths(repoParam);
+        const logPath = getWorkerLogPath(paths, taskId);
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+
+        let offset = 0;
+        const sendTail = () => {
+          try {
+            if (!fs.existsSync(logPath)) return;
+            const st = fs.statSync(logPath);
+            if (st.size < offset) offset = 0;
+            if (st.size === offset) return;
+            const delta = st.size - offset;
+            const buf = Buffer.alloc(delta);
+            const fd = fs.openSync(logPath, 'r');
+            try {
+              const n = fs.readSync(fd, buf, 0, delta, offset);
+              offset += n;
+              res.write(
+                `data: ${JSON.stringify({ chunk: buf.subarray(0, n).toString('utf8') })}\n\n`,
+              );
+            } finally {
+              fs.closeSync(fd);
+            }
+          } catch {
+            // Keep stream alive
+          }
+        };
+
+        res.write(
+          `event: connected\ndata: ${JSON.stringify({ taskId, exists: fs.existsSync(logPath) })}\n\n`,
+        );
+        sendTail();
+
+        const timer = setInterval(sendTail, 750);
+        const cleanup = () => clearInterval(timer);
+        sseCleanups.add(cleanup);
+        req.on('close', () => {
+          cleanup();
+          sseCleanups.delete(cleanup);
+        });
         return;
       }
 
@@ -239,7 +377,10 @@ export async function startWarRoomServer(opts: {
         });
         res.write('event: connected\ndata: {"ok":true}\n\n');
         let lastSig = '';
-        const timer = setInterval(() => {
+        let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+        const watchers: fs.FSWatcher[] = [];
+
+        const checkAndPush = () => {
           try {
             const paths = resolveRepoPaths(repoParam);
             const db = openStateDb(paths.stateDbPath);
@@ -258,11 +399,43 @@ export async function startWarRoomServer(opts: {
           } catch {
             // Keep stream alive
           }
-        }, 2000);
-        sseTimers.add(timer);
+        };
+
+        const schedulePush = () => {
+          if (debounceTimer) return;
+          debounceTimer = setTimeout(() => {
+            debounceTimer = null;
+            checkAndPush();
+          }, 250);
+        };
+
+        // Prefer event-driven fs.watch on .lattice/ and .lattice/.local/ with 5s fallback heartbeat
+        const initPaths = resolveRepoPaths(repoParam);
+        for (const watchDir of [initPaths.latticeDir, initPaths.localDir]) {
+          if (fs.existsSync(watchDir)) {
+            try {
+              watchers.push(fs.watch(watchDir, { persistent: false }, schedulePush));
+            } catch {
+              // Non-fatal on filesystems without fs.watch
+            }
+          }
+        }
+        const heartbeat = setInterval(checkAndPush, 5000);
+        const cleanup = () => {
+          clearInterval(heartbeat);
+          if (debounceTimer) clearTimeout(debounceTimer);
+          for (const w of watchers) {
+            try {
+              w.close();
+            } catch {
+              // Ignore
+            }
+          }
+        };
+        sseCleanups.add(cleanup);
         req.on('close', () => {
-          clearInterval(timer);
-          sseTimers.delete(timer);
+          cleanup();
+          sseCleanups.delete(cleanup);
         });
         return;
       }
@@ -436,8 +609,8 @@ export async function startWarRoomServer(opts: {
     url,
     close: () =>
       new Promise<void>((resolve, reject) => {
-        for (const t of sseTimers) clearInterval(t);
-        sseTimers.clear();
+        for (const fn of sseCleanups) fn();
+        sseCleanups.clear();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };

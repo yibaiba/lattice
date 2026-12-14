@@ -332,6 +332,14 @@ export function renderWarRoomHtml(): string {
       font: inherit;
     }
     .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+    .diff-file { border: 1px solid var(--border); border-radius: 8px; margin: 8px 0; overflow: hidden; }
+    .diff-file-hdr { padding: 6px 10px; background: var(--bg); font-weight: 600; font-size: 12px; border-bottom: 1px solid var(--border); }
+    .diff-line { display: flex; gap: 8px; padding: 1px 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+    .diff-add { background: color-mix(in srgb, var(--ok) 14%, transparent); cursor: pointer; }
+    .diff-add:hover { background: color-mix(in srgb, var(--ok) 24%, transparent); }
+    .diff-del { background: color-mix(in srgb, var(--bad) 12%, transparent); }
+    .diff-hunk { color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+    .diff-ln { min-width: 36px; text-align: right; color: var(--muted); user-select: none; }
     .hidden { display: none; }
     @media (max-width: 860px) {
       .shell { grid-template-columns: 1fr; }
@@ -431,7 +439,7 @@ export function renderWarRoomHtml(): string {
   </dialog>
 
   <script type="module">
-    const state = { repo: null, tab: 'tasks', selectedTaskId: null, snapshot: null, sse: null };
+    const state = { repo: null, tab: 'tasks', selectedTaskId: null, snapshot: null, sse: null, workerSse: null, draftFindings: [] };
 
     const $ = (id) => document.getElementById(id);
     const el = (tag, attrs = {}, children = []) => {
@@ -745,13 +753,13 @@ export function renderWarRoomHtml(): string {
         )
       );
 
-      // Memory & Telemetry
+      // Memory & Telemetry (Quality + Token/Cost ROI)
       const tel = snap.activeRepo.modelTelemetry || [];
       $('telemetry-box').replaceChildren(
         tel.length === 0
           ? el('p', { className: 'muted', text: 'No hook telemetry recorded yet.' })
           : el('table', {}, [
-              el('thead', {}, [el('tr', {}, ['Model', 'Hooks', 'Blocked', 'Halluc', 'Lazy', 'Tasks'].map((h) => el('th', { text: h })))]),
+              el('thead', {}, [el('tr', {}, ['Model', 'Hooks', 'Blocked', 'Halluc', 'Lazy', 'Tasks', 'Tokens', 'Cost'].map((h) => el('th', { text: h })))]),
               el('tbody', {}, tel.map((r) =>
                 el('tr', {}, [
                   el('td', { text: r.modelFamily }),
@@ -760,6 +768,8 @@ export function renderWarRoomHtml(): string {
                   el('td', { text: String(r.hallucinationCount) }),
                   el('td', { text: String(r.antiLazinessCount) }),
                   el('td', { text: String(r.tasksHandled) }),
+                  el('td', { text: String((r.inputTokens || 0) + (r.outputTokens || 0)) }),
+                  el('td', { text: '$' + Number(r.totalCostUsd || 0).toFixed(4) }),
                 ])
               )),
             ])
@@ -839,11 +849,71 @@ export function renderWarRoomHtml(): string {
 
     async function selectTask(taskId) {
       state.selectedTaskId = taskId;
+      state.draftFindings = [];
+      if (state.workerSse) {
+        state.workerSse.close();
+        state.workerSse = null;
+      }
       if (state.snapshot) renderSnapshot(state.snapshot);
       try {
         const detail = await apiGet('/api/GetTaskDetail?repo=' + encodeURIComponent(state.repo) + '&taskId=' + encodeURIComponent(taskId));
         const box = $('task-detail');
+        const diffContainer = el('div', { id: 'diff-review-box' });
+        const draftBar = el('div', { id: 'draft-findings-bar' });
+        const workerLogPre = el('pre', { className: 'box hidden', id: 'worker-log-box' });
+
+        const renderDraftBar = () => {
+          if (state.draftFindings.length === 0) {
+            draftBar.replaceChildren();
+            return;
+          }
+          draftBar.replaceChildren(
+            el('div', { className: 'status-banner', style: 'margin:8px 0;' }, [
+              el('strong', { text: 'Inline Review Findings (' + state.draftFindings.length + ')' }),
+              ...state.draftFindings.map((f, idx) =>
+                el('div', { className: 'repo-meta', text: (idx + 1) + '. [' + f.severity + '] ' + f.file + ':' + f.line + ' — ' + f.message })
+              ),
+              el('div', { className: 'actions' }, [
+                el('button', {
+                  type: 'button',
+                  className: 'btn btn-danger',
+                  text: 'Submit Reject (' + state.draftFindings.length + ' findings)',
+                  onClick: async () => {
+                    try {
+                      await apiPost('/api/RecordVerdict', {
+                        repo: state.repo,
+                        taskId,
+                        kind: 'review',
+                        decision: 'reject',
+                        actor: 'war-room-admin',
+                        role: 'admin',
+                        summary: state.draftFindings.length + ' inline diff finding(s)',
+                        findings: state.draftFindings,
+                      });
+                      state.draftFindings = [];
+                      showToast('Submitted inline diff rejection on ' + taskId);
+                      await loadSnapshot();
+                      await selectTask(taskId);
+                    } catch (e) { showToast('Error: ' + e.message); }
+                  },
+                }),
+                el('button', {
+                  type: 'button',
+                  className: 'btn',
+                  text: 'Clear Drafts',
+                  onClick: () => { state.draftFindings = []; renderDraftBar(); },
+                }),
+              ]),
+            ])
+          );
+        };
+
+        const costInfo = detail.cost && (detail.cost.runs > 0 || detail.cost.totalCostUsd > 0)
+          ? ' · Tokens: ' + (detail.cost.inputTokens + detail.cost.outputTokens) + ' · Cost: $' + Number(detail.cost.totalCostUsd || 0).toFixed(4)
+          : '';
+
         box.replaceChildren(
+          el('div', { className: 'repo-meta', text: 'Task ' + taskId + ' (' + detail.task.status + ')' + costInfo }),
           el('div', { className: 'actions' }, [
             el('button', {
               type: 'button',
@@ -875,6 +945,67 @@ export function renderWarRoomHtml(): string {
             el('button', {
               type: 'button',
               className: 'btn',
+              text: 'Inspect Diff & Comment',
+              onClick: async () => {
+                try {
+                  const diffData = await apiGet('/api/GetTaskDiff?repo=' + encodeURIComponent(state.repo) + '&taskId=' + encodeURIComponent(taskId));
+                  if (!diffData.files || diffData.files.length === 0) {
+                    diffContainer.replaceChildren(el('p', { className: 'muted', text: 'No code diff found against ' + diffData.baseRef + '.' }));
+                    return;
+                  }
+                  diffContainer.replaceChildren(
+                    el('p', { className: 'muted', text: 'Click any green (+) line to attach an inline review finding:' }),
+                    ...diffData.files.map((df) =>
+                      el('div', { className: 'diff-file' }, [
+                        el('div', { className: 'diff-file-hdr', text: df.file }),
+                        ...df.lines.map((ln) => {
+                          const cls = ln.kind === 'add' ? 'diff-line diff-add' : ln.kind === 'del' ? 'diff-line diff-del' : ln.kind === 'hunk' ? 'diff-line diff-hunk' : 'diff-line';
+                          return el('div', {
+                            className: cls,
+                            ...(ln.kind === 'add' && ln.newLine ? {
+                              title: 'Click to comment on ' + df.file + ':' + ln.newLine,
+                              onClick: () => {
+                                const msg = window.prompt('Inline review finding for ' + df.file + ':' + ln.newLine + ':');
+                                if (msg && msg.trim()) {
+                                  state.draftFindings.push({ severity: 'major', file: df.file, line: ln.newLine, message: msg.trim() });
+                                  renderDraftBar();
+                                }
+                              },
+                            } : {}),
+                          }, [
+                            el('span', { className: 'diff-ln', text: ln.newLine ? String(ln.newLine) : '' }),
+                            el('span', { text: ln.text }),
+                          ]);
+                        }),
+                      ])
+                    )
+                  );
+                } catch (e) { showToast('Diff error: ' + e.message); }
+              },
+            }),
+            ...(detail.hasWorkerLog
+              ? [el('button', {
+                  type: 'button',
+                  className: 'btn',
+                  text: 'Stream Worker Log',
+                  onClick: () => {
+                    workerLogPre.classList.remove('hidden');
+                    workerLogPre.textContent = '';
+                    if (state.workerSse) state.workerSse.close();
+                    const es = new EventSource('/api/StreamWorkerLog?repo=' + encodeURIComponent(state.repo) + '&taskId=' + encodeURIComponent(taskId));
+                    es.onmessage = (ev) => {
+                      try {
+                        const d = JSON.parse(ev.data);
+                        if (d.chunk) workerLogPre.textContent += d.chunk;
+                      } catch {}
+                    };
+                    state.workerSse = es;
+                  },
+                })]
+              : []),
+            el('button', {
+              type: 'button',
+              className: 'btn',
               text: 'Archive & Merge Spec',
               onClick: async () => {
                 try {
@@ -900,6 +1031,9 @@ export function renderWarRoomHtml(): string {
                 })]
               : []),
           ]),
+          draftBar,
+          workerLogPre,
+          diffContainer,
           el('h3', { text: 'Intent Review Brief (lt explain)', style: 'margin:8px 0 4px;font-size:13px;' }),
           el('pre', { className: 'box', text: detail.explain.markdown }),
           el('h3', { text: 'Flight Replay (' + detail.replay.anomalies.length + ' anomalies)', style: 'margin:10px 0 4px;font-size:13px;' }),

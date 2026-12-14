@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
+import { redactSecrets } from '../gates/boundary.js';
 import { getHeadSha, normalizeErrorFingerprint, nowIso, shortId } from '../util/index.js';
 
 export interface ErrorDiagnostic {
@@ -20,6 +21,7 @@ export interface LogDigest {
   tail: string[];
   passCount: number | null;
   failCount: number | null;
+  redactedSecretsCount?: number;
 }
 
 /**
@@ -133,9 +135,11 @@ export function storeLogOutput(
   },
 ): LogDigest {
   const runId = shortId('run');
-  const lines = opts.output.split(/\r?\n/);
-  const { diagnostics, passCount, failCount } = parseMultiLangDiagnostics(opts.output);
-  const errorFingerprint = opts.exitCode !== 0 ? normalizeErrorFingerprint(opts.output) : null;
+  const { redacted: safeOutput, redactedCount } = redactSecrets(opts.output);
+  const { redacted: safeCommand } = redactSecrets(opts.command);
+  const lines = safeOutput.split(/\r?\n/);
+  const { diagnostics, passCount, failCount } = parseMultiLangDiagnostics(safeOutput);
+  const errorFingerprint = opts.exitCode !== 0 ? normalizeErrorFingerprint(safeOutput) : null;
 
   const tail = lines
     .filter((l) => l.trim().length > 0)
@@ -144,7 +148,7 @@ export function storeLogOutput(
 
   const digest: LogDigest = {
     runId,
-    command: opts.command,
+    command: safeCommand,
     exitCode: opts.exitCode,
     durationMs: opts.durationMs,
     totalLines: lines.length,
@@ -153,6 +157,7 @@ export function storeLogOutput(
     tail,
     passCount,
     failCount,
+    ...(redactedCount > 0 ? { redactedSecretsCount: redactedCount } : {}),
   };
 
   db.prepare(
@@ -162,7 +167,7 @@ export function storeLogOutput(
   ).run(
     runId,
     opts.taskId ?? null,
-    opts.command,
+    safeCommand,
     opts.exitCode,
     opts.durationMs,
     lines.length,

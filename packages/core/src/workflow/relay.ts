@@ -13,12 +13,18 @@ import type {
   VerdictRecord,
 } from '../schema/index.js';
 import { getMeta, getTaskById, setMeta } from '../store/index.js';
-import { getDiffFiles, resolveRepoPaths, runGit, type RepoPaths } from '../util/index.js';
+import { getDiffFiles, nowIso, resolveRepoPaths, runGit, type RepoPaths } from '../util/index.js';
 import { cleanManagedWorktree, createManagedWorktree } from '../workspace/worktree.js';
 import { recordVerdict } from './machine.js';
 
-export type RelayTarget = 'claude' | 'codex' | 'gemini' | 'pi';
-export type RelayMode = 'diagnose' | 'review' | 'verify' | 'implement';
+export type RelayTarget = 'claude' | 'codex' | 'gemini' | 'pi' | 'opencode' | (string & {});
+export type RelayMode = 'diagnose' | 'review' | 'verify' | 'implement' | 'resolve_conflict';
+
+export interface RelayUsageSummary {
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+}
 
 export interface RelayCommandSpec {
   command: string;
@@ -31,10 +37,14 @@ export interface RunRelayOptions {
   target: RelayTarget;
   mode: RelayMode;
   actor?: string;
+  phase?: string;
   timeoutSec?: number;
   /** Optional shell command override (receives prompt via stdin or LATTICE_RELAY_PROMPT env) */
   commandOverride?: string;
   cwdOverride?: string;
+  repairFeedback?: string;
+  conflictContext?: { targetBranch: string; conflictFiles: string[] };
+  onOutputChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   dryRun?: boolean;
 }
 
@@ -48,12 +58,29 @@ export interface RelayResult {
   durationMs: number;
   prompt: string;
   rawOutput: string;
+  usage?: RelayUsageSummary;
   sessionId?: string;
   verdict?: VerdictRecord;
   escalated?: boolean;
 }
 
-export function resolveRelayDriver(target: RelayTarget, prompt: string): RelayCommandSpec {
+export function resolveRelayDriver(
+  target: RelayTarget,
+  prompt: string,
+  config?: LatticeConfig,
+): RelayCommandSpec {
+  const custom = config?.relay?.drivers?.[target];
+  if (custom) {
+    const hasPlaceholder = custom.args.some((a) => a.includes('{{prompt}}'));
+    const args = hasPlaceholder
+      ? custom.args.map((a) => a.replace(/\{\{prompt\}\}/g, prompt))
+      : [...custom.args, prompt];
+    return {
+      command: custom.command,
+      args,
+      modelFamily: custom.modelFamily,
+    };
+  }
   switch (target) {
     case 'claude':
       return { command: 'claude', args: ['-p', prompt], modelFamily: 'claude' };
@@ -63,6 +90,84 @@ export function resolveRelayDriver(target: RelayTarget, prompt: string): RelayCo
       return { command: 'gemini', args: ['-p', prompt], modelFamily: 'gemini' };
     case 'pi':
       return { command: 'pi', args: ['-p', prompt], modelFamily: 'other' };
+    case 'opencode':
+      return { command: 'opencode', args: ['run', prompt], modelFamily: 'other' };
+    default:
+      return { command: target, args: [prompt], modelFamily: 'other' };
+  }
+}
+
+/**
+ * Best-effort extractor for token & USD cost telemetry emitted by headless CLI agents
+ * (supports JSON usage objects as well as compact textual usage lines).
+ */
+export function parseRelayUsage(rawOutput: string): RelayUsageSummary {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let costUsd = 0;
+
+  // 1. JSON fields (`input_tokens` / `prompt_tokens`, `output_tokens` / `completion_tokens`, `total_cost_usd` / `cost_usd`)
+  const inM = rawOutput.match(/"(?:input_tokens|prompt_tokens|inputTokens)"\s*:\s*(\d+)/);
+  const outM = rawOutput.match(/"(?:output_tokens|completion_tokens|outputTokens)"\s*:\s*(\d+)/);
+  const costM = rawOutput.match(
+    /"(?:total_cost_usd|cost_usd|costUsd)"\s*:\s*([0-9]+(?:\.[0-9]+)?)/,
+  );
+  if (inM?.[1]) inputTokens = Number.parseInt(inM[1], 10);
+  if (outM?.[1]) outputTokens = Number.parseInt(outM[1], 10);
+  if (costM?.[1]) costUsd = Number.parseFloat(costM[1]);
+
+  // 2. Compact textual fallback (e.g. `tokens: 1200 in / 350 out`, `cost: $0.015`)
+  if (inputTokens === 0 && outputTokens === 0) {
+    const txtTok = rawOutput.match(/tokens?\s*[:=]\s*(\d+)\s*in\s*[/,]\s*(\d+)\s*out/i);
+    if (txtTok?.[1] && txtTok[2]) {
+      inputTokens = Number.parseInt(txtTok[1], 10);
+      outputTokens = Number.parseInt(txtTok[2], 10);
+    }
+  }
+  if (costUsd === 0) {
+    const txtCost = rawOutput.match(/\bcost\s*[:=]\s*\$?([0-9]+(?:\.[0-9]+)?)\b/i);
+    if (txtCost?.[1]) costUsd = Number.parseFloat(txtCost[1]);
+  }
+
+  return {
+    inputTokens: Number.isFinite(inputTokens) ? inputTokens : 0,
+    outputTokens: Number.isFinite(outputTokens) ? outputTokens : 0,
+    costUsd: Number.isFinite(costUsd) ? Math.round(costUsd * 100000) / 100000 : 0,
+  };
+}
+
+export function recordUsageTelemetry(
+  db: DatabaseSync,
+  entry: {
+    taskId?: string | null;
+    actor: string;
+    target: string;
+    modelFamily: ModelFamily;
+    phase: string;
+    usage: RelayUsageSummary;
+    durationMs: number;
+  },
+): void {
+  try {
+    db.prepare(
+      `INSERT INTO usage_telemetry(
+        task_id, actor, target, model_family, phase,
+        input_tokens, output_tokens, cost_usd, duration_ms, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      entry.taskId ?? null,
+      entry.actor,
+      entry.target,
+      entry.modelFamily,
+      entry.phase,
+      entry.usage.inputTokens,
+      entry.usage.outputTokens,
+      entry.usage.costUsd,
+      entry.durationMs,
+      nowIso(),
+    );
+  } catch {
+    // Telemetry write must never fail relay execution
   }
 }
 
@@ -72,6 +177,10 @@ function buildRelayPrompt(
   config: LatticeConfig,
   taskId: string,
   mode: RelayMode,
+  opts: {
+    repairFeedback?: string;
+    conflictContext?: { targetBranch: string; conflictFiles: string[] };
+  } = {},
 ): string {
   const handoff = buildHandoffPacket(db, paths, taskId);
   const task = getTaskById(db, taskId);
@@ -100,11 +209,21 @@ function buildRelayPrompt(
 
   if (recentErr) {
     parts.push(
-      `Latest Failure (${recentErr.id}): $ ${recentErr.command} -> exit ${recentErr.exit_code}`,
+      `Latest Failure (${recentErr.id}): $ ${recentErr.command} -> exit ${recentErr.exit_code} (inspect via 'lt log read ${recentErr.id}')`,
     );
   }
 
-  if (mode === 'review' || mode === 'verify') {
+  if (opts.repairFeedback?.trim()) {
+    parts.push(
+      `[Repair Feedback - Fix These Exact Blockers]\n${opts.repairFeedback.trim()}\nUse 'lt slice <file#symbol>' / 'lt log read <runId>' to inspect before editing, then pass 'lt gate ${taskId}'.`,
+    );
+  }
+
+  if (mode === 'resolve_conflict' && opts.conflictContext) {
+    parts.push(
+      `[Rebase Conflict Resolution]\nTarget branch: ${opts.conflictContext.targetBranch}\nConflicted files:\n${opts.conflictContext.conflictFiles.map((f) => `- ${f}`).join('\n')}\nResolve all Git conflict markers (<<<<<<<, =======, >>>>>>>) cleanly preserving both upstream target changes and this task's intent. Do NOT run git commit or git rebase --continue yourself; only leave resolved clean files on disk.`,
+    );
+  } else if (mode === 'review' || mode === 'verify') {
     const brief = buildTaskExplainBrief(db, paths, config, taskId);
     parts.push(brief.markdown);
     parts.push(
@@ -116,7 +235,7 @@ function buildRelayPrompt(
     );
   } else {
     parts.push(
-      'Implement the remaining micro-steps cleanly inside this worktree and commit changes.',
+      'Implement the remaining micro-steps cleanly inside this worktree without stubs/skips and commit changes.',
     );
   }
 
@@ -171,9 +290,10 @@ function invokeHeadlessAgent(
   prompt: string,
   cwd: string,
   timeoutSec: number,
+  config?: LatticeConfig,
   commandOverride?: string,
 ): { exitCode: number; output: string; durationMs: number; modelFamily: ModelFamily } {
-  const driver = resolveRelayDriver(target, prompt);
+  const driver = resolveRelayDriver(target, prompt, config);
   const envOverride = process.env[`LATTICE_RELAY_CMD_${target.toUpperCase()}`];
   const shellCmd = commandOverride?.trim() || envOverride?.trim() || null;
 
@@ -211,10 +331,12 @@ function invokeHeadlessAgentAsync(
   prompt: string,
   cwd: string,
   timeoutSec: number,
+  config?: LatticeConfig,
   commandOverride?: string,
   extraEnv?: Record<string, string>,
+  onOutputChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void,
 ): Promise<{ exitCode: number; output: string; durationMs: number; modelFamily: ModelFamily }> {
-  const driver = resolveRelayDriver(target, prompt);
+  const driver = resolveRelayDriver(target, prompt, config);
   const envOverride = process.env[`LATTICE_RELAY_CMD_${target.toUpperCase()}`];
   const shellCmd = commandOverride?.trim() || envOverride?.trim() || null;
   const start = Date.now();
@@ -239,7 +361,14 @@ function invokeHeadlessAgentAsync(
     let timedOut = false;
     let settled = false;
 
-    const appendChunk = (arr: Buffer[], chunk: Buffer) => {
+    const appendChunk = (arr: Buffer[], chunk: Buffer, stream: 'stdout' | 'stderr') => {
+      if (onOutputChunk) {
+        try {
+          onOutputChunk(chunk.toString('utf8'), stream);
+        } catch {
+          // Non-fatal streaming callback error
+        }
+      }
       if (totalBytes >= maxBytes) return;
       const remaining = maxBytes - totalBytes;
       const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
@@ -247,8 +376,8 @@ function invokeHeadlessAgentAsync(
       totalBytes += slice.length;
     };
 
-    child.stdout?.on('data', (c: Buffer) => appendChunk(outChunks, c));
-    child.stderr?.on('data', (c: Buffer) => appendChunk(errChunks, c));
+    child.stdout?.on('data', (c: Buffer) => appendChunk(outChunks, c, 'stdout'));
+    child.stderr?.on('data', (c: Buffer) => appendChunk(errChunks, c, 'stderr'));
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -306,6 +435,16 @@ function finalizeRelayOutcome(
   execRes: { exitCode: number; output: string; durationMs: number; modelFamily: ModelFamily },
 ): RelayResult {
   const actor = opts.actor ?? `relay-${opts.target}`;
+  const usage = parseRelayUsage(execRes.output);
+  recordUsageTelemetry(db, {
+    taskId: opts.taskId,
+    actor,
+    target: opts.target,
+    modelFamily: execRes.modelFamily,
+    phase: opts.phase ?? opts.mode,
+    usage,
+    durationMs: execRes.durationMs,
+  });
 
   if (opts.mode === 'diagnose' && execRes.exitCode === 0 && execRes.output) {
     const ses = saveSessionMemory(db, paths, config, {
@@ -325,6 +464,7 @@ function finalizeRelayOutcome(
       durationMs: execRes.durationMs,
       prompt,
       rawOutput: execRes.output,
+      usage,
       sessionId: ses.id,
     };
   }
@@ -351,6 +491,7 @@ function finalizeRelayOutcome(
       durationMs: execRes.durationMs,
       prompt,
       rawOutput: execRes.output,
+      usage,
       verdict: recorded.verdict,
       escalated: recorded.escalated,
     };
@@ -366,12 +507,13 @@ function finalizeRelayOutcome(
     durationMs: execRes.durationMs,
     prompt,
     rawOutput: execRes.output,
+    usage,
   };
 }
 
 /**
- * Asynchronous Cross-Model Headless Relay used by the parallel Wave Runner so multiple
- * worktree agents execute concurrently across CPU cores without blocking the event loop.
+ * Asynchronous Cross-Model Headless Relay used by the parallel Wave Runner & Parallel Arena
+ * so multiple worktree agents execute concurrently across CPU cores without blocking the event loop.
  */
 export async function runCrossModelRelayAsync(
   db: DatabaseSync,
@@ -379,8 +521,11 @@ export async function runCrossModelRelayAsync(
   config: LatticeConfig,
   opts: RunRelayOptions,
 ): Promise<RelayResult> {
-  const prompt = buildRelayPrompt(db, paths, config, opts.taskId, opts.mode);
-  const driver = resolveRelayDriver(opts.target, prompt);
+  const prompt = buildRelayPrompt(db, paths, config, opts.taskId, opts.mode, {
+    repairFeedback: opts.repairFeedback,
+    conflictContext: opts.conflictContext,
+  });
+  const driver = resolveRelayDriver(opts.target, prompt, config);
 
   if (opts.dryRun) {
     return {
@@ -401,16 +546,18 @@ export async function runCrossModelRelayAsync(
     prompt,
     opts.cwdOverride ?? paths.worktreeRoot,
     opts.timeoutSec ?? 120,
+    config,
     opts.commandOverride,
     { LATTICE_TASK_ID: opts.taskId },
+    opts.onOutputChunk,
   );
 
   return finalizeRelayOutcome(db, paths, config, opts, prompt, execRes);
 }
 
 /**
- * Cross-Model Headless Relay:
- * Packages minimal handoff + failure digest + vaccines, invokes a distinct client CLI (`claude`, `codex`, `gemini`, `pi`),
+ * Cross-Model Headless Relay (sync):
+ * Packages minimal handoff + failure digest + vaccines, invokes a distinct client CLI (`claude`, `codex`, `gemini`, `pi`, `opencode`, or custom driver),
  * and writes diagnosis into SessionMemory or structured review/verify into RBAC-enforced Verdicts.
  */
 export function runCrossModelRelay(
@@ -419,8 +566,11 @@ export function runCrossModelRelay(
   config: LatticeConfig,
   opts: RunRelayOptions,
 ): RelayResult {
-  const prompt = buildRelayPrompt(db, paths, config, opts.taskId, opts.mode);
-  const driver = resolveRelayDriver(opts.target, prompt);
+  const prompt = buildRelayPrompt(db, paths, config, opts.taskId, opts.mode, {
+    repairFeedback: opts.repairFeedback,
+    conflictContext: opts.conflictContext,
+  });
+  const driver = resolveRelayDriver(opts.target, prompt, config);
 
   if (opts.dryRun) {
     return {
@@ -441,71 +591,11 @@ export function runCrossModelRelay(
     prompt,
     opts.cwdOverride ?? paths.worktreeRoot,
     opts.timeoutSec ?? 120,
+    config,
     opts.commandOverride,
   );
 
-  const actor = opts.actor ?? `relay-${opts.target}`;
-
-  if (opts.mode === 'diagnose' && execRes.exitCode === 0 && execRes.output) {
-    const ses = saveSessionMemory(db, paths, config, {
-      actor,
-      taskId: opts.taskId,
-      topicKey: `relay:diagnose:${opts.taskId}`,
-      summary: `[Relay/${opts.target}] ${execRes.output.slice(0, 600)}`,
-      nextStep: 'Apply relay diagnosis and re-run verification',
-    });
-    return {
-      taskId: opts.taskId,
-      target: opts.target,
-      mode: opts.mode,
-      modelFamily: execRes.modelFamily,
-      dryRun: false,
-      exitCode: execRes.exitCode,
-      durationMs: execRes.durationMs,
-      prompt,
-      rawOutput: execRes.output,
-      sessionId: ses.id,
-    };
-  }
-
-  if ((opts.mode === 'review' || opts.mode === 'verify') && execRes.exitCode === 0) {
-    const parsed = extractVerdictJson(execRes.output);
-    const recorded = recordVerdict(db, paths, config, {
-      taskId: opts.taskId,
-      kind: opts.mode,
-      decision: parsed.decision,
-      actor,
-      role: opts.mode === 'review' ? 'reviewer' : 'verifier',
-      modelFamily: execRes.modelFamily,
-      summary: parsed.summary,
-      findings: parsed.findings,
-    });
-    return {
-      taskId: opts.taskId,
-      target: opts.target,
-      mode: opts.mode,
-      modelFamily: execRes.modelFamily,
-      dryRun: false,
-      exitCode: execRes.exitCode,
-      durationMs: execRes.durationMs,
-      prompt,
-      rawOutput: execRes.output,
-      verdict: recorded.verdict,
-      escalated: recorded.escalated,
-    };
-  }
-
-  return {
-    taskId: opts.taskId,
-    target: opts.target,
-    mode: opts.mode,
-    modelFamily: execRes.modelFamily,
-    dryRun: false,
-    exitCode: execRes.exitCode,
-    durationMs: execRes.durationMs,
-    prompt,
-    rawOutput: execRes.output,
-  };
+  return finalizeRelayOutcome(db, paths, config, opts, prompt, execRes);
 }
 
 export interface ArenaCandidateInput {
@@ -526,6 +616,9 @@ export interface ArenaCandidateScore {
   touchedFiles: number;
   diffLines: number;
   durationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
   score: number;
   gateReport: GateReport;
 }
@@ -550,11 +643,155 @@ function countDiffLines(cwd: string, baseRef: string): number {
   return total;
 }
 
+function scoreArenaCandidate(
+  db: DatabaseSync,
+  config: LatticeConfig,
+  task: NonNullable<ReturnType<typeof getTaskById>>,
+  baseRef: string,
+  cand: ArenaCandidateInput,
+  safeName: string,
+  branch: string,
+  wtPath: string,
+  relayRes: RelayResult,
+  opts: { mutate?: boolean; testCommand?: string },
+): ArenaCandidateScore {
+  const wtPaths = resolveRepoPaths(wtPath);
+  const gateReport = runDeterministicGate(db, wtPaths, config, {
+    taskId: task.id,
+    baseRef,
+    quick: false,
+    actor: `arena-${safeName}`,
+  });
+
+  let killScore = 100;
+  if (opts.mutate && gateReport.passed) {
+    const mut = runTargetedMutationProbe(db, wtPaths, config, {
+      taskId: task.id,
+      baseRef,
+      testCommand: opts.testCommand,
+    });
+    killScore = mut.killScore;
+  }
+
+  const touchedFiles = getDiffFiles(wtPath, baseRef, false).length;
+  const diffLines = countDiffLines(wtPath, baseRef);
+  const escapeCount = gateReport.escapes.length;
+
+  const score =
+    Math.round(
+      ((gateReport.passed ? 100 : 0) +
+        killScore * 0.5 -
+        escapeCount * 15 -
+        Math.min(25, diffLines / 40)) *
+        10,
+    ) / 10;
+
+  return {
+    name: safeName,
+    target: cand.target,
+    branch,
+    worktreePath: wtPath,
+    exitCode: relayRes.exitCode,
+    gatePassed: gateReport.passed,
+    killScore,
+    escapeCount,
+    touchedFiles,
+    diffLines,
+    durationMs: relayRes.durationMs,
+    inputTokens: relayRes.usage?.inputTokens ?? 0,
+    outputTokens: relayRes.usage?.outputTokens ?? 0,
+    costUsd: relayRes.usage?.costUsd ?? 0,
+    score,
+    gateReport,
+  };
+}
+
 /**
- * Dual/Multi-Model Arena Mode:
- * Runs N competing models in isolated worktrees on the exact same task spec, scores each
- * objectively via deterministic gate + optional diff mutation kill score + diff simplicity,
- * and persists the scoreboard so a human can inspect & pick the winner cleanly.
+ * Parallel Multi-Model Arena Mode (`lt arena run`):
+ * Creates isolated worktrees sequentially (Git lock safety), then executes all competing models
+ * concurrently (bounded by `concurrency`) and scores each objectively via deterministic gate +
+ * mutation kill score + diff simplicity + token/cost telemetry.
+ */
+export async function runModelArenaAsync(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  opts: {
+    taskId: string;
+    candidates: ArenaCandidateInput[];
+    mutate?: boolean;
+    testCommand?: string;
+    timeoutSec?: number;
+    concurrency?: number;
+  },
+): Promise<ArenaReport> {
+  const task = getTaskById(db, opts.taskId);
+  if (!task) throw new Error(`Task not found: ${opts.taskId}`);
+  const baseRef = task.baseSha ?? 'HEAD';
+  const concurrency = Math.max(1, opts.concurrency ?? opts.candidates.length);
+
+  // 1. Prepare worktrees sequentially to avoid git ref/worktree lock contention
+  const prepared = opts.candidates.map((cand) => {
+    const safeName = cand.name.replace(/[^a-zA-Z0-9._-]/g, '-');
+    const branch = `lattice/arena/${task.id}/${safeName}`;
+    const wt = createManagedWorktree(db, paths, config, {
+      taskId: `${task.id}-arena-${safeName}`,
+      role: 'implementer',
+      actor: `arena-${safeName}`,
+      branch,
+    });
+    return { cand, safeName, branch, wtPath: wt.path };
+  });
+
+  // 2. Execute candidate relays concurrently with bounded pool
+  const relayMap = new Map<string, RelayResult>();
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < prepared.length) {
+      const idx = cursor++;
+      const item = prepared[idx]!;
+      const wtPaths = resolveRepoPaths(item.wtPath);
+      const res = await runCrossModelRelayAsync(db, wtPaths, config, {
+        taskId: task.id,
+        target: item.cand.target,
+        mode: 'implement',
+        phase: 'arena',
+        actor: `arena-${item.safeName}`,
+        timeoutSec: opts.timeoutSec ?? 180,
+        commandOverride: item.cand.commandOverride,
+        cwdOverride: item.wtPath,
+      });
+      relayMap.set(item.safeName, res);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, prepared.length) }, () => worker()));
+
+  // 3. Score candidates sequentially so SQLite gate/event writes stay ordered
+  const results: ArenaCandidateScore[] = prepared.map((item) =>
+    scoreArenaCandidate(
+      db,
+      config,
+      task,
+      baseRef,
+      item.cand,
+      item.safeName,
+      item.branch,
+      item.wtPath,
+      relayMap.get(item.safeName)!,
+      opts,
+    ),
+  );
+
+  results.sort((a, b) => b.score - a.score);
+  const winner = results[0]?.gatePassed ? results[0].name : null;
+
+  const report: ArenaReport = { taskId: task.id, winner, candidates: results };
+  setMeta(db, `arena:${task.id}`, JSON.stringify(report));
+  return report;
+}
+
+/**
+ * Synchronous Dual/Multi-Model Arena Mode (retained for backward compatibility).
  */
 export function runModelArena(
   db: DatabaseSync,
@@ -588,57 +825,27 @@ export function runModelArena(
       taskId: task.id,
       target: cand.target,
       mode: 'implement',
+      phase: 'arena',
       actor: `arena-${safeName}`,
       timeoutSec: opts.timeoutSec ?? 180,
       commandOverride: cand.commandOverride,
       cwdOverride: wt.path,
     });
 
-    const gateReport = runDeterministicGate(db, wtPaths, config, {
-      taskId: task.id,
-      baseRef,
-      quick: false,
-      actor: `arena-${safeName}`,
-    });
-
-    let killScore = 100;
-    if (opts.mutate && gateReport.passed) {
-      const mut = runTargetedMutationProbe(db, wtPaths, config, {
-        taskId: task.id,
+    results.push(
+      scoreArenaCandidate(
+        db,
+        config,
+        task,
         baseRef,
-        testCommand: opts.testCommand,
-      });
-      killScore = mut.killScore;
-    }
-
-    const touchedFiles = getDiffFiles(wt.path, baseRef, false).length;
-    const diffLines = countDiffLines(wt.path, baseRef);
-    const escapeCount = gateReport.escapes.length;
-
-    const score =
-      Math.round(
-        ((gateReport.passed ? 100 : 0) +
-          killScore * 0.5 -
-          escapeCount * 15 -
-          Math.min(25, diffLines / 40)) *
-          10,
-      ) / 10;
-
-    results.push({
-      name: safeName,
-      target: cand.target,
-      branch,
-      worktreePath: wt.path,
-      exitCode: relayRes.exitCode,
-      gatePassed: gateReport.passed,
-      killScore,
-      escapeCount,
-      touchedFiles,
-      diffLines,
-      durationMs: relayRes.durationMs,
-      score,
-      gateReport,
-    });
+        cand,
+        safeName,
+        branch,
+        wt.path,
+        relayRes,
+        opts,
+      ),
+    );
   }
 
   results.sort((a, b) => b.score - a.score);

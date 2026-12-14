@@ -7,6 +7,7 @@ import { collectDependencyContext } from '../context/handoff.js';
 import { storeLogOutput } from '../context/log-sandbox.js';
 import {
   checkFileBoundaries,
+  redactSecrets,
   scanContentForLaziness,
   scanLinesForLaziness,
 } from '../gates/index.js';
@@ -96,6 +97,11 @@ const DANGEROUS_SHELL_PATTERNS: Array<{ re: RegExp; ruleId: string; reason: stri
     ruleId: 'no-hard-reset',
     reason: 'Blocked git reset --hard (use `lt rollback` for reversible shadow rollback)',
   },
+  {
+    re: /(?:^|[;&|]\s*)[^\n]*?>+\s*['"]?(?:[^\s'"/]+\/)*(?:\.env(?:\.(?!example\b)[\w.-]+)?|\.secrets(?:\/[^\s'"]*)?)['"]?(?:\s|$|[;&|])/i,
+    ruleId: 'no-shell-secret-write',
+    reason: 'Blocked shell redirection writing into forbidden secret file (.env / .secrets)',
+  },
 ];
 
 function capTextBytes(text: string, maxBytes: number): string {
@@ -163,7 +169,9 @@ function recordFlightEvent(
       decision.bypassed ? 1 : 0,
       decision.latencyMs,
       decision.savedBytes ?? 0,
-      (decision.reason ?? decision.additionalContext ?? '').slice(0, 300),
+      redactSecrets(
+        (decision.reason ?? decision.additionalContext ?? '').slice(0, 400),
+      ).redacted.slice(0, 300),
       nowIso(),
     );
   } catch {
@@ -795,6 +803,40 @@ function handleSubagentStop(
   return { decision: 'allow', latencyMs: performance.now() - t0 };
 }
 
+function collectRecentCuredCommands(db: DatabaseSync, taskId?: string): string[] {
+  try {
+    const rows = (
+      taskId
+        ? db
+            .prepare(
+              'SELECT command, exit_code FROM log_runs WHERE task_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 30',
+            )
+            .all(taskId)
+        : db
+            .prepare(
+              'SELECT command, exit_code FROM log_runs ORDER BY created_at DESC, rowid DESC LIMIT 20',
+            )
+            .all()
+            .reverse()
+    ) as Array<{ command: string; exit_code: number }>;
+
+    const failedCmds = new Set<string>();
+    const cured: string[] = [];
+    for (const r of rows) {
+      const cmd = r.command.trim().slice(0, 80);
+      if (r.exit_code !== 0) {
+        failedCmds.add(cmd);
+      } else if (failedCmds.has(cmd)) {
+        cured.push(`Fixed failing command: ${cmd}`);
+        failedCmds.delete(cmd);
+      }
+    }
+    return cured.slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
 function handleStop(
   db: DatabaseSync,
   paths: RepoPaths,
@@ -824,12 +866,14 @@ function handleStop(
         const prev = getCounter(db, key);
         if (prev.text !== sig) {
           setCounter(db, key, prev.count + 1, sig);
+          const cured = collectRecentCuredCommands(db, task?.id);
           saveSessionMemory(db, paths, config, {
             actor: identity.actor,
             branch,
             taskId: task?.id,
             topicKey: `l0:${branch}`,
             summary: `Edited ${dirtyCode.slice(0, 5).join(', ')}${dirtyCode.length > 5 ? ` (+${dirtyCode.length - 5} more)` : ''} on ${branch}`,
+            decisions: cured,
             nextStep: 'Review diff and commit changes',
           });
         }
@@ -936,12 +980,14 @@ function handlePreCompact(
   const summary = task
     ? `PreCompact snapshot on ${task.id} (${task.status})${nextStep ? `, active step ${nextStep.id}` : ''}`
     : `PreCompact snapshot on branch ${paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : 'n/a'}`;
+  const cured = collectRecentCuredCommands(db, task?.id);
 
   saveSessionMemory(db, paths, config, {
     actor: identity.actor,
     taskId: task?.id,
     topicKey: task ? `task:${task.id}` : undefined,
     summary,
+    decisions: cured,
     openLoops: dirty.length > 0 ? [`Uncommitted files: ${dirty.slice(0, 6).join(', ')}`] : [],
     nextStep: nextStep ? `Continue ${nextStep.id}: ${nextStep.title}` : '',
   });

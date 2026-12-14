@@ -5,7 +5,13 @@ import { spawnSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import type { GateIssue, LatticeConfig, TaskRecord } from '../schema/index.js';
 import { getTaskById } from '../store/index.js';
-import { getAddedDiffLines, normalizeRelPath, type RepoPaths } from '../util/index.js';
+import {
+  getAddedDiffLines,
+  isWorkingTreeClean,
+  normalizeRelPath,
+  runGit,
+  type RepoPaths,
+} from '../util/index.js';
 
 export interface MutationCandidate {
   id: string;
@@ -27,6 +33,8 @@ export interface MutationReport {
   baselinePassed: boolean;
   skippedReason?: string;
   testCommand: string | null;
+  sandboxStrategy?: 'worktree' | 'copy';
+  setupMs?: number;
   testedCount: number;
   killedCount: number;
   survivedCount: number;
@@ -226,11 +234,94 @@ function resolveMutationTestCommand(
   return config.gates.commands[0]?.cmd ?? null;
 }
 
+function linkNodeModulesIntoSandbox(srcRoot: string, dstRoot: string): void {
+  const linkIfPresent = (srcNm: string, dstNm: string) => {
+    if (!fs.existsSync(srcNm) || fs.existsSync(dstNm)) return;
+    try {
+      fs.mkdirSync(path.dirname(dstNm), { recursive: true });
+      fs.symlinkSync(srcNm, dstNm, process.platform === 'win32' ? 'junction' : 'dir');
+    } catch {
+      // Non-fatal
+    }
+  };
+  linkIfPresent(path.join(srcRoot, 'node_modules'), path.join(dstRoot, 'node_modules'));
+  for (const parent of ['packages', 'apps', 'libs', 'services']) {
+    const pDir = path.join(srcRoot, parent);
+    if (!fs.existsSync(pDir)) continue;
+    try {
+      for (const entry of fs.readdirSync(pDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        linkIfPresent(
+          path.join(pDir, entry.name, 'node_modules'),
+          path.join(dstRoot, parent, entry.name, 'node_modules'),
+        );
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+}
+
+function prepareMutationSandbox(
+  srcRoot: string,
+  sandboxDir: string,
+  strategy: 'auto' | 'worktree' | 'copy',
+): { usedStrategy: 'worktree' | 'copy'; cleanup: () => void } {
+  if (strategy !== 'copy') {
+    const wtDir = path.join(sandboxDir, 'wt');
+    const addRes = runGit(srcRoot, ['worktree', 'add', '--detach', wtDir, 'HEAD']);
+    if (addRes.ok && fs.existsSync(wtDir)) {
+      // Overlay only dirty/untracked non-.lattice files so uncommitted working-tree edits are tested too
+      const clean = isWorkingTreeClean(srcRoot);
+      for (const rel of clean.dirtyFiles) {
+        if (rel.startsWith('.lattice/')) continue;
+        const srcAbs = path.join(srcRoot, rel);
+        const dstAbs = path.join(wtDir, rel);
+        if (fs.existsSync(srcAbs) && fs.statSync(srcAbs).isFile()) {
+          fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+          fs.copyFileSync(srcAbs, dstAbs);
+        } else if (!fs.existsSync(srcAbs) && fs.existsSync(dstAbs)) {
+          try {
+            fs.unlinkSync(dstAbs);
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
+      linkNodeModulesIntoSandbox(srcRoot, wtDir);
+      return {
+        usedStrategy: 'worktree',
+        cleanup: () => {
+          runGit(srcRoot, ['worktree', 'remove', '--force', wtDir]);
+          runGit(srcRoot, ['worktree', 'prune']);
+          try {
+            fs.rmSync(sandboxDir, { recursive: true, force: true });
+          } catch {
+            // Ignore cleanup errors
+          }
+        },
+      };
+    }
+  }
+
+  copyWorkspaceToSandbox(srcRoot, sandboxDir);
+  return {
+    usedStrategy: 'copy',
+    cleanup: () => {
+      try {
+        fs.rmSync(sandboxDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    },
+  };
+}
+
 /**
  * Targeted Diff Mutation Probe:
  * Applies single-line semantic mutations ONLY to diff-touched source lines inside a 100% isolated
- * temp shadow workspace (never touching the live repo). If tests remain green despite broken logic,
- * flags `mutation-survived` to expose weak/fake AI tests.
+ * temp shadow workspace (detached Git worktree + dirty overlay, never touching the live repo).
+ * If tests remain green despite broken logic, flags `mutation-survived` to expose weak/fake AI tests.
  */
 export function runTargetedMutationProbe(
   db: DatabaseSync,
@@ -242,6 +333,7 @@ export function runTargetedMutationProbe(
     testCommand?: string;
     maxMutants?: number;
     timeoutSec?: number;
+    sandboxStrategy?: 'auto' | 'worktree' | 'copy';
   } = {},
 ): MutationReport {
   const startMs = Date.now();
@@ -301,11 +393,18 @@ export function runTargetedMutationProbe(
   }
 
   const timeoutMs = (opts.timeoutSec ?? 15) * 1000;
-  const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-mut-'));
+  const sandboxBase = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-mut-'));
+  const setupStart = Date.now();
+  const sandbox = prepareMutationSandbox(
+    paths.worktreeRoot,
+    sandboxBase,
+    opts.sandboxStrategy ?? 'auto',
+  );
+  const sandboxDir =
+    sandbox.usedStrategy === 'worktree' ? path.join(sandboxBase, 'wt') : sandboxBase;
+  const setupMs = Date.now() - setupStart;
 
   try {
-    copyWorkspaceToSandbox(paths.worktreeRoot, sandboxDir);
-
     // 1. Verify baseline tests pass in isolated sandbox before blaming mutants
     const baseRun = spawnSync(testCommand, {
       cwd: sandboxDir,
@@ -320,6 +419,8 @@ export function runTargetedMutationProbe(
         baselinePassed: false,
         skippedReason: `Baseline test command failed in mutation sandbox (exit ${baseRun.status ?? 'timeout'}). Fix tests before running mutation probe.`,
         testCommand,
+        sandboxStrategy: sandbox.usedStrategy,
+        setupMs,
         testedCount: 0,
         killedCount: 0,
         survivedCount: 0,
@@ -401,6 +502,8 @@ export function runTargetedMutationProbe(
       passed: survived.length === 0,
       baselinePassed: true,
       testCommand,
+      sandboxStrategy: sandbox.usedStrategy,
+      setupMs,
       testedCount,
       killedCount,
       survivedCount: survived.length,
@@ -410,10 +513,6 @@ export function runTargetedMutationProbe(
       issues,
     };
   } finally {
-    try {
-      fs.rmSync(sandboxDir, { recursive: true, force: true });
-    } catch {
-      // Ignore cleanup errors
-    }
+    sandbox.cleanup();
   }
 }

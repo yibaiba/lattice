@@ -1,9 +1,18 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
 import { type LatticeConfig, type LessonRecord, type SessionMemory } from '../schema/index.js';
 import { checkStaleSpecs, indexLivingSpecs } from '../specs/index.js';
-import { appendEvent, getMeta, setMeta } from '../store/index.js';
+import {
+  appendEvent,
+  ensureSynced,
+  getMeta,
+  getStreamLockPath,
+  recordStreamSyncMeta,
+  setMeta,
+} from '../store/index.js';
 import {
   appendGlobalLesson,
   getCurrentBranch,
@@ -11,6 +20,7 @@ import {
   nowIso,
   readGlobalLessons,
   shortId,
+  withFileLock,
   type RepoPaths,
 } from '../util/index.js';
 
@@ -349,7 +359,7 @@ export interface MemorySearchHit {
   id: string;
   title: string;
   snippet: string;
-  matchMode?: 'fts' | 'cjk' | 'alias';
+  matchMode?: 'fts' | 'cjk' | 'alias' | 'vector' | 'hybrid';
   score?: number;
 }
 
@@ -1118,51 +1128,54 @@ export function compactMemory(
   let streamBefore = 0;
   let streamAfter = 0;
   if (config.syncMode === 'git' && fs.existsSync(paths.streamPath)) {
-    const rawLines = fs
-      .readFileSync(paths.streamPath, 'utf8')
-      .split(/\r?\n/)
-      .filter((l) => l.trim().length > 0);
-    streamBefore = rawLines.length;
+    withFileLock(getStreamLockPath(paths.streamPath), () => {
+      // Sync any events appended concurrently before rewriting stream.jsonl
+      ensureSynced(db, paths.streamPath);
 
-    const liveSessionIds = new Set(
-      (
-        db.prepare('SELECT id FROM sessions WHERE superseded_by IS NULL').all() as Array<{
-          id: string;
-        }>
-      ).map((r) => r.id),
-    );
-    const liveLessonIds = new Set(
-      (
-        db.prepare('SELECT id FROM lessons WHERE superseded_by IS NULL').all() as Array<{
-          id: string;
-        }>
-      ).map((r) => r.id),
-    );
+      const rawLines = fs
+        .readFileSync(paths.streamPath, 'utf8')
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0);
+      streamBefore = rawLines.length;
 
-    const kept: string[] = [];
-    for (const line of rawLines) {
-      try {
-        const evt = JSON.parse(line) as { type?: string; payload?: Record<string, unknown> };
-        if (evt.type === 'memory.session') {
-          const sid = (evt.payload?.session as { id?: string } | undefined)?.id;
-          if (sid && !liveSessionIds.has(sid)) continue;
+      const liveSessionIds = new Set(
+        (
+          db.prepare('SELECT id FROM sessions WHERE superseded_by IS NULL').all() as Array<{
+            id: string;
+          }>
+        ).map((r) => r.id),
+      );
+      const liveLessonIds = new Set(
+        (
+          db.prepare('SELECT id FROM lessons WHERE superseded_by IS NULL').all() as Array<{
+            id: string;
+          }>
+        ).map((r) => r.id),
+      );
+
+      const kept: string[] = [];
+      for (const line of rawLines) {
+        try {
+          const evt = JSON.parse(line) as { type?: string; payload?: Record<string, unknown> };
+          if (evt.type === 'memory.session') {
+            const sid = (evt.payload?.session as { id?: string } | undefined)?.id;
+            if (sid && !liveSessionIds.has(sid)) continue;
+          }
+          if (evt.type === 'memory.lesson') {
+            const lid = (evt.payload?.lesson as { id?: string } | undefined)?.id;
+            if (lid && !liveLessonIds.has(lid)) continue;
+          }
+          kept.push(line);
+        } catch {
+          // Drop corrupted lines
         }
-        if (evt.type === 'memory.lesson') {
-          const lid = (evt.payload?.lesson as { id?: string } | undefined)?.id;
-          if (lid && !liveLessonIds.has(lid)) continue;
-        }
-        kept.push(line);
-      } catch {
-        // Drop corrupted lines
       }
-    }
-    streamAfter = kept.length;
-    const tmp = `${paths.streamPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, kept.length > 0 ? kept.join('\n') + '\n' : '', 'utf8');
-    fs.renameSync(tmp, paths.streamPath);
-    const st = fs.statSync(paths.streamPath);
-    setMeta(db, 'stream_size', String(st.size));
-    setMeta(db, 'stream_mtime', String(st.mtimeMs));
+      streamAfter = kept.length;
+      const tmp = `${paths.streamPath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, kept.length > 0 ? kept.join('\n') + '\n' : '', 'utf8');
+      fs.renameSync(tmp, paths.streamPath);
+      recordStreamSyncMeta(db, paths.streamPath);
+    });
   }
 
   return {
@@ -1171,5 +1184,166 @@ export function compactMemory(
     staleSpecsFound: staleSpecs.length,
     streamEventsBefore: streamBefore,
     streamEventsAfter: streamAfter,
+  };
+}
+
+const LlmDreamOutputSchema = z.object({
+  newFacts: z
+    .array(z.object({ topicKey: z.string().min(1), value: z.string().min(1) }))
+    .default([]),
+  mergeLessons: z
+    .array(
+      z.object({
+        trigger: z.string().min(1),
+        rule: z.string().min(1),
+        fixPattern: z.string().optional(),
+        pathGlobs: z.array(z.string()).optional(),
+        supersedesIds: z.array(z.string()).default([]),
+      }),
+    )
+    .default([]),
+  deprecateSessionIds: z.array(z.string()).default([]),
+});
+
+export interface LlmAutoDreamReport {
+  compact: CompactMemoryReport;
+  factsUpserted: number;
+  lessonsSynthesized: number;
+  sessionsDeprecated: number;
+  skippedReason?: string;
+}
+
+/**
+ * Optional LLM-assisted AutoDream consolidation (`lt mem compact --llm`):
+ * Feeds recent active sessions, lessons, and facts to an opt-in shell command (`config.memory.dreamCommand`
+ * or `commandOverride`), validates strict JSON output via Zod, applies idempotently, and compacts stream.
+ * Default `compactMemory` remains 100% zero-token and offline.
+ */
+export function runLlmAutoDream(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  opts: { actor?: string; commandOverride?: string; timeoutSec?: number } = {},
+): LlmAutoDreamReport {
+  const cmd = opts.commandOverride?.trim() || config.memory?.dreamCommand?.trim();
+  const actor = opts.actor ?? 'lattice-dream';
+  if (!cmd) {
+    return {
+      compact: compactMemory(db, paths, config),
+      factsUpserted: 0,
+      lessonsSynthesized: 0,
+      sessionsDeprecated: 0,
+      skippedReason:
+        'No dreamCommand configured (set memory.dreamCommand in .lattice/lattice.yaml or pass --cmd). Ran zero-token compactMemory.',
+    };
+  }
+
+  const sessions = recallRecentSessions(db, { limit: 15 });
+  const facts = listStateFacts(db, 20);
+  const lessons = db
+    .prepare(
+      'SELECT id, trigger_text, rule_text, fix_pattern, hit_count FROM lessons WHERE superseded_by IS NULL ORDER BY hit_count DESC, created_at DESC LIMIT 25',
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const prompt = [
+    '[Lattice AutoDream Consolidation]',
+    'Consolidate duplicate/fragmented sessions and lessons into crisp durable facts and merged pitfall lessons.',
+    'Respond ONLY with valid JSON matching: {"newFacts":[{"topicKey":"...","value":"..."}],"mergeLessons":[{"trigger":"...","rule":"...","fixPattern":"...","supersedesIds":["lsn-..."]}],"deprecateSessionIds":["ses-..."]}',
+    `Facts: ${JSON.stringify(facts.map((f) => ({ k: f.topicKey, v: f.value })))}`,
+    `Sessions: ${JSON.stringify(sessions.map((s) => ({ id: s.id, summary: s.summary, decisions: s.decisions })))}`,
+    `Lessons: ${JSON.stringify(lessons)}`,
+  ].join('\n');
+
+  const res = spawnSync(cmd, {
+    cwd: paths.worktreeRoot,
+    shell: true,
+    input: prompt,
+    encoding: 'utf8',
+    timeout: (opts.timeoutSec ?? 60) * 1000,
+    maxBuffer: 4 * 1024 * 1024,
+    env: { ...process.env, LATTICE_DREAM_PROMPT: prompt },
+  });
+
+  if (res.status !== 0) {
+    return {
+      compact: compactMemory(db, paths, config),
+      factsUpserted: 0,
+      lessonsSynthesized: 0,
+      sessionsDeprecated: 0,
+      skippedReason: `dreamCommand exited ${res.status ?? 'timeout'}; fell back to zero-token compactMemory.`,
+    };
+  }
+
+  const rawOut = `${res.stdout ?? ''}`.trim();
+  const fenced = rawOut.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const body = (fenced?.[1] ?? rawOut).trim();
+  const start = body.indexOf('{');
+  const end = body.lastIndexOf('}');
+  if (start < 0 || end <= start) {
+    return {
+      compact: compactMemory(db, paths, config),
+      factsUpserted: 0,
+      lessonsSynthesized: 0,
+      sessionsDeprecated: 0,
+      skippedReason: 'dreamCommand did not emit valid JSON; fell back to zero-token compactMemory.',
+    };
+  }
+
+  const parsed = LlmDreamOutputSchema.safeParse(JSON.parse(body.slice(start, end + 1)));
+  if (!parsed.success) {
+    return {
+      compact: compactMemory(db, paths, config),
+      factsUpserted: 0,
+      lessonsSynthesized: 0,
+      sessionsDeprecated: 0,
+      skippedReason: `dreamCommand JSON schema mismatch: ${parsed.error.message}`,
+    };
+  }
+
+  let factsUpserted = 0;
+  for (const f of parsed.data.newFacts) {
+    saveStateFact(db, paths, config, f.topicKey, f.value, actor);
+    factsUpserted += 1;
+  }
+
+  let lessonsSynthesized = 0;
+  for (const l of parsed.data.mergeLessons) {
+    const created = saveLesson(db, paths, config, {
+      actor,
+      trigger: l.trigger,
+      rule: l.rule,
+      fixPattern: l.fixPattern,
+      pathGlobs: l.pathGlobs,
+    });
+    lessonsSynthesized += 1;
+    for (const oldId of l.supersedesIds) {
+      if (oldId && oldId !== created.id) {
+        appendEvent(db, paths.streamPath, config.syncMode, {
+          type: 'memory.superseded',
+          actor,
+          payload: { targetType: 'lesson', id: oldId, by: created.id },
+        });
+      }
+    }
+  }
+
+  let sessionsDeprecated = 0;
+  for (const sid of parsed.data.deprecateSessionIds) {
+    if (!sid) continue;
+    appendEvent(db, paths.streamPath, config.syncMode, {
+      type: 'memory.superseded',
+      actor,
+      payload: { targetType: 'session', id: sid, by: 'llm-autodream' },
+    });
+    sessionsDeprecated += 1;
+  }
+
+  const compact = compactMemory(db, paths, config);
+  return {
+    compact,
+    factsUpserted,
+    lessonsSynthesized,
+    sessionsDeprecated,
   };
 }

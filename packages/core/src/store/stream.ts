@@ -19,6 +19,8 @@ import {
   type TaskStep,
   type VerdictRecord,
 } from '../schema/index.js';
+import { withFileLock } from '../util/file-lock.js';
+import { sha256 } from '../util/hash.js';
 import { eventId, nowIso } from '../util/id.js';
 import { getMeta, setMeta, withTransaction } from './db.js';
 
@@ -454,6 +456,41 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
   }
 }
 
+const STREAM_HEAD_BYTES = 512;
+
+export function getStreamLockPath(streamPath: string): string {
+  return `${streamPath}.lock`;
+}
+
+export function computeStreamHeadSha(
+  streamPath: string,
+  maxBytes = STREAM_HEAD_BYTES,
+): { sha: string; bytes: number } {
+  if (!fs.existsSync(streamPath) || maxBytes <= 0) return { sha: '', bytes: 0 };
+  const fd = fs.openSync(streamPath, 'r');
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
+    return { sha: sha256(buf.subarray(0, bytesRead)), bytes: bytesRead };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function recordStreamSyncMeta(db: DatabaseSync, streamPath: string): void {
+  try {
+    const st = fs.statSync(streamPath);
+    const head = computeStreamHeadSha(streamPath, STREAM_HEAD_BYTES);
+    setMeta(db, 'stream_size', String(st.size));
+    setMeta(db, 'stream_offset', String(st.size));
+    setMeta(db, 'stream_mtime', String(st.mtimeMs));
+    setMeta(db, 'stream_head_sha', head.sha);
+    setMeta(db, 'stream_head_len', String(head.bytes));
+  } catch {
+    // Non-fatal
+  }
+}
+
 export function appendEvent(
   db: DatabaseSync,
   streamPath: string,
@@ -476,14 +513,15 @@ export function appendEvent(
 
   if (syncMode === 'git') {
     fs.mkdirSync(path.dirname(streamPath), { recursive: true });
-    fs.appendFileSync(streamPath, JSON.stringify(evt) + '\n', 'utf8');
-    try {
-      const st = fs.statSync(streamPath);
-      setMeta(db, 'stream_size', String(st.size));
-      setMeta(db, 'stream_mtime', String(st.mtimeMs));
-    } catch {
-      // Non-fatal
-    }
+    withFileLock(getStreamLockPath(streamPath), () => {
+      const prevSize = fs.existsSync(streamPath) ? fs.statSync(streamPath).size : 0;
+      const recordedOffset = Number.parseInt(getMeta(db, 'stream_offset') ?? '-1', 10);
+      fs.appendFileSync(streamPath, JSON.stringify(evt) + '\n', 'utf8');
+      // Only advance stream_offset directly if no concurrent writer appended bytes before us
+      if (recordedOffset === prevSize || prevSize === 0) {
+        recordStreamSyncMeta(db, streamPath);
+      }
+    });
   }
 
   return evt;
@@ -491,25 +529,61 @@ export function appendEvent(
 
 /**
  * Ultra-fast (<0.2ms when unchanged) incremental replay of stream.jsonl into SQLite.
+ * Uses byte-offset tail reads for append-only growth and automatically falls back to full replay
+ * after compaction, git pull rewrites, or `--force`.
  */
 export function ensureSynced(
   db: DatabaseSync,
   streamPath: string,
   force = false,
-): { replayed: number; skipped: boolean } {
+): { replayed: number; skipped: boolean; mode?: 'skipped' | 'incremental' | 'full' } {
   if (!fs.existsSync(streamPath)) {
-    return { replayed: 0, skipped: true };
+    return { replayed: 0, skipped: true, mode: 'skipped' };
   }
   const st = fs.statSync(streamPath);
-  if (!force) {
-    const prevSize = getMeta(db, 'stream_size');
-    const prevMtime = getMeta(db, 'stream_mtime');
-    if (prevSize === String(st.size) && prevMtime === String(st.mtimeMs)) {
-      return { replayed: 0, skipped: true };
-    }
+  const prevOffset = Number.parseInt(
+    getMeta(db, 'stream_offset') ?? getMeta(db, 'stream_size') ?? '-1',
+    10,
+  );
+  const prevMtime = getMeta(db, 'stream_mtime');
+  const prevHeadSha = getMeta(db, 'stream_head_sha') ?? '';
+  const prevHeadLen = Number.parseInt(getMeta(db, 'stream_head_len') ?? '0', 10);
+
+  if (!force && prevOffset === st.size && prevMtime === String(st.mtimeMs)) {
+    return { replayed: 0, skipped: true, mode: 'skipped' };
   }
 
-  const raw = fs.readFileSync(streamPath, 'utf8');
+  const checkHead =
+    prevHeadLen > 0 ? computeStreamHeadSha(streamPath, prevHeadLen) : { sha: '', bytes: 0 };
+  const canTail =
+    !force &&
+    prevOffset > 0 &&
+    st.size > prevOffset &&
+    prevHeadLen > 0 &&
+    prevHeadSha.length > 0 &&
+    checkHead.bytes === prevHeadLen &&
+    checkHead.sha === prevHeadSha;
+
+  const headNow = computeStreamHeadSha(streamPath, STREAM_HEAD_BYTES);
+
+  let raw = '';
+  let syncMode: 'incremental' | 'full' = 'full';
+
+  if (canTail) {
+    const deltaBytes = st.size - prevOffset;
+    const buf = Buffer.alloc(deltaBytes);
+    const fd = fs.openSync(streamPath, 'r');
+    try {
+      const readLen = fs.readSync(fd, buf, 0, deltaBytes, prevOffset);
+      raw = buf.subarray(0, readLen).toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    syncMode = 'incremental';
+  } else {
+    raw = fs.readFileSync(streamPath, 'utf8');
+  }
+
   const parsedEvents: StreamEvent[] = [];
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -536,10 +610,13 @@ export function ensureSynced(
       }
     }
     setMeta(db, 'stream_size', String(st.size));
+    setMeta(db, 'stream_offset', String(st.size));
     setMeta(db, 'stream_mtime', String(st.mtimeMs));
+    setMeta(db, 'stream_head_sha', headNow.sha);
+    setMeta(db, 'stream_head_len', String(headNow.bytes));
   });
 
-  return { replayed, skipped: false };
+  return { replayed, skipped: false, mode: syncMode };
 }
 
 export function rowToTask(row: Record<string, unknown>): TaskRecord {

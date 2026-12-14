@@ -1,7 +1,15 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { redactSecrets } from '../gates/boundary.js';
 import { runDeterministicGate } from '../gates/runner.js';
-import type { GateReport, LatticeConfig, TaskRecord } from '../schema/index.js';
+import type {
+  GateIssue,
+  GateReport,
+  LatticeConfig,
+  TaskRecord,
+  VerdictFinding,
+} from '../schema/index.js';
 import { getTaskById, listAllTasks } from '../store/index.js';
 import {
   getCurrentBranch,
@@ -28,17 +36,35 @@ import {
   type RelayTarget,
 } from './relay.js';
 
+export interface WaveWorkerEvent {
+  taskId: string;
+  phase:
+    | 'started'
+    | 'output'
+    | 'gate_failed'
+    | 'repair_started'
+    | 'review_rejected'
+    | 'completed'
+    | 'failed';
+  attempt: number;
+  detail: string;
+  ts: string;
+}
+
 export interface RunWaveOptions {
   target: RelayTarget;
   reviewTarget?: RelayTarget;
   actor?: string;
   concurrency?: number;
   maxWaves?: number;
+  maxRepairRounds?: number;
+  mutate?: boolean;
   autoMerge?: boolean;
   timeoutSec?: number;
   commandOverride?: string;
   reviewCommandOverride?: string;
   autoCompleteSteps?: boolean;
+  onWorkerEvent?: (evt: WaveWorkerEvent) => void;
   dryRun?: boolean;
 }
 
@@ -51,11 +77,54 @@ export interface WaveTaskRunOutcome {
   status: 'completed' | 'gate_failed' | 'review_rejected' | 'relay_failed' | 'error' | 'dry_run';
   relayExitCode: number;
   durationMs: number;
+  repairAttempts: number;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
   gatePassed?: boolean;
   gateBlockingIssues?: number;
   reviewDecision?: 'approve' | 'reject';
   finalTaskStatus: string;
   detail: string;
+}
+
+const MAX_WORKER_LOG_BYTES = 256 * 1024;
+
+export function getWorkerLogPath(paths: RepoPaths, taskId: string): string {
+  const safeId = taskId.replace(/[^a-zA-Z0-9._-]/g, '-');
+  return path.join(paths.localDir, 'worker-logs', `${safeId}.log`);
+}
+
+function appendWorkerLog(logFile: string, chunk: string): void {
+  try {
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    const safeChunk = redactSecrets(chunk).redacted;
+    fs.appendFileSync(logFile, safeChunk, 'utf8');
+    const st = fs.statSync(logFile);
+    if (st.size > MAX_WORKER_LOG_BYTES) {
+      const buf = fs.readFileSync(logFile);
+      fs.writeFileSync(logFile, buf.subarray(buf.length - Math.floor(MAX_WORKER_LOG_BYTES * 0.75)));
+    }
+  } catch {
+    // Non-fatal streaming log write
+  }
+}
+
+function formatGateRepairFeedback(blockers: GateIssue[]): string {
+  const lines = blockers.slice(0, 6).map((b) => {
+    const loc = b.file ? ` (${b.file}${b.line ? `:${b.line}` : ''})` : '';
+    const logHint = b.logRunId ? ` [log: ${b.logRunId}]` : '';
+    return `- [${b.ruleId}]${loc}: ${b.message}${logHint}`;
+  });
+  return `Deterministic gate failed with ${blockers.length} blocker(s):\n${lines.join('\n')}`;
+}
+
+function formatReviewRepairFeedback(summary: string, findings: VerdictFinding[]): string {
+  const lines = findings.slice(0, 6).map((f) => {
+    const loc = f.file ? ` (${f.file}${f.line ? `:${f.line}` : ''})` : '';
+    return `- [${f.severity}]${loc}: ${f.message}`;
+  });
+  return `Independent review rejected (${summary || 'see findings'}):\n${lines.join('\n')}`;
 }
 
 export interface WaveExecutionStep {
@@ -142,9 +211,23 @@ export async function runExecutionWave(
   const concurrency = Math.max(1, opts.concurrency ?? 3);
   const autoMerge = Boolean(opts.autoMerge);
   const maxWaves = Math.max(1, opts.maxWaves ?? (autoMerge ? 20 : 1));
+  const maxRepairRounds = Math.max(0, opts.maxRepairRounds ?? 2);
   const actor = opts.actor ?? `wave-${opts.target}`;
   const autoCompleteSteps = opts.autoCompleteSteps ?? true;
-  const targetModelFamily = resolveRelayDriver(opts.target, '').modelFamily;
+  const targetModelFamily = resolveRelayDriver(opts.target, '', config).modelFamily;
+
+  const emitWorker = (
+    taskId: string,
+    phase: WaveWorkerEvent['phase'],
+    attempt: number,
+    detail: string,
+  ) => {
+    try {
+      opts.onWorkerEvent?.({ taskId, phase, attempt, detail, ts: nowIso() });
+    } catch {
+      // Non-fatal callback error
+    }
+  };
 
   const reapRes = reapStaleClaims(db, paths, config, {
     actor: 'lattice-wave-reaper',
@@ -198,8 +281,12 @@ export async function runExecutionWave(
           status: 'dry_run',
           relayExitCode: 0,
           durationMs: 0,
+          repairAttempts: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
           finalTaskStatus: t.status,
-          detail: `Would claim, create isolated worktree, run ${opts.target} implementer, and gate`,
+          detail: `Would claim, create isolated worktree, run ${opts.target} implementer (max ${maxRepairRounds} repair rounds), and gate`,
         })),
       });
       stoppedReason = 'dry_run';
@@ -262,37 +349,64 @@ export async function runExecutionWave(
           status: 'error',
           relayExitCode: 1,
           durationMs: 0,
+          repairAttempts: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
           finalTaskStatus: task.status,
           detail: `Failed to prepare worktree/claim: ${err instanceof Error ? err.message : String(err)}`,
         });
       }
     }
 
-    // Dispatch all prepared tasks concurrently across isolated worktrees!
+    // Dispatch all prepared tasks concurrently across isolated worktrees with live log streaming!
     const relaySettled = await Promise.all(
       prepared.map(async (item) => {
+        const logFile = getWorkerLogPath(paths, item.task.id);
+        try {
+          fs.mkdirSync(path.dirname(logFile), { recursive: true });
+          fs.writeFileSync(
+            logFile,
+            `[${nowIso()}] Wave ${waveNum} started ${item.task.id} (${opts.target}) in ${item.wtPath}\n`,
+            'utf8',
+          );
+        } catch {
+          // Non-fatal
+        }
+        emitWorker(item.task.id, 'started', 0, `Wave ${waveNum} implementer ${opts.target}`);
         try {
           const res = await runCrossModelRelayAsync(db, paths, config, {
             taskId: item.task.id,
             target: opts.target,
             mode: 'implement',
+            phase: 'implement',
             actor,
             timeoutSec: opts.timeoutSec ?? 180,
             commandOverride: opts.commandOverride,
             cwdOverride: item.wtPath,
+            onOutputChunk: (chunk) => {
+              appendWorkerLog(logFile, chunk);
+              emitWorker(item.task.id, 'output', 0, chunk.slice(0, 200));
+            },
           });
-          return { item, res, err: null as unknown };
+          return { item, logFile, res, err: null as unknown };
         } catch (err) {
-          return { item, res: null as RelayResult | null, err };
+          return { item, logFile, res: null as RelayResult | null, err };
         }
       }),
     );
 
     const outcomes: WaveTaskRunOutcome[] = [...prepErrors];
 
-    // Post-process each completed worker sequentially (deterministic gate, optional review, submit)
-    for (const { item, res, err } of relaySettled) {
-      if (err || !res) {
+    // Post-process each completed worker with Self-Healing Repair Loop (gate -> repair -> review -> repair)
+    for (const { item, logFile, res: initialRes, err } of relaySettled) {
+      let totalDurationMs = initialRes?.durationMs ?? 0;
+      let totalInputTokens = initialRes?.usage?.inputTokens ?? 0;
+      let totalOutputTokens = initialRes?.usage?.outputTokens ?? 0;
+      let totalCostUsd = initialRes?.usage?.costUsd ?? 0;
+      let repairAttempts = 0;
+
+      if (err || !initialRes) {
         releaseTask(db, paths, config, {
           taskId: item.task.id,
           actor,
@@ -300,6 +414,7 @@ export async function runExecutionWave(
           reason: `wave worker crashed: ${err instanceof Error ? err.message : String(err)}`,
           force: true,
         });
+        emitWorker(item.task.id, 'failed', 0, 'Relay threw error');
         outcomes.push({
           taskId: item.task.id,
           title: item.task.title,
@@ -309,13 +424,18 @@ export async function runExecutionWave(
           status: 'error',
           relayExitCode: 1,
           durationMs: 0,
+          repairAttempts: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
           finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
           detail: `Relay threw error: ${err instanceof Error ? err.message : String(err)}`,
         });
         continue;
       }
 
-      if (res.exitCode !== 0) {
+      if (initialRes.exitCode !== 0) {
+        emitWorker(item.task.id, 'failed', 0, `Exit ${initialRes.exitCode}`);
         outcomes.push({
           taskId: item.task.id,
           title: item.task.title,
@@ -323,143 +443,310 @@ export async function runExecutionWave(
           worktreePath: item.wtPath,
           branch: item.branch,
           status: 'relay_failed',
-          relayExitCode: res.exitCode,
-          durationMs: res.durationMs,
+          relayExitCode: initialRes.exitCode,
+          durationMs: totalDurationMs,
+          repairAttempts: 0,
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
+          costUsd: Math.round(totalCostUsd * 100000) / 100000,
           finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
-          detail: `Implementer '${opts.target}' exited ${res.exitCode}: ${res.rawOutput.slice(0, 200)}`,
+          detail: `Implementer '${opts.target}' exited ${initialRes.exitCode}: ${initialRes.rawOutput.slice(0, 200)}`,
         });
         continue;
       }
 
-      // Deterministic Gate inside the worker worktree
+      let lastExitCode = initialRes.exitCode;
       let gateReport: GateReport | null = null;
-      if (item.task.rigor !== 'L0') {
-        gateReport = runDeterministicGate(db, item.wtControlPaths, config, {
-          taskId: item.task.id,
-          actor,
-        });
-        if (!gateReport.passed) {
-          const blockers = gateReport.issues.filter((i) => i.severity === 'block');
-          outcomes.push({
-            taskId: item.task.id,
-            title: item.task.title,
-            rigor: item.task.rigor,
-            worktreePath: item.wtPath,
-            branch: item.branch,
-            status: 'gate_failed',
-            relayExitCode: res.exitCode,
-            durationMs: res.durationMs,
-            gatePassed: false,
-            gateBlockingIssues: blockers.length,
-            finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
-            detail: `Gate failed (${blockers.length} blockers): ${blockers
-              .slice(0, 2)
-              .map((b) => `[${b.ruleId}] ${b.message}`)
-              .join('; ')}`,
-          });
-          continue;
-        }
-      }
-
-      // Auto-complete remaining micro-steps after gate passed (recording current commit SHA)
-      if (autoCompleteSteps) {
-        const latestTask = getTaskById(db, item.task.id);
-        if (latestTask) {
-          for (const st of latestTask.steps) {
-            if (!st.done) {
-              completeStep(db, item.wtControlPaths, config, latestTask.id, st.id, actor);
-            }
-          }
-        }
-      }
-
-      // Submit task
-      let submitted: TaskRecord;
-      try {
-        submitted = submitTask(db, item.wtControlPaths, config, {
-          taskId: item.task.id,
-          actor,
-        });
-      } catch (subErr) {
-        outcomes.push({
-          taskId: item.task.id,
-          title: item.task.title,
-          rigor: item.task.rigor,
-          worktreePath: item.wtPath,
-          branch: item.branch,
-          status: 'error',
-          relayExitCode: res.exitCode,
-          durationMs: res.durationMs,
-          gatePassed: gateReport?.passed,
-          finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
-          detail: `Submit failed: ${subErr instanceof Error ? subErr.message : String(subErr)}`,
-        });
-        continue;
-      }
-
-      // Optional cross-model review relay for L2 tasks
       let reviewDecision: 'approve' | 'reject' | undefined;
-      if (submitted.status === 'reviewing' && opts.reviewTarget) {
-        try {
-          const revRes = await runCrossModelRelayAsync(db, paths, config, {
+      let finalOutcome: WaveTaskRunOutcome | null = null;
+
+      while (true) {
+        // 1. Deterministic Gate inside the worker worktree
+        if (item.task.rigor !== 'L0') {
+          gateReport = runDeterministicGate(db, item.wtControlPaths, config, {
             taskId: item.task.id,
-            target: opts.reviewTarget,
-            mode: 'review',
-            actor: `wave-reviewer-${opts.reviewTarget}`,
-            timeoutSec: opts.timeoutSec ?? 120,
-            commandOverride: opts.reviewCommandOverride,
-            cwdOverride: item.wtPath,
+            mutate: opts.mutate,
+            actor,
           });
-          reviewDecision = revRes.verdict?.decision;
-          if (reviewDecision === 'reject') {
-            outcomes.push({
+          if (!gateReport.passed) {
+            const blockers = gateReport.issues.filter((i) => i.severity === 'block');
+            emitWorker(
+              item.task.id,
+              'gate_failed',
+              repairAttempts,
+              `Gate failed (${blockers.length} blockers)`,
+            );
+            if (repairAttempts < maxRepairRounds) {
+              repairAttempts += 1;
+              const feedback = formatGateRepairFeedback(blockers);
+              appendWorkerLog(
+                logFile,
+                `\n[${nowIso()}] --- Repair Round ${repairAttempts}/${maxRepairRounds} (gate) ---\n${feedback}\n`,
+              );
+              emitWorker(item.task.id, 'repair_started', repairAttempts, feedback.slice(0, 160));
+              const repRes = await runCrossModelRelayAsync(db, paths, config, {
+                taskId: item.task.id,
+                target: opts.target,
+                mode: 'implement',
+                phase: 'repair',
+                actor,
+                timeoutSec: opts.timeoutSec ?? 180,
+                commandOverride: opts.commandOverride,
+                cwdOverride: item.wtPath,
+                repairFeedback: feedback,
+                onOutputChunk: (chunk) => {
+                  appendWorkerLog(logFile, chunk);
+                  emitWorker(item.task.id, 'output', repairAttempts, chunk.slice(0, 200));
+                },
+              });
+              lastExitCode = repRes.exitCode;
+              totalDurationMs += repRes.durationMs;
+              totalInputTokens += repRes.usage?.inputTokens ?? 0;
+              totalOutputTokens += repRes.usage?.outputTokens ?? 0;
+              totalCostUsd += repRes.usage?.costUsd ?? 0;
+              if (repRes.exitCode !== 0) {
+                finalOutcome = {
+                  taskId: item.task.id,
+                  title: item.task.title,
+                  rigor: item.task.rigor,
+                  worktreePath: item.wtPath,
+                  branch: item.branch,
+                  status: 'relay_failed',
+                  relayExitCode: repRes.exitCode,
+                  durationMs: totalDurationMs,
+                  repairAttempts,
+                  inputTokens: totalInputTokens,
+                  outputTokens: totalOutputTokens,
+                  costUsd: Math.round(totalCostUsd * 100000) / 100000,
+                  gatePassed: false,
+                  gateBlockingIssues: blockers.length,
+                  finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
+                  detail: `Repair round ${repairAttempts} exited ${repRes.exitCode}: ${repRes.rawOutput.slice(0, 200)}`,
+                };
+                break;
+              }
+              continue;
+            }
+
+            finalOutcome = {
               taskId: item.task.id,
               title: item.task.title,
               rigor: item.task.rigor,
               worktreePath: item.wtPath,
               branch: item.branch,
-              status: 'review_rejected',
-              relayExitCode: res.exitCode,
-              durationMs: res.durationMs + revRes.durationMs,
-              gatePassed: gateReport?.passed ?? true,
-              reviewDecision: 'reject',
-              finalTaskStatus: getTaskById(db, item.task.id)?.status ?? submitted.status,
-              detail: `Rejected by ${opts.reviewTarget}: ${revRes.verdict?.summary ?? 'see verdict'}`,
-            });
-            continue;
+              status: 'gate_failed',
+              relayExitCode: lastExitCode,
+              durationMs: totalDurationMs,
+              repairAttempts,
+              inputTokens: totalInputTokens,
+              outputTokens: totalOutputTokens,
+              costUsd: Math.round(totalCostUsd * 100000) / 100000,
+              gatePassed: false,
+              gateBlockingIssues: blockers.length,
+              finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
+              detail: `Gate failed after ${repairAttempts} repair round(s) (${blockers.length} blockers): ${blockers
+                .slice(0, 2)
+                .map((b) => `[${b.ruleId}] ${b.message}`)
+                .join('; ')}`,
+            };
+            break;
           }
-        } catch (revErr) {
-          outcomes.push({
+        }
+
+        // 2. Auto-complete remaining micro-steps after gate passed (recording current commit SHA)
+        if (autoCompleteSteps) {
+          const latestTask = getTaskById(db, item.task.id);
+          if (latestTask) {
+            for (const st of latestTask.steps) {
+              if (!st.done) {
+                completeStep(db, item.wtControlPaths, config, latestTask.id, st.id, actor);
+              }
+            }
+          }
+        }
+
+        // 3. Submit task
+        let submitted: TaskRecord;
+        try {
+          submitted = submitTask(db, item.wtControlPaths, config, {
+            taskId: item.task.id,
+            actor,
+          });
+        } catch (subErr) {
+          finalOutcome = {
             taskId: item.task.id,
             title: item.task.title,
             rigor: item.task.rigor,
             worktreePath: item.wtPath,
             branch: item.branch,
             status: 'error',
-            relayExitCode: res.exitCode,
-            durationMs: res.durationMs,
-            gatePassed: gateReport?.passed ?? true,
-            finalTaskStatus: getTaskById(db, item.task.id)?.status ?? submitted.status,
-            detail: `Review relay failed: ${revErr instanceof Error ? revErr.message : String(revErr)}`,
-          });
-          continue;
+            relayExitCode: lastExitCode,
+            durationMs: totalDurationMs,
+            repairAttempts,
+            inputTokens: totalInputTokens,
+            outputTokens: totalOutputTokens,
+            costUsd: Math.round(totalCostUsd * 100000) / 100000,
+            gatePassed: gateReport?.passed,
+            finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
+            detail: `Submit failed: ${subErr instanceof Error ? subErr.message : String(subErr)}`,
+          };
+          break;
         }
+
+        // 4. Optional cross-model review relay for L2 tasks (with Repair Loop on reject!)
+        if (submitted.status === 'reviewing' && opts.reviewTarget) {
+          try {
+            const revRes = await runCrossModelRelayAsync(db, paths, config, {
+              taskId: item.task.id,
+              target: opts.reviewTarget,
+              mode: 'review',
+              phase: 'review',
+              actor: `wave-reviewer-${opts.reviewTarget}`,
+              timeoutSec: opts.timeoutSec ?? 120,
+              commandOverride: opts.reviewCommandOverride,
+              cwdOverride: item.wtPath,
+            });
+            totalDurationMs += revRes.durationMs;
+            totalInputTokens += revRes.usage?.inputTokens ?? 0;
+            totalOutputTokens += revRes.usage?.outputTokens ?? 0;
+            totalCostUsd += revRes.usage?.costUsd ?? 0;
+            reviewDecision = revRes.verdict?.decision;
+
+            if (reviewDecision === 'reject') {
+              const latestAfterReject = getTaskById(db, item.task.id);
+              const escalated = Boolean(
+                revRes.escalated || latestAfterReject?.status === 'escalated',
+              );
+              emitWorker(
+                item.task.id,
+                'review_rejected',
+                repairAttempts,
+                revRes.verdict?.summary ?? 'Rejected by reviewer',
+              );
+
+              if (!escalated && repairAttempts < maxRepairRounds) {
+                repairAttempts += 1;
+                const feedback = formatReviewRepairFeedback(
+                  revRes.verdict?.summary ?? '',
+                  revRes.verdict?.findings ?? [],
+                );
+                appendWorkerLog(
+                  logFile,
+                  `\n[${nowIso()}] --- Repair Round ${repairAttempts}/${maxRepairRounds} (review) ---\n${feedback}\n`,
+                );
+                emitWorker(item.task.id, 'repair_started', repairAttempts, feedback.slice(0, 160));
+                const repRes = await runCrossModelRelayAsync(db, paths, config, {
+                  taskId: item.task.id,
+                  target: opts.target,
+                  mode: 'implement',
+                  phase: 'repair',
+                  actor,
+                  timeoutSec: opts.timeoutSec ?? 180,
+                  commandOverride: opts.commandOverride,
+                  cwdOverride: item.wtPath,
+                  repairFeedback: feedback,
+                  onOutputChunk: (chunk) => {
+                    appendWorkerLog(logFile, chunk);
+                    emitWorker(item.task.id, 'output', repairAttempts, chunk.slice(0, 200));
+                  },
+                });
+                lastExitCode = repRes.exitCode;
+                totalDurationMs += repRes.durationMs;
+                totalInputTokens += repRes.usage?.inputTokens ?? 0;
+                totalOutputTokens += repRes.usage?.outputTokens ?? 0;
+                totalCostUsd += repRes.usage?.costUsd ?? 0;
+                if (repRes.exitCode !== 0) {
+                  finalOutcome = {
+                    taskId: item.task.id,
+                    title: item.task.title,
+                    rigor: item.task.rigor,
+                    worktreePath: item.wtPath,
+                    branch: item.branch,
+                    status: 'relay_failed',
+                    relayExitCode: repRes.exitCode,
+                    durationMs: totalDurationMs,
+                    repairAttempts,
+                    inputTokens: totalInputTokens,
+                    outputTokens: totalOutputTokens,
+                    costUsd: Math.round(totalCostUsd * 100000) / 100000,
+                    gatePassed: gateReport?.passed ?? true,
+                    reviewDecision: 'reject',
+                    finalTaskStatus: getTaskById(db, item.task.id)?.status ?? submitted.status,
+                    detail: `Review repair round ${repairAttempts} exited ${repRes.exitCode}`,
+                  };
+                  break;
+                }
+                continue;
+              }
+
+              finalOutcome = {
+                taskId: item.task.id,
+                title: item.task.title,
+                rigor: item.task.rigor,
+                worktreePath: item.wtPath,
+                branch: item.branch,
+                status: 'review_rejected',
+                relayExitCode: lastExitCode,
+                durationMs: totalDurationMs,
+                repairAttempts,
+                inputTokens: totalInputTokens,
+                outputTokens: totalOutputTokens,
+                costUsd: Math.round(totalCostUsd * 100000) / 100000,
+                gatePassed: gateReport?.passed ?? true,
+                reviewDecision: 'reject',
+                finalTaskStatus: latestAfterReject?.status ?? submitted.status,
+                detail: `Rejected by ${opts.reviewTarget} after ${repairAttempts} repair round(s): ${revRes.verdict?.summary ?? 'see verdict'}`,
+              };
+              break;
+            }
+          } catch (revErr) {
+            finalOutcome = {
+              taskId: item.task.id,
+              title: item.task.title,
+              rigor: item.task.rigor,
+              worktreePath: item.wtPath,
+              branch: item.branch,
+              status: 'error',
+              relayExitCode: lastExitCode,
+              durationMs: totalDurationMs,
+              repairAttempts,
+              inputTokens: totalInputTokens,
+              outputTokens: totalOutputTokens,
+              costUsd: Math.round(totalCostUsd * 100000) / 100000,
+              gatePassed: gateReport?.passed ?? true,
+              finalTaskStatus: getTaskById(db, item.task.id)?.status ?? submitted.status,
+              detail: `Review relay failed: ${revErr instanceof Error ? revErr.message : String(revErr)}`,
+            };
+            break;
+          }
+        }
+
+        const finalStatus = getTaskById(db, item.task.id)?.status ?? submitted.status;
+        emitWorker(item.task.id, 'completed', repairAttempts, `Completed (${finalStatus})`);
+        finalOutcome = {
+          taskId: item.task.id,
+          title: item.task.title,
+          rigor: item.task.rigor,
+          worktreePath: item.wtPath,
+          branch: item.branch,
+          status: 'completed',
+          relayExitCode: lastExitCode,
+          durationMs: totalDurationMs,
+          repairAttempts,
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
+          costUsd: Math.round(totalCostUsd * 100000) / 100000,
+          gatePassed: gateReport?.passed ?? true,
+          reviewDecision,
+          finalTaskStatus: finalStatus,
+          detail: `Completed and passed gate${repairAttempts > 0 ? ` after ${repairAttempts} repair round(s)` : ''} (${finalStatus})`,
+        };
+        break;
       }
 
-      outcomes.push({
-        taskId: item.task.id,
-        title: item.task.title,
-        rigor: item.task.rigor,
-        worktreePath: item.wtPath,
-        branch: item.branch,
-        status: 'completed',
-        relayExitCode: res.exitCode,
-        durationMs: res.durationMs,
-        gatePassed: gateReport?.passed ?? true,
-        reviewDecision,
-        finalTaskStatus: getTaskById(db, item.task.id)?.status ?? submitted.status,
-        detail: `Completed and passed gate (${getTaskById(db, item.task.id)?.status ?? submitted.status})`,
-      });
+      if (finalOutcome) {
+        outcomes.push(finalOutcome);
+      }
     }
 
     let mergeReport: MergeQueueReport | undefined;

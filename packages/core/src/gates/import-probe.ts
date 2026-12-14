@@ -5,13 +5,15 @@ import {
   buildRepoResolveContext,
   normalizeRelPath,
   resolveModuleSpecifier,
+  type RepoResolveContext,
 } from '../util/index.js';
 
 export interface ImportIssue {
   file: string;
   line: number;
   specifier: string;
-  kind: 'missing-relative' | 'undeclared-package';
+  kind: 'missing-relative' | 'undeclared-package' | 'missing-symbol';
+  symbol?: string;
   message: string;
 }
 
@@ -148,38 +150,202 @@ function lineNumberAt(text: string, index: number): number {
   return line;
 }
 
-function extractJsTsSpecifiers(content: string): Array<{ specifier: string; line: number }> {
+interface ExtractedJsSpecifier {
+  specifier: string;
+  line: number;
+  namedSymbols: string[];
+  kind: 'import' | 'reexport' | 'call';
+}
+
+function parseNamedImportedSymbols(clause: string): string[] {
+  const braceMatch = clause.match(/\{([\s\S]*?)\}/);
+  if (!braceMatch?.[1]) return [];
+  const syms: string[] = [];
+  for (const part of braceMatch[1].split(',')) {
+    const cleaned = part.replace(/\btype\s+/g, '').trim();
+    if (!cleaned) continue;
+    // `foo as bar` -> original exported symbol in target module is `foo`
+    const orig = cleaned.split(/\s+as\s+/i)[0]?.trim();
+    if (orig && /^[A-Za-z0-9_$]+$/.test(orig) && orig !== 'default') {
+      syms.push(orig);
+    }
+  }
+  return [...new Set(syms)];
+}
+
+function parseNamedExportedSymbols(braceInner: string): string[] {
+  const syms: string[] = [];
+  for (const part of braceInner.split(',')) {
+    const cleaned = part.replace(/\btype\s+/g, '').trim();
+    if (!cleaned) continue;
+    // `foo as bar` -> exported name is `bar`; `foo` -> `foo`
+    const pieces = cleaned.split(/\s+as\s+/i);
+    const exported = (pieces[1] ?? pieces[0])?.trim();
+    if (exported && /^[A-Za-z0-9_$]+$/.test(exported)) {
+      syms.push(exported);
+    }
+  }
+  return syms;
+}
+
+interface EffectiveExports {
+  symbols: Set<string>;
+  /** True when target uses dynamic CJS exports, external `export *`, or non-JS/TS assets (skip symbol checks). */
+  open: boolean;
+}
+
+function collectEffectiveExports(
+  ctx: RepoResolveContext,
+  targetRelPath: string,
+  cache: Map<string, EffectiveExports>,
+  visiting: Set<string> = new Set(),
+  depth = 0,
+): EffectiveExports {
+  const norm = normalizeRelPath(targetRelPath);
+  const cached = cache.get(norm);
+  if (cached) return cached;
+
+  const ext = path.extname(norm).toLowerCase();
+  if (!JS_TS_EXTS.has(ext) || norm.endsWith('.d.ts') || depth > 4 || visiting.has(norm)) {
+    return { symbols: new Set(), open: true };
+  }
+
+  const abs = path.resolve(ctx.repoRootAbs, norm);
+  if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+    return { symbols: new Set(), open: true };
+  }
+
+  visiting.add(norm);
+  const symbols = new Set<string>();
+  let open = false;
+
+  try {
+    const raw = fs.readFileSync(abs, 'utf8');
+    const cleaned = stripJsCommentsPreserveLines(raw);
+
+    // Dynamic CommonJS or ambient module exports -> open (zero false positives)
+    if (/\bmodule\.exports\b|\bexports\.[A-Za-z0-9_$]+\s*=|\bexport\s*=/.test(cleaned)) {
+      open = true;
+    }
+
+    // 1. Direct declarations: export [default] [declare] [async|abstract] function/class/interface/type/enum/const/let/var/namespace
+    const declRe =
+      /(?:^|[\n;])\s*export\s+(?:default\s+)?(?:declare\s+)?(?:(?:async\s+)?function\b|(?:abstract\s+)?class\b|interface\b|type\b|(?:const\s+)?enum\b|(?:const|let|var)\b|namespace\b)\s+([A-Za-z0-9_$]+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = declRe.exec(cleaned)) !== null) {
+      if (m[1]) symbols.add(m[1]);
+    }
+
+    // 2. Destructured exports: export const { a, b: c } = ...
+    const destructRe = /(?:^|[\n;])\s*export\s+(?:const|let|var)\s*\{([^}]+)\}\s*=/g;
+    while ((m = destructRe.exec(cleaned)) !== null) {
+      for (const part of (m[1] ?? '').split(',')) {
+        const seg = part.split('=')[0]?.trim() ?? '';
+        const colon = seg.split(':');
+        const name = (colon[1] ?? colon[0])?.trim();
+        if (name && /^[A-Za-z0-9_$]+$/.test(name)) symbols.add(name);
+      }
+    }
+
+    // 3. export default
+    if (/(?:^|[\n;])\s*export\s+default\b/.test(cleaned)) {
+      symbols.add('default');
+    }
+
+    // 4. Local or re-exported named lists: export [type] { a, b as c } [from '...']
+    const namedListRe = /(?:^|[\n;])\s*export\s+(?:type\s+)?\{([\s\S]*?)\}/g;
+    while ((m = namedListRe.exec(cleaned)) !== null) {
+      for (const s of parseNamedExportedSymbols(m[1] ?? '')) {
+        symbols.add(s);
+      }
+    }
+
+    // 5. Namespace re-export: export * as ns from '...'
+    const nsReexportRe =
+      /(?:^|[\n;])\s*export\s+(?:type\s+)?\*\s+as\s+([A-Za-z0-9_$]+)\s+from\s+['"]([^'"\n]+)['"]/g;
+    while ((m = nsReexportRe.exec(cleaned)) !== null) {
+      if (m[1]) symbols.add(m[1]);
+    }
+
+    // 6. Wildcard barrel re-export: export * from '...'
+    const starRe = /(?:^|[\n;])\s*export\s+(?:type\s+)?\*\s+from\s+['"]([^'"\n]+)['"]/g;
+    while ((m = starRe.exec(cleaned)) !== null) {
+      const spec = m[1];
+      if (!spec) continue;
+      const subRes = resolveModuleSpecifier(ctx, norm, spec, 'ts');
+      if (subRes.resolvedRelPath) {
+        const subExp = collectEffectiveExports(
+          ctx,
+          subRes.resolvedRelPath,
+          cache,
+          visiting,
+          depth + 1,
+        );
+        for (const s of subExp.symbols) symbols.add(s);
+        if (subExp.open) open = true;
+      } else {
+        // External wildcard re-export (e.g. `export * from 'zod'`) -> open
+        open = true;
+      }
+    }
+  } catch {
+    open = true;
+  } finally {
+    visiting.delete(norm);
+  }
+
+  const result: EffectiveExports = { symbols, open };
+  cache.set(norm, result);
+  return result;
+}
+
+function extractJsTsSpecifiers(content: string): ExtractedJsSpecifier[] {
   const cleaned = stripJsCommentsPreserveLines(content);
-  const found: Array<{ specifier: string; line: number }> = [];
+  const found: ExtractedJsSpecifier[] = [];
   const seen = new Set<string>();
 
-  const push = (specifier: string, matchIdx: number) => {
+  const push = (
+    specifier: string,
+    matchIdx: number,
+    namedSymbols: string[],
+    kind: ExtractedJsSpecifier['kind'],
+  ) => {
     const line = lineNumberAt(cleaned, matchIdx);
-    const key = `${line}:${specifier}`;
+    const key = `${line}:${kind}:${specifier}:${namedSymbols.join(',')}`;
     if (!seen.has(key)) {
       seen.add(key);
-      found.push({ specifier, line });
+      found.push({ specifier, line, namedSymbols, kind });
     }
   };
 
   // Full multiline `import ... from '...'` and `export ... from '...'`
   const fromRe =
-    /(?:^|[\n;])\s*(?:import|export)\s+(?:type\s+)?[\s\S]*?\s+from\s+['"]([^'"\n]+)['"]/g;
+    /(?:^|[\n;])\s*(import|export)\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"\n]+)['"]/g;
   let m: RegExpExecArray | null;
   while ((m = fromRe.exec(cleaned)) !== null) {
-    if (m[1]) push(m[1], m.index + m[0].lastIndexOf(m[1]));
+    const kw = m[1] === 'export' ? 'reexport' : 'import';
+    const clause = m[2] ?? '';
+    const spec = m[3];
+    if (spec) {
+      push(
+        spec,
+        m.index + m[0].lastIndexOf(spec),
+        kw === 'import' ? parseNamedImportedSymbols(clause) : [],
+        kw,
+      );
+    }
   }
 
   // Side-effect `import '...'`
   const sideEffectRe = /(?:^|[\n;])\s*import\s+['"]([^'"\n]+)['"]/g;
   while ((m = sideEffectRe.exec(cleaned)) !== null) {
-    if (m[1]) push(m[1], m.index + m[0].lastIndexOf(m[1]));
+    if (m[1]) push(m[1], m.index + m[0].lastIndexOf(m[1]), [], 'import');
   }
 
   // CommonJS `require('...')` and dynamic `import('...')`
   const callRe = /\b(?:require|import)\s*\(\s*['"]([^'"\n]+)['"]\s*\)/g;
   while ((m = callRe.exec(cleaned)) !== null) {
-    if (m[1]) push(m[1], m.index + m[0].lastIndexOf(m[1]));
+    if (m[1]) push(m[1], m.index + m[0].lastIndexOf(m[1]), [], 'call');
   }
 
   return found.sort((a, b) => a.line - b.line);
@@ -269,8 +435,27 @@ export function probeFileImports(
 
   const issues: ImportIssue[] = [];
   const extracted = extractJsTsSpecifiers(content);
+  const exportCache = new Map<string, EffectiveExports>();
 
-  for (const { specifier: spec, line } of extracted) {
+  const checkNamedSymbols = (spec: string, line: number, targetRel: string, syms: string[]) => {
+    if (syms.length === 0) return;
+    const eff = collectEffectiveExports(ctx, targetRel, exportCache);
+    if (eff.open) return;
+    for (const sym of syms) {
+      if (!eff.symbols.has(sym)) {
+        issues.push({
+          file: norm,
+          line,
+          specifier: spec,
+          kind: 'missing-symbol',
+          symbol: sym,
+          message: `${norm}:${line} imports symbol '${sym}' from '${spec}' (${targetRel}), which is not exported (inspect via 'lt slice ${targetRel}')`,
+        });
+      }
+    }
+  };
+
+  for (const { specifier: spec, line, namedSymbols } of extracted) {
     const res = resolveModuleSpecifier(ctx, norm, spec, 'ts');
 
     if (res.kind === 'relative') {
@@ -282,6 +467,8 @@ export function probeFileImports(
           kind: 'missing-relative',
           message: `${norm}:${line} imports '${spec}', which does not exist on disk`,
         });
+      } else {
+        checkNamedSymbols(spec, line, res.resolvedRelPath, namedSymbols);
       }
       continue;
     }
@@ -295,11 +482,16 @@ export function probeFileImports(
           kind: 'missing-relative',
           message: `${norm}:${line} imports tsconfig alias '${spec}', which does not resolve to an existing file`,
         });
+      } else {
+        checkNamedSymbols(spec, line, res.resolvedRelPath, namedSymbols);
       }
       continue;
     }
 
     if (res.kind === 'workspace') {
+      if (res.resolvedRelPath) {
+        checkNamedSymbols(spec, line, res.resolvedRelPath, namedSymbols);
+      }
       continue;
     }
 

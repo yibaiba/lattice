@@ -76,7 +76,7 @@ Follow this disciplined loop for any feature, refactor, or bugfix (use \`lt next
    - If the same error occurs twice, STOP blind edits: check \`lt mem search <query>\` for vaccines, inspect real symbols via \`lt slice\`, or inspect/restore via \`lt diff\` / \`lt fork <ckpt>\` / \`lt rollback <ckpt> --apply\`. Record the root cause with \`lt mem lesson "<rule>" --trigger "..." --fix "..."\` once fixed.
 4. **Gate, Parallel Waves & Finish**
    - Run \`lt gate <id>\` (or \`lt gate <id> --mutate\` for diff mutation proofing) until green on current \`HEAD\`, then \`lt submit <id>\` (or \`--direct-push\` for cross-machine audit).
-   - **Multi-task Parallel Waves**: inspect conflict-free waves via \`lt wave plan\`, dispatch parallel isolated worktrees via \`lt wave run --target <client> --auto-merge\`, drain finished branches safely via \`lt merge-queue\`, and gracefully return stalled work via \`lt task release <id>\` / \`lt task reap\`.
+   - **Multi-task Parallel Waves**: inspect conflict-free waves via \`lt wave plan\`, dispatch parallel isolated worktrees with self-healing repair loops via \`lt wave run --target <client> --max-repair-rounds 2 --auto-merge\`, drain finished branches via \`lt merge-queue [--resolve-with <client>]\`, prune old checkpoints via \`lt ckpt prune\`, and gracefully return stalled work via \`lt task release <id>\` / \`lt task reap\`.
    - Save a clean session breakpoint via \`lt finish --summary "..." --next "..."\` and fold delta specs into \`.lattice/specs/\` via \`lt archive <id>\` once done/merged.
 `;
 
@@ -90,7 +90,7 @@ description: Independently review and verify Lattice tasks with strict RBAC sepa
 Use this skill when acting as **reviewer** or **verifier** (distinct from the implementer):
 
 1. **Inspect Handoff & Intent Brief**
-   - Run \`lt handoff <taskId>\` and \`lt explain <taskId>\` to inspect commit range, touched files, upstream decisions, gate status, and any \`// lattice-allow\` escapes.
+   - Run \`lt handoff <taskId>\` and \`lt explain <taskId>\` (or \`--trailers\` for Git commit audit trailers) to inspect commit range, touched files, upstream decisions, gate status, and any \`// lattice-allow\` escapes.
    - Read only targeted slices via \`lt slice <file#symbol>\` rather than loading entire directories.
    - Verify the latest deterministic gate passed for the exact \`HEAD\` commit SHA.
 2. **Review Role (\`role="reviewer"\`)**
@@ -154,7 +154,7 @@ Follow this disciplined loop for any feature, refactor, or bugfix:
    - If the same error occurs twice, STOP blind edits: check \`memory(action="search")\` for vaccines, inspect real symbols with \`ground(action="slice")\`, or inspect/restore via \`checkpoint(action="diff"|"rollback")\`. Record the root cause with \`memory(action="save_lesson")\` once fixed.
 4. **Gate & Finish**
    - Run \`gate(action="run")\` until green on current \`HEAD\`, then \`task(action="submit")\` (or \`directPush: true\` for cross-machine audit).
-   - **Multi-task Parallel Waves**: inspect conflict-free waves via \`lt wave plan\` (or \`task(action="waves")\`), dispatch parallel isolated worktrees via \`lt wave run --target <client> --auto-merge\`, drain finished branches safely via \`lt merge-queue\`, and gracefully return stalled work via \`lt task release <id>\` / \`lt task reap\`.
+   - **Multi-task Parallel Waves**: inspect conflict-free waves via \`lt wave plan\` (or \`task(action="waves")\`), dispatch parallel isolated worktrees with repair loops via \`lt wave run --target <client> --max-repair-rounds 2 --auto-merge\`, drain finished branches safely via \`lt merge-queue [--resolve-with <client>]\`, and gracefully return stalled work via \`lt task release <id>\` / \`lt task reap\`.
    - Call \`handoff(action="finish")\` to save a clean session breakpoint and \`task(action="archive")\` once done/merged to fold delta specs into \`.lattice/specs/\`.
 `;
 

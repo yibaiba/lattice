@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   buildRepoResolveContext,
+  matchGlobList,
   normalizeRelPath,
   nowIso,
   resolveModuleSpecifier,
@@ -224,7 +225,7 @@ export function extractSymbolsFromSource(
         });
         continue;
       }
-      const constM = line.match(/^\s*export\s+(?:const|let)\s+([A-Za-z0-9_$]+)/);
+      const constM = line.match(/^\s*export\s+(?:declare\s+)?(?:const|let|var)\s+([A-Za-z0-9_$]+)/);
       if (constM?.[1]) {
         exports.push({
           name: constM[1],
@@ -232,6 +233,33 @@ export function extractSymbolsFromSource(
           line: lineNo,
           signature: line.trim().slice(0, 120),
         });
+        continue;
+      }
+      if (/^\s*export\s+default\b/.test(line)) {
+        exports.push({
+          name: 'default',
+          kind: 'const',
+          line: lineNo,
+          signature: line.trim().slice(0, 120),
+        });
+        continue;
+      }
+      const namedExportM = line.match(/^\s*export\s+(?:type\s+)?\{([^}]+)\}\s*;?\s*$/);
+      if (namedExportM?.[1] && !/\bfrom\s+['"]/.test(line)) {
+        for (const part of namedExportM[1].split(',')) {
+          const cleaned = part.replace(/\btype\s+/g, '').trim();
+          if (!cleaned) continue;
+          const pieces = cleaned.split(/\s+as\s+/i);
+          const exportedName = (pieces[1] ?? pieces[0])?.trim();
+          if (exportedName && /^[A-Za-z0-9_$]+$/.test(exportedName)) {
+            exports.push({
+              name: exportedName,
+              kind: 'const',
+              line: lineNo,
+              signature: line.trim().slice(0, 120),
+            });
+          }
+        }
         continue;
       }
     } else if (lang === 'py') {
@@ -469,20 +497,113 @@ export interface RepoMapEntry {
   relPath: string;
   exports: ExtractedSymbol[];
   inDegree: number;
+  pageRankScore?: number;
 }
 
 /**
- * Produces a compact (<500 token default) ranked Repo Map ordered by import centrality
- * or FTS5 symbol query, dramatically reducing blind grepping and API hallucinations.
+ * Lightweight zero-dependency Personalized PageRank over SQLite `repo_edges`.
+ * When `seedFiles` are supplied (e.g. active task `allowGlobs` / `context` refs / dirty files),
+ * boosts both direct dependencies and downstream callers of the task neighborhood.
+ */
+function computeRepoPageRank(
+  fileList: string[],
+  edges: Array<{ from_file: string; to_file: string }>,
+  seedFiles: string[] = [],
+  iterations = 12,
+  damping = 0.85,
+): Map<string, number> {
+  const n = fileList.length;
+  if (n === 0) return new Map();
+
+  const fileSet = new Set(fileList);
+  const validSeeds = [
+    ...new Set(seedFiles.map((s) => normalizeRelPath(s)).filter((s) => fileSet.has(s))),
+  ];
+  const hasSeeds = validSeeds.length > 0;
+
+  // Build weighted adjacency list (bidirectional when seeded so callers & callees both rank high)
+  const outAdj = new Map<string, Array<{ to: string; w: number }>>();
+  const outWeightSum = new Map<string, number>();
+  const addEdge = (u: string, v: string, w: number) => {
+    if (!fileSet.has(u) || !fileSet.has(v) || u === v) return;
+    let list = outAdj.get(u);
+    if (!list) {
+      list = [];
+      outAdj.set(u, list);
+    }
+    list.push({ to: v, w });
+    outWeightSum.set(u, (outWeightSum.get(u) ?? 0) + w);
+  };
+
+  for (const e of edges) {
+    addEdge(e.from_file, e.to_file, 1.0);
+    if (hasSeeds) {
+      addEdge(e.to_file, e.from_file, 0.6);
+    }
+  }
+
+  const seedSet = new Set(validSeeds);
+  const personal = new Map<string, number>();
+  for (const f of fileList) {
+    if (hasSeeds) {
+      const baseUniform = 0.2 / n;
+      const seedMass = seedSet.has(f) ? 0.8 / validSeeds.length : 0;
+      personal.set(f, baseUniform + seedMass);
+    } else {
+      personal.set(f, 1 / n);
+    }
+  }
+
+  let ranks = new Map<string, number>(personal);
+  for (let iter = 0; iter < iterations; iter++) {
+    const next = new Map<string, number>();
+    let danglingMass = 0;
+    for (const f of fileList) {
+      next.set(f, (1 - damping) * (personal.get(f) ?? 0));
+      if (!outAdj.has(f)) {
+        danglingMass += ranks.get(f) ?? 0;
+      }
+    }
+
+    // Redistribute dangling node rank according to personalization vector
+    if (danglingMass > 0) {
+      for (const f of fileList) {
+        next.set(f, (next.get(f) ?? 0) + damping * danglingMass * (personal.get(f) ?? 0));
+      }
+    }
+
+    for (const [u, neighbors] of outAdj.entries()) {
+      const rankU = ranks.get(u) ?? 0;
+      const sumW = outWeightSum.get(u) ?? 1;
+      for (const { to, w } of neighbors) {
+        next.set(to, (next.get(to) ?? 0) + damping * rankU * (w / sumW));
+      }
+    }
+    ranks = next;
+  }
+
+  return ranks;
+}
+
+/**
+ * Produces a compact (<500 token default) ranked Repo Map ordered by Personalized PageRank
+ * over resolved `repo_edges` (tsconfig aliases + monorepo workspaces) or FTS5 symbol query.
  */
 export function queryRepoMap(
   db: DatabaseSync,
   repoRoot: string,
-  opts: { query?: string; pathPrefix?: string; maxBytes?: number; refresh?: boolean } = {},
+  opts: {
+    query?: string;
+    pathPrefix?: string;
+    seedFiles?: string[];
+    maxBytes?: number;
+    refresh?: boolean;
+  } = {},
 ): { text: string; entries: RepoMapEntry[]; totalFiles: number } {
   if (opts.refresh !== false) {
     refreshRepoMap(db, repoRoot);
   }
+  ensureRepoEdgesPopulated(db, repoRoot);
 
   const allFiles = db
     .prepare('SELECT rel_path, imports_json, exports_json FROM repo_files')
@@ -492,24 +613,22 @@ export function queryRepoMap(
     exports_json: string;
   }>;
 
-  // Compute lightweight import in-degree centrality
+  const edges = db.prepare('SELECT from_file, to_file FROM repo_edges').all() as Array<{
+    from_file: string;
+    to_file: string;
+  }>;
+
+  // Accurate in-degree centrality from resolved repo_edges
   const inDegree = new Map<string, number>();
-  for (const f of allFiles) {
-    const imps = JSON.parse(f.imports_json) as string[];
-    const dir = path.posix.dirname(f.rel_path);
-    for (const imp of imps) {
-      if (!imp.startsWith('.')) continue;
-      const joined = normalizeRelPath(path.posix.join(dir, imp)).replace(/\.(js|mjs|cjs)$/, '');
-      for (const candidate of [
-        `${joined}.ts`,
-        `${joined}.tsx`,
-        `${joined}.js`,
-        `${joined}/index.ts`,
-      ]) {
-        inDegree.set(candidate, (inDegree.get(candidate) ?? 0) + 1);
-      }
-    }
+  for (const e of edges) {
+    inDegree.set(e.to_file, (inDegree.get(e.to_file) ?? 0) + 1);
   }
+
+  const pageRank = computeRepoPageRank(
+    allFiles.map((f) => f.rel_path),
+    edges,
+    opts.seedFiles ?? [],
+  );
 
   let candidates = allFiles;
   if (opts.pathPrefix) {
@@ -549,8 +668,11 @@ export function queryRepoMap(
       relPath: f.rel_path,
       exports: JSON.parse(f.exports_json) as ExtractedSymbol[],
       inDegree: inDegree.get(f.rel_path) ?? 0,
+      pageRankScore: Math.round((pageRank.get(f.rel_path) ?? 0) * 100000) / 100000,
     }))
     .sort((a, b) => {
+      const prDiff = (b.pageRankScore ?? 0) - (a.pageRankScore ?? 0);
+      if (Math.abs(prDiff) > 1e-6) return prDiff;
       if (b.inDegree !== a.inDegree) return b.inDegree - a.inDegree;
       if (b.exports.length !== a.exports.length) return b.exports.length - a.exports.length;
       return a.relPath.localeCompare(b.relPath);
@@ -579,4 +701,36 @@ export function queryRepoMap(
     entries: included,
     totalFiles: allFiles.length,
   };
+}
+
+/**
+ * Collects Personalized PageRank seed files from an active task's allow globs,
+ * context refs (`file#symbol` / `file:line`), and uncommitted dirty code files.
+ */
+export function collectRepoMapSeedFiles(
+  db: DatabaseSync,
+  opts: {
+    allowGlobs?: string[];
+    contextRefs?: string[];
+    dirtyFiles?: string[];
+  } = {},
+): string[] {
+  const seeds = new Set<string>();
+  for (const ref of opts.contextRefs ?? []) {
+    const filePart = ref.split('#')[0]?.split(':')[0]?.trim();
+    if (filePart) seeds.add(normalizeRelPath(filePart));
+  }
+  for (const f of opts.dirtyFiles ?? []) {
+    if (!f.startsWith('.lattice/')) seeds.add(normalizeRelPath(f));
+  }
+  if (opts.allowGlobs && opts.allowGlobs.length > 0) {
+    const rows = db.prepare('SELECT rel_path FROM repo_files').all() as Array<{ rel_path: string }>;
+    for (const r of rows) {
+      if (matchGlobList(r.rel_path, opts.allowGlobs)) {
+        seeds.add(r.rel_path);
+        if (seeds.size >= 40) break;
+      }
+    }
+  }
+  return [...seeds];
 }

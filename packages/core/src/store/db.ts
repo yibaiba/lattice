@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const DDL = `
 PRAGMA journal_mode = WAL;
@@ -268,6 +268,33 @@ CREATE TABLE IF NOT EXISTS runtime_counters (
   value_int INTEGER NOT NULL DEFAULT 0,
   value_text TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS usage_telemetry (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT,
+  actor TEXT NOT NULL,
+  target TEXT NOT NULL,
+  model_family TEXT NOT NULL DEFAULT 'other',
+  phase TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_task ON usage_telemetry(task_id);
+CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_telemetry(model_family);
+
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+  source TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  dims INTEGER NOT NULL,
+  vector BLOB NOT NULL,
+  content_sha TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (source, item_id)
 );
 `;
 

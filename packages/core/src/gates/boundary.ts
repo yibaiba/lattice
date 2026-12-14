@@ -154,6 +154,67 @@ export function scanAddedLinesForSecrets(added: AddedDiffLine[]): GateIssue[] {
   return issues;
 }
 
+const REDACT_TOKEN_PATTERNS: Array<{ re: RegExp; replacement: string }> = [
+  {
+    re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/g,
+    replacement: '[REDACTED:private-key]',
+  },
+  {
+    re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/g,
+    replacement: '[REDACTED:private-key]',
+  },
+  {
+    re: /\b(?:sk-ant-[A-Za-z0-9_-]{24,}|sk-[A-Za-z0-9_-]{24,}|ghp_[A-Za-z0-9]{30,}|gho_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{35})\b/g,
+    replacement: '[REDACTED:api-token]',
+  },
+  {
+    re: /\b(Bearer\s+)(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|[A-Za-z0-9._~+/=-]{24,})\b/gi,
+    replacement: '$1[REDACTED:bearer-token]',
+  },
+  {
+    re: /\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s'"]+:)(?!\$\{|<\w+>|password|changeme|placeholder)[^\s'"@]{6,}(@)/gi,
+    replacement: '$1[REDACTED:db-password]$2',
+  },
+];
+
+const REDACT_ASSIGN_RE =
+  /(\b(?:api[_-]?key|auth[_-]?token|access[_-]?token|secret[_-]?key|client[_-]?secret|webhook[_-]?secret|private[_-]?key|jwt[_-]?secret|signing[_-]?secret|password|passwd)\b\s*[:=]\s*['"]?)([A-Za-z0-9+/=._-]{24,160})(['"]?)/gi;
+
+/**
+ * Redacts high-confidence secrets and high-entropy credential assignments from logs & telemetry
+ * while preserving exact newline structure so FTS5 line numbers stay intact.
+ */
+export function redactSecrets(text: string): { redacted: string; redactedCount: number } {
+  if (!text) return { redacted: text, redactedCount: 0 };
+  let out = text;
+  let count = 0;
+
+  for (const pat of REDACT_TOKEN_PATTERNS) {
+    out = out.replace(pat.re, (...args) => {
+      count += 1;
+      const match = String(args[0] ?? '');
+      // Preserve newline count inside multiline PEM blocks
+      const newlineCount = (match.match(/\n/g) ?? []).length;
+      const base =
+        pat.replacement.includes('$1') || pat.replacement.includes('$2')
+          ? pat.replacement
+              .replace(/\$1/g, String(args[1] ?? ''))
+              .replace(/\$2/g, String(args[2] ?? ''))
+          : pat.replacement;
+      return newlineCount > 0 ? base + '\n'.repeat(newlineCount) : base;
+    });
+  }
+
+  out = out.replace(REDACT_ASSIGN_RE, (full, prefix: string, val: string, suffix: string) => {
+    if (SAFE_PLACEHOLDER_RE.test(val)) return full;
+    if (!hasMixedCharClasses(val) || shannonEntropy(val) < 3.8) return full;
+    count += 1;
+    return `${prefix}[REDACTED:secret]${suffix}`;
+  });
+
+  return { redacted: out, redactedCount: count };
+}
+
 export function checkSpecTamper(paths: RepoPaths, task: TaskRecord | null): GateIssue[] {
   if (!task || !task.specPath || !task.specHash) return [];
   const absSpec = path.resolve(paths.worktreeRoot, task.specPath);

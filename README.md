@@ -15,7 +15,7 @@ Most legacy AI coding harnesses (like Trellis) suffer from template sprawl, hund
 | **Git Footprint**                  | Dozens of prompts, commands, `index.md` merge conflicts | **3 tracked concepts**: `.lattice/{lattice.yaml, specs/, stream.jsonl}` (`merge=union`, zero conflicts)          |
 | **Runtime & Storage**              | Python / native SQLite compilation issues               | **Pure TypeScript (Node ≥ 22.13)** + built-in `node:sqlite` WAL & FTS5                                           |
 | **Tool & Skill Surface**           | 10+ slash commands & bloated tool schemas               | **Zero-MCP progressive default (~180 always-on tokens: Hooks + 3 Skills + CLI)**; opt-in `--with-mcp` (11 tools) |
-| **Anti-Laziness & Anti-Fake-Test** | Prompt reminders easily ignored by LLMs                 | **Deterministic Pre/Post Hooks + Isolated Diff Mutation Probe** (`lt gate --mutate`)                             |
+| **Anti-Laziness & Anti-Fake-Test** | Prompt reminders easily ignored by LLMs                 | **Deterministic Pre/Post Hooks + Symbol-Level Import Probe + Worktree Diff Mutation Probe** (`lt gate --mutate`) |
 | **Multi-Client Sync**              | Siloed per IDE / CLI                                    | **7 native clients sharing one memory & task stream**                                                            |
 | **Hook Latency**                   | Multi-second scripts                                    | **Single-file esbuild fast-path** (`~13ms` engine, `~25ms` JS overhead)                                          |
 
@@ -135,15 +135,15 @@ lt ui
 ## Core Command Reference
 
 - **OpenSpec Authoring**: `lt spec init|list|show|sync|validate|ready|blast|stale`
-- **Task & DAG Orchestration**: `lt task create|list|ready|show|claim|release|reap|step|transition`, `lt plan preview|apply <plan.yaml>`, `lt wave plan|run [--auto-merge]`, `lt merge-queue`
-- **Grounding & Impact**: `lt map [query]`, `lt slice <file#symbol|file#heading|file:line>`, `lt blast <file[#symbol]>`
-- **Deterministic Gates**: `lt ground <id>`, `lt gate [id] [--quick|--staged|--mutate]`
-- **Review & Cross-Model**: `lt explain [id]`, `lt submit <id> [--direct-push]`, `lt review`, `lt verify`, `lt relay <id> --to <client>`, `lt arena run|pick`, `lt archive <id>`
-- **FTS5 Log Sandbox**: `lt run <cmd...>`, `lt log search|read`
-- **Unified Memory & Brain (Hybrid FTS5 + CJK + Bilingual Aliases)**: `lt mem set|facts|search|timeline|get|export|recall|note|lesson|graduate|inoculate|compact|stale`
-- **Worktrees, Leases & Time-Travel**: `lt wt create|list|clean`, `lt lock acquire|renew|release|list`, `lt ckpt`, `lt diff`, `lt replay [id]`, `lt fork <ckpt> --reason "..."`, `lt rollback <ckpt> --apply`
+- **Task & DAG Orchestration**: `lt task create|list|ready|show|claim|release|reap|step|transition`, `lt plan preview|apply <plan.yaml>`, `lt wave plan|run [--max-repair-rounds 2] [--mutate] [--auto-merge]`, `lt merge-queue [--resolve-with <client>]`
+- **Grounding & Impact (Personalized PageRank)**: `lt map [query] [--no-seed]`, `lt slice <file#symbol|file#heading|file:line>`, `lt blast <file[#symbol]>`
+- **Deterministic Gates**: `lt ground <id>`, `lt gate [id] [--quick|--staged|--mutate]` (symbol-level import probe + detached-worktree mutation sandbox)
+- **Review & Cross-Model**: `lt explain [id] [--trailers]`, `lt submit <id> [--direct-push]`, `lt review`, `lt verify`, `lt relay <id> --to <client>`, `lt arena run [--concurrency <n>]|pick`, `lt archive <id>`
+- **FTS5 Log Sandbox (Auto-Redacted)**: `lt run <cmd...>`, `lt log search|read`
+- **Unified Memory & Brain (FTS5 + CJK + Aliases + Optional Pure-JS Vector RRF)**: `lt mem set|facts|search|timeline|get|export|recall|note|lesson|graduate|inoculate|compact [--llm]|stale`
+- **Worktrees, Leases & GC-Safe Time-Travel**: `lt wt create|list|clean`, `lt lock acquire|renew|release|list`, `lt ckpt [--list|prune]`, `lt diff`, `lt replay [id]`, `lt fork <ckpt> --reason "..."`, `lt rollback <ckpt> --apply`
 - **Team Rule Packs**: `lt pack list|apply <ts-esm-strict|nestjs-layered|python-pytest|custom.yaml>`
-- **Autopilot & Observability**: `lt next`, `lt status [--all]`, `lt stats [--all|--by-model]`, `lt doctor [--fix]`, `lt ui [--port 4173]`, `lt mcp`
+- **Autopilot, Cost ROI & War Room v2**: `lt next`, `lt status [--all]`, `lt stats [--all|--by-model]`, `lt doctor [--fix]`, `lt ui [--port 4173]` (live SSE, inline diff review & worker log stream), `lt mcp`
 
 ---
 

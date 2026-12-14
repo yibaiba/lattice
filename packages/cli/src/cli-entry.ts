@@ -20,6 +20,7 @@ import {
   checkStaleSpecs,
   claimTask,
   cleanManagedWorktree,
+  collectRepoMapSeedFiles,
   compactMemory,
   completeStep,
   computeBlastRadius,
@@ -40,10 +41,12 @@ import {
   getReadyTasks,
   getRepoStats,
   getRepoStatus,
+  getRoleContextRefs,
   getStateFactHistory,
   getTaskById,
   initLivingSpec,
   inoculateRepoFromBrain,
+  isWorkingTreeClean,
   listAllTasks,
   listCheckpoints,
   listLeases,
@@ -61,6 +64,7 @@ import {
   promoteChangeSpecToReady,
   promoteLessonToBrain,
   proposeRuleGraduations,
+  pruneCheckpoints,
   queryRepoMap,
   readLogLines,
   reapStaleClaims,
@@ -79,14 +83,15 @@ import {
   runDeterministicGate,
   runExecutionWave,
   runHookFast,
-  runMergeQueue,
-  runModelArena,
+  runLlmAutoDream,
+  runMergeQueueAsync,
+  runModelArenaAsync,
   runRepoDoctor,
   saveLesson,
   saveSessionMemory,
   saveStateFact,
   searchLogRun,
-  searchMemory,
+  searchMemoryHybrid,
   showSpec,
   sliceReference,
   submitTask,
@@ -673,10 +678,16 @@ export async function runMainCli(argv: string[]): Promise<void> {
   waveCmd
     .command('run')
     .description('Dispatch conflict-free ready tasks concurrently across isolated worktrees')
-    .option('--target <client>', 'Implementer CLI target: claude|codex|gemini|pi', 'claude')
+    .option(
+      '--target <client>',
+      'Implementer CLI target: claude|codex|gemini|pi|opencode',
+      'claude',
+    )
     .option('--review-target <client>', 'Optional cross-model reviewer for L2 tasks')
     .option('--concurrency <n>', 'Max concurrent worktrees per wave', '3')
     .option('--max-waves <n>', 'Max waves to advance automatically')
+    .option('--max-repair-rounds <n>', 'Max self-healing repair loops on gate/review failure', '2')
+    .option('--mutate', 'Include isolated diff mutation probe in worker gate', false)
     .option(
       '--auto-merge',
       'Drain passed tasks through serial merge-queue and unlock next wave',
@@ -695,6 +706,8 @@ export async function runMainCli(argv: string[]): Promise<void> {
           actor: identity.actor,
           concurrency: Number.parseInt(opts.concurrency as string, 10),
           maxWaves: opts.maxWaves ? Number.parseInt(opts.maxWaves as string, 10) : undefined,
+          maxRepairRounds: Number.parseInt(opts.maxRepairRounds as string, 10),
+          mutate: Boolean(opts.mutate),
           autoMerge: Boolean(opts.autoMerge),
           timeoutSec: Number.parseInt(opts.timeout as string, 10),
           commandOverride: opts.cmdOverride as string | undefined,
@@ -706,7 +719,8 @@ export async function runMainCli(argv: string[]): Promise<void> {
           ...res.wavesExecuted.flatMap((w) => [
             `  Wave ${w.waveNumber}: ${w.taskIds.join(', ')}`,
             ...w.outcomes.map(
-              (o) => `    [${o.status}] ${o.taskId} -> ${o.finalTaskStatus} (${o.detail})`,
+              (o) =>
+                `    [${o.status}] ${o.taskId} -> ${o.finalTaskStatus}${o.repairAttempts > 0 ? ` (repairs=${o.repairAttempts})` : ''}${o.costUsd > 0 ? ` ($${o.costUsd.toFixed(4)})` : ''} (${o.detail})`,
             ),
             ...(w.mergeReport
               ? [
@@ -729,17 +743,24 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--no-ff', 'Use --no-ff merge commit instead of fast-forward', false)
     .option('--skip-gate', 'Skip post-rebase integration gate (not recommended)', false)
     .option('--no-cleanup', 'Keep worktree and branch after merge')
+    .option(
+      '--resolve-with <client>',
+      'Optional AI client to resolve rebase conflicts inside isolated worktree before re-gating',
+    )
+    .option('--resolve-cmd <cmd>', 'Custom shell command override for conflict resolver')
     .option('--dry-run', 'Preview merge queue order without modifying git', false)
-    .action((opts) => {
+    .action(async (opts) => {
       const { paths, config, identity, db } = openCtx(globalCwd());
       try {
-        const rep = runMergeQueue(db, paths, config, {
+        const rep = await runMergeQueueAsync(db, paths, config, {
           taskIds: opts.task as string[] | undefined,
           targetBranch: opts.targetBranch as string | undefined,
           actor: identity.actor,
           noFastForward: Boolean(opts.noFf),
           skipGate: Boolean(opts.skipGate),
           cleanup: opts.cleanup !== false,
+          resolveWith: opts.resolveWith as RelayTarget | undefined,
+          resolveCommandOverride: opts.resolveCmd as string | undefined,
           dryRun: Boolean(opts.dryRun),
         });
         printOut(
@@ -1229,10 +1250,10 @@ export async function runMainCli(argv: string[]): Promise<void> {
   memCmd
     .command('search <query>')
     .option('--limit <n>', 'Max hits', '10')
-    .action((query: string, opts) => {
+    .action(async (query: string, opts) => {
       const { paths, config, db } = openCtx(globalCwd());
       try {
-        const hits = searchMemory(
+        const hits = await searchMemoryHybrid(
           db,
           paths,
           query,
@@ -1520,10 +1541,24 @@ export async function runMainCli(argv: string[]): Promise<void> {
 
   memCmd
     .command('compact')
-    .description('Zero-token AutoDream memory consolidation')
-    .action(() => {
-      const { paths, config, db } = openCtx(globalCwd());
+    .description('Zero-token AutoDream memory consolidation (or opt-in --llm synthesis)')
+    .option('--llm', 'Run optional LLM-assisted AutoDream via memory.dreamCommand / --cmd', false)
+    .option('--cmd <shellCmd>', 'Override dreamCommand when using --llm')
+    .action((opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
       try {
+        if (opts.llm) {
+          const rep = runLlmAutoDream(db, paths, config, {
+            actor: identity.actor,
+            commandOverride: opts.cmd as string | undefined,
+          });
+          printOut(
+            rep,
+            globalJson(),
+            `LLM AutoDream: facts=${rep.factsUpserted}, lessons=${rep.lessonsSynthesized}, deprecatedSessions=${rep.sessionsDeprecated} | stream ${rep.compact.streamEventsBefore} -> ${rep.compact.streamEventsAfter}${rep.skippedReason ? ` (${rep.skippedReason})` : ''}`,
+          );
+          return;
+        }
         const rep = compactMemory(db, paths, config);
         printOut(
           rep,
@@ -1572,15 +1607,30 @@ export async function runMainCli(argv: string[]): Promise<void> {
   // --- map / slice / run / log ---
   program
     .command('map [query]')
-    .description('Query incremental symbol Repo Map (<500 tokens)')
+    .description('Query Personalized PageRank symbol Repo Map (<500 tokens)')
     .option('--prefix <path>', 'Filter by path prefix')
     .option('--max-bytes <n>', 'Output byte cap', '2000')
+    .option(
+      '--no-seed',
+      'Disable automatic Personalized PageRank seeding from active task/dirty files',
+    )
     .action((query: string | undefined, opts) => {
-      const { paths, db } = openCtx(globalCwd());
+      const { paths, identity, db } = openCtx(globalCwd());
       try {
+        let seedFiles: string[] = [];
+        if (opts.seed !== false) {
+          const task = resolveActiveTask(db, paths, identity.actor);
+          const dirty = paths.isGitRepo ? isWorkingTreeClean(paths.worktreeRoot).dirtyFiles : [];
+          seedFiles = collectRepoMapSeedFiles(db, {
+            allowGlobs: task?.allowGlobs,
+            contextRefs: task ? getRoleContextRefs(task.context, 'implement') : [],
+            dirtyFiles: dirty,
+          });
+        }
         const res = queryRepoMap(db, paths.worktreeRoot, {
           query,
           pathPrefix: opts.prefix as string | undefined,
+          seedFiles,
           maxBytes: Number.parseInt(opts.maxBytes as string, 10),
         });
         printOut(res, globalJson(), res.text || '(empty repo map)');
@@ -1824,11 +1874,36 @@ export async function runMainCli(argv: string[]): Promise<void> {
 
   program
     .command('ckpt [label]')
-    .description('Create or list invisible Git shadow checkpoints')
+    .description('Create, list, or prune GC-safe invisible Git shadow checkpoints')
     .option('--list', 'List checkpoints', false)
+    .option(
+      '--prune',
+      'Prune expired checkpoints and orphan refs/lattice/checkpoints/* refs',
+      false,
+    )
+    .option('--keep <n>', 'Keep at most N newest checkpoints when pruning', '30')
+    .option(
+      '--max-age-days <n>',
+      'Prune checkpoints older than N days (0 disables age cutoff)',
+      '30',
+    )
+    .option('--dry-run', 'Preview prune without deleting', false)
     .action((label: string | undefined, opts) => {
       const { paths, identity, db } = openCtx(globalCwd());
       try {
+        if (opts.prune || label === 'prune') {
+          const rep = pruneCheckpoints(db, paths, {
+            keepLast: Number.parseInt(opts.keep as string, 10),
+            maxAgeDays: Number.parseInt(opts.maxAgeDays as string, 10),
+            dryRun: Boolean(opts.dryRun),
+          });
+          printOut(
+            rep,
+            globalJson(),
+            `${rep.dryRun ? '[DRY RUN] ' : ''}Pruned ${rep.prunedIds.length} checkpoint(s) and ${rep.prunedOrphanRefs.length} orphan ref(s); remaining=${rep.remainingCount}.`,
+          );
+          return;
+        }
         if (opts.list) {
           const list = listCheckpoints(db);
           printOut(
@@ -1868,12 +1943,25 @@ export async function runMainCli(argv: string[]): Promise<void> {
   program
     .command('explain [taskId]')
     .description('Generate intent-level human review walkthrough / PR description')
-    .action((taskId?: string) => {
+    .option(
+      '--trailers',
+      'Print verifiable Git commit audit trailers (Lattice-Task/Gate/Spec)',
+      false,
+    )
+    .action((taskId: string | undefined, opts) => {
       const { paths, config, identity, db } = openCtx(globalCwd());
       try {
         const id = taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
         if (!id) throw new Error('No taskId specified and no active task found.');
         const brief = buildTaskExplainBrief(db, paths, config, id);
+        if (opts.trailers) {
+          printOut(
+            { taskId: brief.taskId, auditTrailers: brief.auditTrailers },
+            globalJson(),
+            brief.auditTrailers.join('\n'),
+          );
+          return;
+        }
         printOut(brief, globalJson(), brief.markdown.trimEnd());
       } finally {
         db.close();
@@ -1985,19 +2073,23 @@ export async function runMainCli(argv: string[]): Promise<void> {
   arenaCmd
     .command('run <taskId>')
     .requiredOption('--models <list>', 'Comma-separated targets, e.g. claude,codex')
+    .option('--concurrency <n>', 'Max concurrent candidate worktrees (defaults to all models)')
     .option('--mutate', 'Include diff mutation kill score in ranking', false)
     .option('--test-cmd <cmd>', 'Test command for mutation scoring')
     .option('--timeout <sec>', 'Per-model timeout seconds', '180')
-    .action((taskId: string, opts) => {
+    .action(async (taskId: string, opts) => {
       const { paths, config, db } = openCtx(globalCwd());
       try {
         const models = String(opts.models)
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean) as RelayTarget[];
-        const res = runModelArena(db, paths, config, {
+        const res = await runModelArenaAsync(db, paths, config, {
           taskId,
           candidates: models.map((m) => ({ name: m, target: m })),
+          concurrency: opts.concurrency
+            ? Number.parseInt(opts.concurrency as string, 10)
+            : undefined,
           mutate: Boolean(opts.mutate),
           testCommand: opts.testCmd as string | undefined,
           timeoutSec: Number.parseInt(opts.timeout as string, 10),
@@ -2009,7 +2101,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
             res.candidates
               .map(
                 (c, i) =>
-                  `  #${i + 1} ${c.name} | score=${c.score} gate=${c.gatePassed ? 'PASS' : 'FAIL'} kill=${c.killScore}% diff=${c.diffLines}L escapes=${c.escapeCount}`,
+                  `  #${i + 1} ${c.name} | score=${c.score} gate=${c.gatePassed ? 'PASS' : 'FAIL'} kill=${c.killScore}% diff=${c.diffLines}L escapes=${c.escapeCount} tok=${c.inputTokens + c.outputTokens} cost=$${c.costUsd.toFixed(4)}`,
               )
               .join('\n'),
         );
@@ -2122,7 +2214,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
               : rows
                   .map(
                     (r) =>
-                      `${r.modelFamily.padEnd(8)} hooks=${r.totalHookEvents} blocked=${r.blockedCount} halluc=${r.hallucinationCount} lazy=${r.antiLazinessCount} tasks=${r.tasksHandled} avgRejects=${r.avgRejectRounds}`,
+                      `${r.modelFamily.padEnd(8)} hooks=${r.totalHookEvents} blocked=${r.blockedCount} halluc=${r.hallucinationCount} lazy=${r.antiLazinessCount} tasks=${r.tasksHandled} avgRejects=${r.avgRejectRounds} tok=${r.inputTokens + r.outputTokens} cost=$${r.totalCostUsd.toFixed(4)}`,
                   )
                   .join('\n'),
           );

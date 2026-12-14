@@ -22,6 +22,7 @@ import {
   resolveActiveTask,
 } from './workflow/machine.js';
 import { listMergeableTasks } from './workflow/merge-queue.js';
+import { listOrphanCheckpointRefs, pruneCheckpoints } from './workspace/checkpoint.js';
 import { listLeases } from './workspace/lock.js';
 import { cleanManagedWorktree, listManagedWorktrees } from './workspace/worktree.js';
 
@@ -59,6 +60,19 @@ export interface ModelTelemetryEntry {
   bypassedCount: number;
   tasksHandled: number;
   avgRejectRounds: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalCostUsd: number;
+  avgCostPerTaskUsd: number;
+}
+
+export interface TaskCostSummary {
+  taskId: string;
+  runs: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalCostUsd: number;
+  totalDurationMs: number;
 }
 
 export interface DoctorCheck {
@@ -217,6 +231,10 @@ export function getModelTelemetryStats(db: DatabaseSync): ModelTelemetryEntry[] 
         bypassedCount: 0,
         tasksHandled: 0,
         avgRejectRounds: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalCostUsd: 0,
+        avgCostPerTaskUsd: 0,
       };
       map.set(mf, e);
     }
@@ -237,7 +255,84 @@ export function getModelTelemetryStats(db: DatabaseSync): ModelTelemetryEntry[] 
     e.avgRejectRounds = Math.round(Number(r.avg_rej ?? 0) * 100) / 100;
   }
 
-  return [...map.values()].sort((a, b) => b.totalHookEvents - a.totalHookEvents);
+  try {
+    const usageRows = db
+      .prepare(
+        `SELECT
+           model_family,
+           SUM(input_tokens) AS in_tok,
+           SUM(output_tokens) AS out_tok,
+           SUM(cost_usd) AS cost_usd,
+           COUNT(DISTINCT task_id) AS distinct_tasks
+         FROM usage_telemetry
+         GROUP BY model_family`,
+      )
+      .all() as Array<{
+      model_family: string;
+      in_tok: number | null;
+      out_tok: number | null;
+      cost_usd: number | null;
+      distinct_tasks: number | null;
+    }>;
+
+    for (const r of usageRows) {
+      const e = ensure(r.model_family || 'other');
+      e.inputTokens = Number(r.in_tok ?? 0);
+      e.outputTokens = Number(r.out_tok ?? 0);
+      e.totalCostUsd = Math.round(Number(r.cost_usd ?? 0) * 10000) / 10000;
+      const denom = Math.max(e.tasksHandled, Number(r.distinct_tasks ?? 0));
+      e.avgCostPerTaskUsd = denom > 0 ? Math.round((e.totalCostUsd / denom) * 10000) / 10000 : 0;
+    }
+  } catch {
+    // Back-compat if usage_telemetry not initialized
+  }
+
+  return [...map.values()].sort(
+    (a, b) => b.totalHookEvents - a.totalHookEvents || b.totalCostUsd - a.totalCostUsd,
+  );
+}
+
+export function getTaskCostSummary(db: DatabaseSync, taskId: string): TaskCostSummary {
+  try {
+    const row = db
+      .prepare(
+        `SELECT
+           COUNT(*) AS runs,
+           SUM(input_tokens) AS in_tok,
+           SUM(output_tokens) AS out_tok,
+           SUM(cost_usd) AS cost_usd,
+           SUM(duration_ms) AS dur_ms
+         FROM usage_telemetry
+         WHERE task_id = ?`,
+      )
+      .get(taskId) as
+      | {
+          runs: number;
+          in_tok: number | null;
+          out_tok: number | null;
+          cost_usd: number | null;
+          dur_ms: number | null;
+        }
+      | undefined;
+
+    return {
+      taskId,
+      runs: Number(row?.runs ?? 0),
+      inputTokens: Number(row?.in_tok ?? 0),
+      outputTokens: Number(row?.out_tok ?? 0),
+      totalCostUsd: Math.round(Number(row?.cost_usd ?? 0) * 10000) / 10000,
+      totalDurationMs: Number(row?.dur_ms ?? 0),
+    };
+  } catch {
+    return {
+      taskId,
+      runs: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalCostUsd: 0,
+      totalDurationMs: 0,
+    };
+  }
 }
 
 export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[] {
@@ -332,6 +427,17 @@ export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[]
         : `${staleClaims.length} expired task claim(s): ${staleClaims.map((s) => `${s.taskId}(${s.assignee ?? 'unknown'})`).join(', ')} (run lt task reap)`,
   });
 
+  // Check orphaned checkpoint Git refs
+  const orphanCkptRefs = listOrphanCheckpointRefs(db, paths);
+  checks.push({
+    name: 'checkpoint-refs',
+    ok: orphanCkptRefs.length === 0,
+    detail:
+      orphanCkptRefs.length === 0
+        ? 'All checkpoint GC refs aligned with SQLite'
+        : `${orphanCkptRefs.length} orphaned refs/lattice/checkpoints/* ref(s) (run lt ckpt prune or lt doctor --fix)`,
+  });
+
   return checks;
 }
 
@@ -389,6 +495,15 @@ export function repairRepoDoctor(
     repairs.push(
       `Reaped ${reaped.reaped.length} expired zombie claim(s): ${reaped.reaped.map((r) => r.taskId).join(', ')}`,
     );
+  }
+
+  // Prune orphaned checkpoint refs (keep existing DB checkpoints intact)
+  const orphanCkpts = listOrphanCheckpointRefs(db, paths);
+  if (orphanCkpts.length > 0) {
+    const pruned = pruneCheckpoints(db, paths, { keepLast: 10_000, maxAgeDays: 0 });
+    if (pruned.prunedOrphanRefs.length > 0) {
+      repairs.push(`Pruned ${pruned.prunedOrphanRefs.length} orphaned checkpoint Git ref(s)`);
+    }
   }
 
   const comp = compactMemory(db, paths, config);

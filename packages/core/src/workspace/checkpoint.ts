@@ -13,6 +13,49 @@ export interface CheckpointRecord {
   createdAt: string;
 }
 
+export interface PruneCheckpointsResult {
+  dryRun: boolean;
+  prunedIds: string[];
+  prunedOrphanRefs: string[];
+  remainingCount: number;
+}
+
+const CHECKPOINT_REF_PREFIX = 'refs/lattice/checkpoints/';
+
+function checkpointRefName(id: string): string {
+  return `${CHECKPOINT_REF_PREFIX}${id.replace(/[^a-zA-Z0-9._-]/g, '-')}`;
+}
+
+export function listCheckpointRefs(
+  repoRoot: string,
+): Array<{ id: string; ref: string; sha: string }> {
+  const res = runGit(repoRoot, [
+    'for-each-ref',
+    '--format=%(refname) %(objectname)',
+    CHECKPOINT_REF_PREFIX,
+  ]);
+  if (!res.ok || !res.stdout.trim()) return [];
+  const refs: Array<{ id: string; ref: string; sha: string }> = [];
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const [ref, sha] = trimmed.split(/\s+/);
+    if (!ref || !sha || !ref.startsWith(CHECKPOINT_REF_PREFIX)) continue;
+    refs.push({ id: ref.slice(CHECKPOINT_REF_PREFIX.length), ref, sha });
+  }
+  return refs;
+}
+
+export function listOrphanCheckpointRefs(db: DatabaseSync, paths: RepoPaths): string[] {
+  if (!paths.isGitRepo) return [];
+  const dbIds = new Set(
+    (db.prepare('SELECT id FROM checkpoints').all() as Array<{ id: string }>).map((r) => r.id),
+  );
+  return listCheckpointRefs(paths.worktreeRoot)
+    .filter((r) => !dbIds.has(r.id))
+    .map((r) => r.ref);
+}
+
 function getGitIndexPath(cwd: string): string | null {
   const res = runGit(cwd, ['rev-parse', '--git-path', 'index']);
   if (!res.ok || !res.stdout.trim()) return null;
@@ -30,7 +73,7 @@ function getGitIndexPath(cwd: string): string | null {
 export function createCheckpoint(
   db: DatabaseSync,
   paths: RepoPaths,
-  opts: { taskId?: string | null; label?: string } = {},
+  opts: { taskId?: string | null; label?: string; ephemeral?: boolean } = {},
 ): CheckpointRecord {
   if (!paths.isGitRepo) {
     throw new Error('Checkpoints require a git repository.');
@@ -65,10 +108,14 @@ export function createCheckpoint(
     const label = opts.label ?? 'manual';
     const createdAt = nowIso();
 
-    db.prepare(
-      `INSERT INTO checkpoints(id, task_id, label, tree_sha, head_sha, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(id, opts.taskId ?? null, label, treeSha, headSha, createdAt);
+    if (!opts.ephemeral) {
+      // Anchor tree object under refs/lattice/checkpoints/<id> so `git gc` never prunes it
+      runGit(paths.worktreeRoot, ['update-ref', checkpointRefName(id), treeSha]);
+      db.prepare(
+        `INSERT INTO checkpoints(id, task_id, label, tree_sha, head_sha, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(id, opts.taskId ?? null, label, treeSha, headSha, createdAt);
+    }
 
     return {
       id,
@@ -85,6 +132,58 @@ export function createCheckpoint(
       // ignore cleanup error
     }
   }
+}
+
+/**
+ * Prunes old checkpoints (and their GC-protection Git refs under `refs/lattice/checkpoints/*`)
+ * as well as orphaned checkpoint refs whose SQLite row no longer exists.
+ */
+export function pruneCheckpoints(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  opts: { keepLast?: number; maxAgeDays?: number; dryRun?: boolean } = {},
+): PruneCheckpointsResult {
+  const keepLast = Math.max(0, opts.keepLast ?? 30);
+  const maxAgeDays = Math.max(0, opts.maxAgeDays ?? 30);
+  const cutoffMs = maxAgeDays > 0 ? Date.now() - maxAgeDays * 24 * 60 * 60 * 1000 : 0;
+
+  const rows = db
+    .prepare('SELECT id, created_at FROM checkpoints ORDER BY created_at DESC, rowid DESC')
+    .all() as Array<{ id: string; created_at: string }>;
+
+  const prunedIds: string[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i]!;
+    const createdMs = Date.parse(r.created_at);
+    const tooOld = cutoffMs > 0 && Number.isFinite(createdMs) && createdMs < cutoffMs;
+    const overQuota = i >= keepLast;
+    if (tooOld || overQuota) {
+      prunedIds.push(r.id);
+    }
+  }
+
+  const prunedOrphanRefs = listOrphanCheckpointRefs(db, paths);
+
+  if (!opts.dryRun) {
+    for (const id of prunedIds) {
+      db.prepare('DELETE FROM checkpoints WHERE id = ?').run(id);
+      if (paths.isGitRepo) {
+        runGit(paths.worktreeRoot, ['update-ref', '-d', checkpointRefName(id)]);
+      }
+    }
+    if (paths.isGitRepo) {
+      for (const ref of prunedOrphanRefs) {
+        runGit(paths.worktreeRoot, ['update-ref', '-d', ref]);
+      }
+    }
+  }
+
+  return {
+    dryRun: Boolean(opts.dryRun),
+    prunedIds,
+    prunedOrphanRefs,
+    remainingCount: rows.length - prunedIds.length,
+  };
 }
 
 export function listCheckpoints(db: DatabaseSync, taskId?: string, limit = 20): CheckpointRecord[] {
@@ -135,8 +234,11 @@ export function diffSinceCheckpoint(
   }
 
   // Snapshot current working tree into temporary tree for accurate full diff (including untracked)
-  const current = createCheckpoint(db, paths, { taskId: ckpt.taskId, label: 'diff-probe' });
-  db.prepare('DELETE FROM checkpoints WHERE id = ?').run(current.id);
+  const current = createCheckpoint(db, paths, {
+    taskId: ckpt.taskId,
+    label: 'diff-probe',
+    ephemeral: true,
+  });
 
   const nameOnly = runGit(paths.worktreeRoot, [
     'diff-tree',
@@ -180,10 +282,8 @@ export function rollbackToCheckpoint(
   const safety = createCheckpoint(db, paths, {
     taskId: target.taskId,
     label: apply ? `pre-rollback:${target.id}` : 'rollback-preview',
+    ephemeral: !apply,
   });
-  if (!apply) {
-    db.prepare('DELETE FROM checkpoints WHERE id = ?').run(safety.id);
-  }
 
   // Compute exact file deltas between current tree and target tree
   const diffRes = runGit(paths.worktreeRoot, [

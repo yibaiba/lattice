@@ -61,9 +61,36 @@ export const BudgetConfigSchema = z
   })
   .default({});
 
+export const MemoryEmbeddingConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    provider: z.enum(['ollama', 'openai-compat']).default('ollama'),
+    endpoint: z.string().default('http://127.0.0.1:11434/api/embeddings'),
+    model: z.string().default('nomic-embed-text'),
+    apiKeyEnv: z.string().optional(),
+    timeoutMs: z.number().int().positive().default(3000),
+  })
+  .default({});
+export type MemoryEmbeddingConfig = z.infer<typeof MemoryEmbeddingConfigSchema>;
+
 export const MemoryConfigSchema = z
   .object({
     aliases: z.record(z.string(), z.array(z.string())).default({}),
+    embedding: MemoryEmbeddingConfigSchema,
+    dreamCommand: z.string().optional(),
+  })
+  .default({});
+
+export const RelayDriverConfigSchema = z.object({
+  command: z.string().min(1),
+  args: z.array(z.string()).default([]),
+  modelFamily: z.enum(['claude', 'openai', 'gemini', 'other']).default('other'),
+});
+export type RelayDriverConfig = z.infer<typeof RelayDriverConfigSchema>;
+
+export const RelayConfigSchema = z
+  .object({
+    drivers: z.record(z.string(), RelayDriverConfigSchema).default({}),
   })
   .default({});
 
@@ -109,6 +136,7 @@ export const LatticeConfigSchema = z.object({
     )
     .default({}),
   memory: MemoryConfigSchema,
+  relay: RelayConfigSchema,
   budget: BudgetConfigSchema,
 });
 export type LatticeConfig = z.infer<typeof LatticeConfigSchema>;
