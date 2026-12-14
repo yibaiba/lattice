@@ -54,6 +54,8 @@ const EXT_LANG: Record<string, string> = {
   '.jsx': 'js',
   '.mjs': 'js',
   '.cjs': 'js',
+  '.vue': 'vue',
+  '.svelte': 'svelte',
   '.py': 'py',
   '.go': 'go',
   '.rs': 'rs',
@@ -103,8 +105,38 @@ function parseTsClauseSymbols(clause: string, isReexport = false): string[] {
   return symbols.length > 0 ? [...new Set(symbols)] : ['*'];
 }
 
+/**
+ * Extracts `<script ...>...</script>` body blocks from Vue/Svelte SFC files while replacing
+ * non-script lines with empty lines so 1-based line numbers remain identical to the original SFC.
+ */
+export function extractSfcScriptPreserveLines(content: string): string {
+  const scriptRe = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+  const spans: Array<{ start: number; end: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = scriptRe.exec(content)) !== null) {
+    const body = m[1] ?? '';
+    const openEnd = m.index + m[0].indexOf('>') + 1;
+    spans.push({ start: openEnd, end: openEnd + body.length });
+  }
+  if (spans.length === 0) return '';
+  let out = '';
+  let cursor = 0;
+  for (const sp of spans) {
+    const skipped = content.slice(cursor, sp.start);
+    for (let i = 0; i < skipped.length; i += 1) {
+      if (skipped[i] === '\n') out += '\n';
+    }
+    out += content.slice(sp.start, sp.end);
+    cursor = sp.end;
+  }
+  return out;
+}
+
 export function extractDetailedImports(content: string, lang: string): ExtractedImport[] {
   const results: ExtractedImport[] = [];
+  if (lang === 'vue' || lang === 'svelte') {
+    return extractDetailedImports(extractSfcScriptPreserveLines(content), 'ts');
+  }
   if (lang === 'ts' || lang === 'js') {
     const fromRe = /(?:^|\n)\s*(import|export)\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g;
     let m: RegExpExecArray | null;
@@ -168,12 +200,25 @@ export function extractDetailedImports(content: string, lang: string): Extracted
     while ((m = modRe.exec(content)) !== null) {
       if (m[1]) results.push({ specifier: `mod:${m[1]}`, symbols: ['*'], kind: 'import' });
     }
-    const useRe = /(?:^|\n)\s*(?:pub(?:\([^)]+\))?\s+)?use\s+((?:crate|super|self)::[\w:]+)\s*;/g;
+    const useRe =
+      /(?:^|\n)\s*(?:pub(?:\([^)]+\))?\s+)?use\s+((?:crate|super|self)::[\w:]+(?:::\{[^}]+\})?)\s*;/g;
     while ((m = useRe.exec(content)) !== null) {
       const usePath = m[1];
       if (!usePath) continue;
-      const sym = usePath.split('::').pop() ?? '*';
-      results.push({ specifier: usePath, symbols: [sym], kind: 'import' });
+      const braceM = usePath.match(/::\{([^}]+)\}$/);
+      const syms = braceM?.[1]
+        ? braceM[1]
+            .split(',')
+            .map(
+              (s) =>
+                s
+                  .trim()
+                  .split(/\s+as\s+/i)[0]
+                  ?.trim() ?? '',
+            )
+            .filter(Boolean)
+        : [usePath.split('::').pop() ?? '*'];
+      results.push({ specifier: usePath, symbols: syms.length > 0 ? syms : ['*'], kind: 'import' });
     }
   } else if (lang === 'java' || lang === 'kt') {
     const impRe = /(?:^|\n)\s*import\s+(?:static\s+)?([\w.]+)(?:\.\*)?\s*;?/g;
@@ -182,6 +227,30 @@ export function extractDetailedImports(content: string, lang: string): Extracted
       const fqn = m[1];
       if (!fqn) continue;
       const sym = fqn.split('.').pop() ?? '*';
+      results.push({ specifier: fqn, symbols: [sym], kind: 'import' });
+    }
+  } else if (lang === 'dart') {
+    const dartImpRe = /(?:^|\n)\s*(?:import|export|part)\s+['"]([^'"\n]+)['"]/g;
+    let m: RegExpExecArray | null;
+    while ((m = dartImpRe.exec(content)) !== null) {
+      const spec = m[1];
+      if (spec && !spec.startsWith('dart:')) {
+        results.push({ specifier: spec, symbols: ['*'], kind: 'import' });
+      }
+    }
+  } else if (lang === 'rb') {
+    const rbRelRe = /(?:^|\n)\s*require_relative\s+['"]([^'"\n]+)['"]/g;
+    let m: RegExpExecArray | null;
+    while ((m = rbRelRe.exec(content)) !== null) {
+      if (m[1]) results.push({ specifier: `rel:${m[1]}`, symbols: ['*'], kind: 'import' });
+    }
+  } else if (lang === 'php') {
+    const phpUseRe = /(?:^|\n)\s*use\s+([A-Za-z_][A-Za-z0-9_\\]+)(?:\s+as\s+\w+)?\s*;/g;
+    let m: RegExpExecArray | null;
+    while ((m = phpUseRe.exec(content)) !== null) {
+      const fqn = m[1];
+      if (!fqn) continue;
+      const sym = fqn.split('\\').pop() ?? '*';
       results.push({ specifier: fqn, symbols: [sym], kind: 'import' });
     }
   }
@@ -219,6 +288,28 @@ export function extractSymbolsFromSource(
   exports: ExtractedSymbol[];
   imports: string[];
 } {
+  if (lang === 'vue' || lang === 'svelte') {
+    const scriptText = extractSfcScriptPreserveLines(content);
+    const base = extractSymbolsFromSource(scriptText, 'ts');
+    const seen = new Set(base.exports.map((e) => e.name));
+    // Also capture top-level `<script setup>` functions & composables in Vue/Svelte SFCs
+    const sfcLines = scriptText.split(/\r?\n/);
+    for (let idx = 0; idx < sfcLines.length; idx += 1) {
+      const line = sfcLines[idx] ?? '';
+      const fnM = line.match(/^(?:async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(/);
+      if (fnM?.[1] && !seen.has(fnM[1])) {
+        seen.add(fnM[1]);
+        base.exports.push({
+          name: fnM[1],
+          kind: 'function',
+          line: idx + 1,
+          signature: line.trim().slice(0, 120),
+        });
+      }
+    }
+    return base;
+  }
+
   const exports: ExtractedSymbol[] = [];
   const imports: string[] = [];
   const lines = content.split(/\r?\n/);

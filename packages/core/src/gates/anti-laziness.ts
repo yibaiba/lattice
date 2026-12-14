@@ -36,6 +36,10 @@ const TRUNCATION_PATTERNS: Array<{ re: RegExp; label: string }> = [
     re: /#\s*\.\.\.\s*(?:existing|rest|remaining|unchanged|omitted|same|previous)/i,
     label: 'lazy truncation placeholder comment',
   },
+  {
+    re: /<!--\s*\.\.\.\s*(?:existing|rest|remaining|unchanged|omitted|same|previous|code|markup|template)/i,
+    label: 'lazy HTML/SFC truncation placeholder comment',
+  },
 ];
 
 const UNIMPLEMENTED_PATTERNS: Array<{ re: RegExp; label: string }> = [
@@ -60,8 +64,12 @@ const UNIMPLEMENTED_PATTERNS: Array<{ re: RegExp; label: string }> = [
     label: 'Go unimplemented panic stub',
   },
   {
-    re: /\b(?:TODO\s*\(\s*\)|UnimplementedError\s*\(\s*\)|fatalError\s*\(\s*"(?:not\s+implemented|todo)[^"]*"\s*\))/i,
-    label: 'Kotlin/Dart/Swift unimplemented stub',
+    re: /\bTODO\s*\([^)]*\)/,
+    label: 'Kotlin TODO() unimplemented stub',
+  },
+  {
+    re: /\bUnimplementedError\s*\([^)]*\)|\bfatalError\s*\(\s*["'](?:not\s+implemented|unimplemented|todo)[^"']*["']\s*\)/i,
+    label: 'Dart/Swift unimplemented stub',
   },
 ];
 

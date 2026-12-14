@@ -331,13 +331,19 @@ export async function runExecutionWave(
     }> = [];
     const prepErrors: WaveTaskRunOutcome[] = [];
 
+    const mainCurrentBranch = paths.isGitRepo ? getCurrentBranch(paths.mainRepoRoot) : '';
+
     for (const entry of runnable) {
       const task = getTaskById(db, entry.id);
       if (!task) continue;
       const disp = resolveTaskDispatch(task.rigor);
       try {
         let wtPath = task.worktreePath;
-        let branch = task.branch ?? `feat/${task.id.replace(/[^a-zA-Z0-9._-]/g, '-')}`;
+        const defaultFeatBranch = `feat/${task.id.replace(/[^a-zA-Z0-9._-]/g, '-')}`;
+        let branch =
+          task.branch && task.branch !== mainCurrentBranch && task.branch !== 'HEAD'
+            ? task.branch
+            : defaultFeatBranch;
         if (paths.isGitRepo) {
           if (!wtPath || wtPath === paths.mainRepoRoot || !fs.existsSync(wtPath)) {
             const wt = createManagedWorktree(db, paths, config, {

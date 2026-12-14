@@ -729,14 +729,21 @@ export function scanRepoForRulePack(
       'build-file',
       'Detected JVM project (Java / Kotlin)',
     );
-    if (stackTags.includes('spring-boot')) {
-      forbiddenPaths.push(
-        '**/application-prod*.yml',
-        '**/application-prod*.yaml',
-        '**/application-prod*.properties',
-        '**/application-secret*',
-      );
-    }
+    forbiddenPaths.push(
+      '**/application-prod*.yml',
+      '**/application-prod*.yaml',
+      '**/application-prod*.properties',
+      '**/application-secret*',
+    );
+  }
+
+  if (activeEcosystems.has('ruby')) {
+    forbiddenPaths.push(
+      '**/config/master.key',
+      '**/config/credentials*.key',
+      '**/secrets.yml',
+      '**/secrets.yaml',
+    );
   }
 
   if (activeEcosystems.has('dotnet')) {

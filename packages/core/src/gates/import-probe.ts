@@ -23,6 +23,30 @@ const NODE_BUILTINS = new Set<string>([
 ]);
 
 const JS_TS_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
+const SFC_EXTS = new Set(['.vue', '.svelte']);
+
+function extractSfcScripts(content: string): string {
+  const scriptRe = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+  const spans: Array<{ start: number; end: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = scriptRe.exec(content)) !== null) {
+    const body = m[1] ?? '';
+    const openEnd = m.index + m[0].indexOf('>') + 1;
+    spans.push({ start: openEnd, end: openEnd + body.length });
+  }
+  if (spans.length === 0) return '';
+  let out = '';
+  let cursor = 0;
+  for (const sp of spans) {
+    const skipped = content.slice(cursor, sp.start);
+    for (let i = 0; i < skipped.length; i += 1) {
+      if (skipped[i] === '\n') out += '\n';
+    }
+    out += content.slice(sp.start, sp.end);
+    cursor = sp.end;
+  }
+  return out;
+}
 
 function readDeclaredPackages(startDir: string, repoRoot: string): Set<string> {
   const declared = new Set<string>();
@@ -351,58 +375,316 @@ function extractJsTsSpecifiers(content: string): ExtractedJsSpecifier[] {
   return found.sort((a, b) => a.line - b.line);
 }
 
+function findNearestAncestorWithFile(
+  repoRootAbs: string,
+  startDirAbs: string,
+  fileName: string,
+): string | null {
+  let cur = startDirAbs;
+  while (true) {
+    if (fs.existsSync(path.join(cur, fileName))) return cur;
+    if (cur === repoRootAbs || path.dirname(cur) === cur) break;
+    cur = path.dirname(cur);
+  }
+  return null;
+}
+
+function hasLocalPythonPackageRoot(
+  repoRootAbs: string,
+  fromDirAbs: string,
+  topPkg: string,
+): boolean {
+  const roots = new Set<string>([repoRootAbs]);
+  for (const marker of ['pyproject.toml', 'setup.py', 'setup.cfg', 'pytest.ini']) {
+    const found = findNearestAncestorWithFile(repoRootAbs, fromDirAbs, marker);
+    if (found) roots.add(found);
+  }
+  for (const root of roots) {
+    for (const base of [root, path.join(root, 'src')]) {
+      const dirCand = path.join(base, topPkg);
+      const fileCand = path.join(base, `${topPkg}.py`);
+      if (
+        (fs.existsSync(dirCand) && fs.statSync(dirCand).isDirectory()) ||
+        (fs.existsSync(fileCand) && fs.statSync(fileCand).isFile())
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function probePythonImports(repoRoot: string, norm: string, content: string): ImportIssue[] {
   const ctx = buildRepoResolveContext(repoRoot);
+  const fromDirAbs = path.dirname(path.resolve(ctx.repoRootAbs, norm));
   const issues: ImportIssue[] = [];
   const lines = content.split(/\r?\n/);
 
   for (let i = 0; i < lines.length; i++) {
     const trimmed = (lines[i] ?? '').trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
-    // Check relative Python imports: `from .foo import bar` / `from ..pkg.mod import baz`
+
+    // 1. Relative Python imports: `from .foo import bar` / `from ..pkg.mod import baz`
     const relM = trimmed.match(/^from\s+(\.{1,4}[A-Za-z0-9_.]*)\s+import\s+(.+)$/);
-    if (!relM?.[1]) continue;
-    const spec = relM[1];
-    const importedNames = (relM[2] ?? '')
-      .replace(/[()]/g, '')
-      .split(',')
-      .map(
-        (s) =>
-          s
-            .trim()
-            .split(/\s+as\s+/i)[0]
-            ?.trim() ?? '',
-      )
-      .filter((s) => s && s !== '*');
+    if (relM?.[1]) {
+      const spec = relM[1];
+      const importedNames = (relM[2] ?? '')
+        .replace(/[()]/g, '')
+        .split(',')
+        .map(
+          (s) =>
+            s
+              .trim()
+              .split(/\s+as\s+/i)[0]
+              ?.trim() ?? '',
+        )
+        .filter((s) => s && s !== '*');
 
-    const res = resolveModuleSpecifier(ctx, norm, spec, 'py');
-    if (res.resolvedRelPath) continue;
+      const res = resolveModuleSpecifier(ctx, norm, spec, 'py');
+      if (res.resolvedRelPath) continue;
 
-    // For `from . import foo` where `.` directory has `foo.py` even without `__init__.py`
-    if (/^\.+$/.test(spec) && importedNames.length > 0) {
-      const anyModuleFound = importedNames.some(
-        (name) =>
-          resolveModuleSpecifier(ctx, norm, `${spec}${name}`, 'py').resolvedRelPath !== null,
-      );
-      if (anyModuleFound) continue;
+      if (/^\.+$/.test(spec) && importedNames.length > 0) {
+        const anyModuleFound = importedNames.some(
+          (name) =>
+            resolveModuleSpecifier(ctx, norm, `${spec}${name}`, 'py').resolvedRelPath !== null,
+        );
+        if (anyModuleFound) continue;
+      }
+
+      issues.push({
+        file: norm,
+        line: i + 1,
+        specifier: spec,
+        kind: 'missing-relative',
+        message: `${norm}:${i + 1} Python relative import '${spec}' does not resolve to a local module`,
+      });
+      continue;
     }
 
-    issues.push({
-      file: norm,
-      line: i + 1,
-      specifier: spec,
-      kind: 'missing-relative',
-      message: `${norm}:${i + 1} Python relative import '${spec}' does not resolve to a local module`,
-    });
+    // 2. Local project-root absolute imports: `from app.auth.foo import bar` (only when top-level dir `app/` exists locally)
+    const absFromM = trimmed.match(
+      /^from\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\s+import\s+(.+)$/,
+    );
+    if (absFromM?.[1]) {
+      const spec = absFromM[1];
+      const topPkg = spec.split('.')[0]!;
+      if (!hasLocalPythonPackageRoot(ctx.repoRootAbs, fromDirAbs, topPkg)) continue;
+      const res = resolveModuleSpecifier(ctx, norm, spec, 'py');
+      if (res.resolvedRelPath) continue;
+      issues.push({
+        file: norm,
+        line: i + 1,
+        specifier: spec,
+        kind: 'missing-relative',
+        message: `${norm}:${i + 1} Python local import '${spec}' does not resolve to a module under '${topPkg}/'`,
+      });
+    }
   }
 
   return issues;
 }
 
+function probeGoImports(repoRoot: string, norm: string, content: string): ImportIssue[] {
+  const ctx = buildRepoResolveContext(repoRoot);
+  const fromDirAbs = path.dirname(path.resolve(ctx.repoRootAbs, norm));
+  const goRoot = findNearestAncestorWithFile(ctx.repoRootAbs, fromDirAbs, 'go.mod');
+  if (!goRoot) return [];
+  let modPath = '';
+  try {
+    const raw = fs.readFileSync(path.join(goRoot, 'go.mod'), 'utf8');
+    modPath = raw.match(/^\s*module\s+(\S+)/m)?.[1]?.trim() ?? '';
+  } catch {
+    return [];
+  }
+  if (!modPath) return [];
+
+  const issues: ImportIssue[] = [];
+  const lines = content.split(/\r?\n/);
+  let inBlock = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = (lines[i] ?? '').replace(/\/\/.*$/, '').trim();
+    if (!line) continue;
+    let spec: string | null = null;
+    if (/^import\s*\($/.test(line)) {
+      inBlock = true;
+      continue;
+    }
+    if (inBlock) {
+      if (line.startsWith(')')) {
+        inBlock = false;
+        continue;
+      }
+      spec = line.match(/^(?:[A-Za-z_.]\w*\s+)?"([^"]+)"/)?.[1] ?? null;
+    } else {
+      spec = line.match(/^import\s+(?:[A-Za-z_.]\w*\s+)?"([^"]+)"/)?.[1] ?? null;
+    }
+    if (!spec) continue;
+    if (spec !== modPath && !spec.startsWith(`${modPath}/`)) continue;
+    const res = resolveModuleSpecifier(ctx, norm, spec, 'go');
+    if (!res.resolvedRelPath) {
+      issues.push({
+        file: norm,
+        line: i + 1,
+        specifier: spec,
+        kind: 'missing-relative',
+        message: `${norm}:${i + 1} Go intra-module import '${spec}' does not resolve to an existing package in module '${modPath}'`,
+      });
+    }
+  }
+  return issues;
+}
+
+function probeRustImports(repoRoot: string, norm: string, content: string): ImportIssue[] {
+  const ctx = buildRepoResolveContext(repoRoot);
+  const issues: ImportIssue[] = [];
+  const lines = content.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = (lines[i] ?? '').replace(/\/\/.*$/, '').trim();
+    if (!line) continue;
+
+    const modM = line.match(/^(?:pub(?:\([^)]+\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/);
+    if (modM?.[1]) {
+      const spec = `mod:${modM[1]}`;
+      if (!resolveModuleSpecifier(ctx, norm, spec, 'rs').resolvedRelPath) {
+        issues.push({
+          file: norm,
+          line: i + 1,
+          specifier: modM[1],
+          kind: 'missing-relative',
+          message: `${norm}:${i + 1} Rust module declaration 'mod ${modM[1]};' does not resolve to '${modM[1]}.rs' or '${modM[1]}/mod.rs'`,
+        });
+      }
+      continue;
+    }
+
+    const useM = line.match(
+      /^(?:pub(?:\([^)]+\))?\s+)?use\s+((?:crate|super|self)::[\w:]+(?:::\{[^}]+\})?)\s*;/,
+    );
+    if (useM?.[1]) {
+      const spec = useM[1];
+      // Skip `use super::*;` in inline #[cfg(test)] mod tests blocks
+      if (/^(?:super|self)::\*$/.test(spec)) continue;
+      if (!resolveModuleSpecifier(ctx, norm, spec, 'rs').resolvedRelPath) {
+        issues.push({
+          file: norm,
+          line: i + 1,
+          specifier: spec,
+          kind: 'missing-relative',
+          message: `${norm}:${i + 1} Rust intra-crate import '${spec}' does not resolve to a local module file`,
+        });
+      }
+    }
+  }
+  return issues;
+}
+
+function probeJvmImports(
+  repoRoot: string,
+  norm: string,
+  content: string,
+  lang: 'java' | 'kt',
+): ImportIssue[] {
+  const ctx = buildRepoResolveContext(repoRoot);
+  const fromDirAbs = path.dirname(path.resolve(ctx.repoRootAbs, norm));
+  const pkgM = content.match(/^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;?/m);
+  if (!pkgM?.[1]) return [];
+  const pkgParts = pkgM[1].split('.');
+  if (pkgParts.length < 2) return [];
+  const rootPrefix = `${pkgParts[0]}.${pkgParts[1]}`;
+  const rootPrefixRel = `${pkgParts[0]}/${pkgParts[1]}`;
+
+  const jvmRoot =
+    findNearestAncestorWithFile(ctx.repoRootAbs, fromDirAbs, 'pom.xml') ??
+    findNearestAncestorWithFile(ctx.repoRootAbs, fromDirAbs, 'build.gradle.kts') ??
+    findNearestAncestorWithFile(ctx.repoRootAbs, fromDirAbs, 'build.gradle') ??
+    ctx.repoRootAbs;
+
+  const hasLocalPrefix = ['src/main/java', 'src/main/kotlin', 'src', ''].some((sub) => {
+    const dir = sub ? path.join(jvmRoot, sub, rootPrefixRel) : path.join(jvmRoot, rootPrefixRel);
+    return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+  });
+  if (!hasLocalPrefix) return [];
+
+  const issues: ImportIssue[] = [];
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = (lines[i] ?? '').replace(/\/\/.*$/, '').trim();
+    const impM = line.match(/^import\s+(static\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*;?$/);
+    if (!impM?.[2]) continue;
+    const isStatic = Boolean(impM[1]);
+    const fqn = impM[2];
+    if (fqn.endsWith('.*') || !fqn.startsWith(`${rootPrefix}.`)) continue;
+    const direct = resolveModuleSpecifier(ctx, norm, fqn, lang).resolvedRelPath;
+    if (direct) continue;
+    // Allow static member import (`import static com.acme.Foo.BAR`) or inner class (`com.acme.Foo.Bar`)
+    const parentFqn = fqn.includes('.') ? fqn.slice(0, fqn.lastIndexOf('.')) : '';
+    if (parentFqn && resolveModuleSpecifier(ctx, norm, parentFqn, lang).resolvedRelPath) {
+      continue;
+    }
+    if (isStatic && !parentFqn) continue;
+    issues.push({
+      file: norm,
+      line: i + 1,
+      specifier: fqn,
+      kind: 'missing-relative',
+      message: `${norm}:${i + 1} JVM project import '${fqn}' does not resolve to a local source file under '${rootPrefix}'`,
+    });
+  }
+  return issues;
+}
+
+function probeDartImports(repoRoot: string, norm: string, content: string): ImportIssue[] {
+  const ctx = buildRepoResolveContext(repoRoot);
+  const issues: ImportIssue[] = [];
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = (lines[i] ?? '').replace(/\/\/.*$/, '').trim();
+    const m = line.match(/^(?:import|export|part)\s+['"]([^'"\n]+)['"]/);
+    const spec = m?.[1];
+    if (!spec || spec.startsWith('dart:')) continue;
+    const res = resolveModuleSpecifier(ctx, norm, spec, 'dart');
+    if (res.kind === 'relative' && !res.resolvedRelPath) {
+      issues.push({
+        file: norm,
+        line: i + 1,
+        specifier: spec,
+        kind: 'missing-relative',
+        message: `${norm}:${i + 1} Dart import '${spec}' does not exist on disk`,
+      });
+    }
+  }
+  return issues;
+}
+
+function probeRubyImports(repoRoot: string, norm: string, content: string): ImportIssue[] {
+  const ctx = buildRepoResolveContext(repoRoot);
+  const issues: ImportIssue[] = [];
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = (lines[i] ?? '').replace(/#.*$/, '').trim();
+    const m = line.match(/^require_relative\s+['"]([^'"\n]+)['"]/);
+    const spec = m?.[1];
+    if (!spec) continue;
+    const res = resolveModuleSpecifier(ctx, norm, `rel:${spec}`, 'rb');
+    if (!res.resolvedRelPath) {
+      issues.push({
+        file: norm,
+        line: i + 1,
+        specifier: spec,
+        kind: 'missing-relative',
+        message: `${norm}:${i + 1} Ruby require_relative '${spec}' does not exist on disk`,
+      });
+    }
+  }
+  return issues;
+}
+
 /**
  * <5ms sub-second anti-hallucination import checker for a single edited file.
- * Supports multiline JS/TS imports, `tsconfig.json` `paths` aliases, monorepo workspace packages,
- * and Python relative imports.
+ * Supports JS/TS/JSX/TSX, Vue/Svelte SFCs, Python (relative & local package root),
+ * Go (intra-module), Rust (`mod`/`crate::`/`super::`/`self::`), Java/Kotlin (project package),
+ * Dart (relative & local `package:`), and Ruby (`require_relative`).
  */
 export function probeFileImports(
   repoRoot: string,
@@ -411,20 +693,42 @@ export function probeFileImports(
 ): ImportIssue[] {
   const norm = normalizeRelPath(relFilePath);
   const ext = path.extname(norm).toLowerCase();
-  if (!JS_TS_EXTS.has(ext) && ext !== '.py') return [];
+  const isJsTs = JS_TS_EXTS.has(ext);
+  const isSfc = SFC_EXTS.has(ext);
+  if (
+    !isJsTs &&
+    !isSfc &&
+    ext !== '.py' &&
+    ext !== '.go' &&
+    ext !== '.rs' &&
+    ext !== '.java' &&
+    ext !== '.kt' &&
+    ext !== '.dart' &&
+    ext !== '.rb'
+  ) {
+    return [];
+  }
 
   const absPath = path.resolve(repoRoot, norm);
-  const content =
+  const rawContent =
     contentOverride !== undefined
       ? contentOverride
       : fs.existsSync(absPath)
         ? fs.readFileSync(absPath, 'utf8')
         : null;
-  if (content === null) return [];
+  if (rawContent === null) return [];
 
-  if (ext === '.py') {
-    return probePythonImports(repoRoot, norm, content);
+  if (ext === '.py') return probePythonImports(repoRoot, norm, rawContent);
+  if (ext === '.go') return probeGoImports(repoRoot, norm, rawContent);
+  if (ext === '.rs') return probeRustImports(repoRoot, norm, rawContent);
+  if (ext === '.java' || ext === '.kt') {
+    return probeJvmImports(repoRoot, norm, rawContent, ext === '.kt' ? 'kt' : 'java');
   }
+  if (ext === '.dart') return probeDartImports(repoRoot, norm, rawContent);
+  if (ext === '.rb') return probeRubyImports(repoRoot, norm, rawContent);
+
+  const content = isSfc ? extractSfcScripts(rawContent) : rawContent;
+  if (!content.trim()) return [];
 
   const fromDir = path.dirname(absPath);
   const hasPkgJson =

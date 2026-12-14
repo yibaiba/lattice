@@ -65,6 +65,19 @@ export function parseReqBlocks(sectionText: string): DeltaBlock[] {
       };
       continue;
     }
+    const bulletReq = line.match(
+      /^\s*[-*]\s+\*{0,2}(REQ-[A-Za-z0-9_-]+)\*{0,2}(?:(?::\s*|\s+)(.*))?$/,
+    );
+    if (bulletReq && !current) {
+      const rawId = (bulletReq[1] ?? '').trim();
+      const desc = (bulletReq[2] ?? '').trim();
+      blocks.push({
+        reqId: rawId,
+        heading: desc ? `### ${rawId}: ${desc}` : `### ${rawId}`,
+        content: desc,
+      });
+      continue;
+    }
     if (current) {
       current.lines.push(line);
     }

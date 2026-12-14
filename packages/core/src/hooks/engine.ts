@@ -8,6 +8,7 @@ import {
   checkFileBoundaries,
   isHarnessScaffoldPath,
   redactSecrets,
+  scanAddedLinesForSecrets,
   scanContentForLaziness,
   scanLinesForLaziness,
 } from '../gates/index.js';
@@ -509,8 +510,35 @@ function handlePreTool(
       );
     }
 
-    // 4. Real-time Anti-Laziness & Anti-Fake-Test pre-write block
+    // 4. Real-time secret scan + Anti-Laziness & Anti-Fake-Test pre-write block
     if (input.content) {
+      if (config.gates.secretScan) {
+        const addedLines = input.content.split(/\r?\n/).map((text, idx) => ({
+          file: relPath,
+          line: idx + 1,
+          text,
+        }));
+        const secretIssues = scanAddedLinesForSecrets(addedLines);
+        const secretBlock = secretIssues.find((i) => i.severity === 'block');
+        if (secretBlock) {
+          recordAimdStrike(db, {
+            taskId: task?.id,
+            sessionId: input.sessionId,
+            weight: 1,
+            reason: secretBlock.ruleId,
+          });
+          return applyBypassIfNeeded(
+            {
+              decision: 'deny',
+              ruleId: secretBlock.ruleId,
+              reason: `[Secret Guard] ${secretBlock.message}. Move credentials to environment variables or a secret manager.`,
+              latencyMs: performance.now() - t0,
+            },
+            true,
+          );
+        }
+      }
+
       const lazy = scanContentForLaziness(relPath, input.content, config, {
         mode: 'pre_edit',
         taskAllowRules: task?.allowRules ?? [],

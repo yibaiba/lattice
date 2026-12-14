@@ -67,14 +67,32 @@ export function parseMultiLangDiagnostics(rawOutput: string): {
       if (pytestSum[2]) failCount = Number.parseInt(pytestSum[2], 10);
     }
 
-    // TypeScript tsc: src/foo.ts(12,5): error TS2345: ...
-    const tscParen = line.match(/^([^\s(]+)\((\d+),\d+\):\s+error\s+(TS\d+):\s+(.+)$/);
-    if (tscParen) {
+    // TypeScript / C# / MSBuild / F# paren format:
+    //   src/foo.ts(12,5): error TS2345: ...
+    //   Controllers/PaymentController.cs(5,36): error CS1061: ...
+    const parenDiag = line.match(
+      /^([^\s(]+)\((\d+)(?:,\d+)?\):\s+error\s+(TS\d+|CS\d+|MSB\d+|FS\d+|VB\d+):\s+(.+)$/i,
+    );
+    if (parenDiag) {
       add({
-        file: tscParen[1],
-        line: Number.parseInt(tscParen[2]!, 10),
-        code: tscParen[3],
-        message: tscParen[4]!,
+        file: parenDiag[1],
+        line: Number.parseInt(parenDiag[2]!, 10),
+        code: parenDiag[3]?.toUpperCase(),
+        message: parenDiag[4]!,
+      });
+      continue;
+    }
+
+    // PHP fatal/parse error: Fatal error: Uncaught Error: ... in /app/Foo.php on line 42
+    const phpErr = line.match(
+      /^(?:PHP\s+)?(?:Fatal|Parse)\s+error:\s+(.+?)\s+in\s+(\S+)\s+on\s+line\s+(\d+)/i,
+    );
+    if (phpErr) {
+      add({
+        file: phpErr[2],
+        line: Number.parseInt(phpErr[3]!, 10),
+        code: 'PHP',
+        message: phpErr[1]!,
       });
       continue;
     }

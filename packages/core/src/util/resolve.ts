@@ -148,6 +148,8 @@ function resolveFileCandidateAbs(baseAbs: string): string | null {
     `${stripped}.jsx`,
     `${stripped}.mjs`,
     `${stripped}.cjs`,
+    `${stripped}.vue`,
+    `${stripped}.svelte`,
     `${stripped}.json`,
     path.join(stripped, 'index.ts'),
     path.join(stripped, 'index.tsx'),
@@ -305,7 +307,7 @@ export function resolveModuleSpecifier(
   const fromAbs = path.resolve(ctx.repoRootAbs, fromRelPath);
   const fromDirAbs = path.dirname(fromAbs);
 
-  if (lang === 'ts' || lang === 'js') {
+  if (lang === 'ts' || lang === 'js' || lang === 'vue' || lang === 'svelte') {
     // 1. Relative import
     if (cleaned.startsWith('./') || cleaned.startsWith('../')) {
       const targetAbs = resolveFileCandidateAbs(path.resolve(fromDirAbs, cleaned));
@@ -491,23 +493,29 @@ export function resolveModuleSpecifier(
   }
 
   if (lang === 'rs') {
+    const normalizeRustSegs = (raw: string): string[] =>
+      raw
+        .replace(/::\{[\s\S]*$/, '')
+        .replace(/\s+as\s+\w+$/, '')
+        .split('::')
+        .filter((s) => Boolean(s) && s !== '*');
     if (cleaned.startsWith('mod:')) {
       const modName = cleaned.slice(4).trim();
       const hit = resolveRustPathUnder(fromDirAbs, [modName], ctx.repoRootAbs);
       if (hit) return { resolvedRelPath: hit, kind: 'relative', matchedAlias: false };
     } else if (cleaned.startsWith('crate::')) {
-      const segs = cleaned.slice('crate::'.length).split('::').filter(Boolean);
+      const segs = normalizeRustSegs(cleaned.slice('crate::'.length));
       const cargoRoots = findAncestorMarkerDirs(ctx.repoRootAbs, fromDirAbs, ['Cargo.toml']);
       for (const cargoRoot of cargoRoots) {
         const hit = resolveRustPathUnder(path.join(cargoRoot, 'src'), segs, ctx.repoRootAbs);
         if (hit) return { resolvedRelPath: hit, kind: 'relative', matchedAlias: false };
       }
     } else if (cleaned.startsWith('super::')) {
-      const segs = cleaned.slice('super::'.length).split('::').filter(Boolean);
+      const segs = normalizeRustSegs(cleaned.slice('super::'.length));
       const hit = resolveRustPathUnder(path.dirname(fromDirAbs), segs, ctx.repoRootAbs);
       if (hit) return { resolvedRelPath: hit, kind: 'relative', matchedAlias: false };
     } else if (cleaned.startsWith('self::')) {
-      const segs = cleaned.slice('self::'.length).split('::').filter(Boolean);
+      const segs = normalizeRustSegs(cleaned.slice('self::'.length));
       const hit = resolveRustPathUnder(fromDirAbs, segs, ctx.repoRootAbs);
       if (hit) return { resolvedRelPath: hit, kind: 'relative', matchedAlias: false };
     }
@@ -541,6 +549,101 @@ export function resolveModuleSpecifier(
               matchedAlias: false,
             };
           }
+        }
+      }
+    }
+  }
+
+  if (lang === 'dart') {
+    if (cleaned.startsWith('dart:')) {
+      return { resolvedRelPath: null, kind: 'external', matchedAlias: false };
+    }
+    if (cleaned.startsWith('package:')) {
+      const rest = cleaned.slice('package:'.length);
+      const slashIdx = rest.indexOf('/');
+      if (slashIdx > 0) {
+        const pkgName = rest.slice(0, slashIdx);
+        const subPath = rest.slice(slashIdx + 1);
+        const dartRoots = findAncestorMarkerDirs(ctx.repoRootAbs, fromDirAbs, ['pubspec.yaml']);
+        for (const dartRoot of dartRoots) {
+          const pubspecPath = path.join(dartRoot, 'pubspec.yaml');
+          if (!fs.existsSync(pubspecPath)) continue;
+          try {
+            const raw = fs.readFileSync(pubspecPath, 'utf8');
+            const nameM = raw.match(/^\s*name:\s*([A-Za-z0-9_]+)/m);
+            if (nameM?.[1] === pkgName) {
+              const abs = path.resolve(dartRoot, 'lib', subPath);
+              if (
+                abs.startsWith(ctx.repoRootAbs) &&
+                fs.existsSync(abs) &&
+                fs.statSync(abs).isFile()
+              ) {
+                return {
+                  resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, abs)),
+                  kind: 'relative',
+                  matchedAlias: false,
+                };
+              }
+              return { resolvedRelPath: null, kind: 'relative', matchedAlias: false };
+            }
+          } catch {
+            // Ignore unreadable pubspec.yaml
+          }
+        }
+      }
+      return { resolvedRelPath: null, kind: 'external', matchedAlias: false };
+    }
+    const baseAbs = path.resolve(fromDirAbs, cleaned);
+    for (const cand of [baseAbs, `${baseAbs}.dart`]) {
+      if (cand.startsWith(ctx.repoRootAbs) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return {
+          resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, cand)),
+          kind: 'relative',
+          matchedAlias: false,
+        };
+      }
+    }
+    return { resolvedRelPath: null, kind: 'relative', matchedAlias: false };
+  }
+
+  if (lang === 'rb') {
+    const isRel =
+      cleaned.startsWith('rel:') || cleaned.startsWith('./') || cleaned.startsWith('../');
+    if (isRel) {
+      const relSpec = cleaned.startsWith('rel:') ? cleaned.slice(4) : cleaned;
+      const baseAbs = path.resolve(fromDirAbs, relSpec);
+      for (const cand of [baseAbs, `${baseAbs}.rb`]) {
+        if (cand.startsWith(ctx.repoRootAbs) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+          return {
+            resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, cand)),
+            kind: 'relative',
+            matchedAlias: false,
+          };
+        }
+      }
+      return { resolvedRelPath: null, kind: 'relative', matchedAlias: false };
+    }
+  }
+
+  if (lang === 'php') {
+    const relMod = cleaned.replace(/^\\+/, '').replace(/\\/g, '/');
+    const phpRoots = findAncestorMarkerDirs(ctx.repoRootAbs, fromDirAbs, ['composer.json']);
+    for (const phpRoot of phpRoots) {
+      const candidates = [path.join(phpRoot, `${relMod}.php`)];
+      if (relMod.startsWith('App/')) {
+        candidates.unshift(path.join(phpRoot, 'app', `${relMod.slice(4)}.php`));
+      }
+      if (relMod.includes('/')) {
+        const afterFirst = relMod.slice(relMod.indexOf('/') + 1);
+        candidates.push(path.join(phpRoot, 'src', `${afterFirst}.php`));
+      }
+      for (const cand of candidates) {
+        if (cand.startsWith(ctx.repoRootAbs) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+          return {
+            resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, cand)),
+            kind: 'relative',
+            matchedAlias: false,
+          };
         }
       }
     }
