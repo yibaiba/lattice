@@ -1,9 +1,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
-import { applyRulePackToRepo, initProject, listAvailableRulePacks } from '@lattice/adapters';
+import {
+  applyRulePackToRepo,
+  initProject,
+  listAvailableRulePacks,
+  scanRepoForRulePack,
+} from '@lattice/adapters';
 import {
   claimTask,
   completeStep,
@@ -282,5 +287,144 @@ rules:
     } finally {
       await handle.close();
     }
+  });
+
+  it('scans repo stack, layers, and AGENTS.md via lt pack scan & auto-applies tailored rules in lt init --auto', () => {
+    const binPath = path.resolve(import.meta.dirname, '../../packages/cli/dist/bin.js');
+
+    // 1. Realistic layered NestJS + React + Prisma + NodeNext ESM monorepo
+    const repo = makeTempDir('lattice-pack-scan-');
+    git(repo, ['init', '-b', 'main']);
+    fs.writeFileSync(
+      path.join(repo, 'package.json'),
+      JSON.stringify(
+        {
+          name: 'acme-platform',
+          type: 'module',
+          scripts: { 'ci:local': 'pnpm test', test: 'node --test' },
+          dependencies: { '@nestjs/core': '^11.0.0', react: '^19.0.0', prisma: '^6.0.0' },
+          devDependencies: { typescript: '^5.8.0' },
+        },
+        null,
+        2,
+      ),
+    );
+    fs.writeFileSync(path.join(repo, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
+    fs.writeFileSync(
+      path.join(repo, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { moduleResolution: 'NodeNext', strict: true } }),
+    );
+    fs.writeFileSync(
+      path.join(repo, 'AGENTS.md'),
+      [
+        '# Repo Rules',
+        'API layers are kernel -> platform -> core -> business -> interaction; lower layers cannot import higher layers.',
+        'Do not use PUT, PATCH, DELETE decorators; use GET/POST /api/{Action}.',
+        'Avoid console.log in runtime code; use structured logger.',
+        'Keep AUTH_DEV_FAKE and LLM_FAKE off outside tests.',
+      ].join('\n'),
+    );
+    for (const layer of ['kernel', 'platform', 'core', 'business', 'interaction']) {
+      fs.mkdirSync(path.join(repo, 'apps/api/src', layer), { recursive: true });
+      fs.writeFileSync(
+        path.join(repo, 'apps/api/src', layer, 'index.ts'),
+        'export const ok = 1;\n',
+      );
+    }
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init monorepo']);
+
+    // Read-only scan before init
+    const scanned = scanRepoForRulePack(repo);
+    const ruleIds = scanned.pack.rules.map((r) => r.id);
+    expect(ruleIds).toContain('scan-ts-no-eval');
+    expect(ruleIds).toContain('scan-ts-esm-js-ext');
+    expect(ruleIds).toContain('scan-layer-kernel');
+    expect(ruleIds).toContain('scan-layer-platform');
+    expect(ruleIds).toContain('scan-layer-core');
+    expect(ruleIds).toContain('scan-layer-business');
+    expect(ruleIds).toContain('scan-nest-action-http-only');
+    expect(ruleIds).toContain('scan-doc-isolate-fake-flags');
+    expect(ruleIds).toContain('scan-doc-no-console-log');
+    expect(ruleIds).toContain('scan-react-no-dangerous-html');
+    expect(ruleIds).toContain('scan-db-no-destructive-sql');
+    expect(scanned.evidence.length).toBe(scanned.pack.rules.length);
+
+    // `lt init --auto` automatically populates gate commands + scanned rules with zero prompts
+    const initOut = spawnSync(
+      process.execPath,
+      [binPath, '--cwd', repo, '--json', 'init', '--auto', '--claude'],
+      { encoding: 'utf8' },
+    );
+    expect(initOut.status, initOut.stderr).toBe(0);
+
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    expect(config.gates.commands.map((c) => c.cmd)).toContain('pnpm ci:local');
+    expect(config.rules.some((r) => r.id === 'scan-layer-kernel')).toBe(true);
+    expect(config.rules.some((r) => r.id === 'scan-nest-action-http-only')).toBe(true);
+
+    // Verify auto-scanned rules enforce immediately via Hook engine
+    const identity = loadLocalIdentity(paths);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      const layerViolation = evaluateHookEvent(db, paths, config, identity, {
+        event: 'pre_tool',
+        client: 'claude',
+        cwd: repo,
+        toolName: 'Write',
+        filePath: 'apps/api/src/kernel/bad.ts',
+        content: "import { x } from '../business/order.js';\n",
+      });
+      expect(layerViolation.decision).toBe('deny');
+      expect(layerViolation.ruleId).toBe('scan-layer-kernel');
+    } finally {
+      db.close();
+    }
+
+    // `lt pack scan --save --apply` exports editable YAML pack and stays idempotent on apply
+    const scanCli = spawnSync(
+      process.execPath,
+      [
+        binPath,
+        '--cwd',
+        repo,
+        '--json',
+        'pack',
+        'scan',
+        '--save',
+        '--apply',
+        '--name',
+        'acme-pack',
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(scanCli.status, scanCli.stderr).toBe(0);
+    const scanJson = JSON.parse(scanCli.stdout) as {
+      savedPath: string | null;
+      applied: { addedRules: number };
+    };
+    expect(scanJson.savedPath).toBe(path.join(paths.latticeDir, 'packs', 'acme-pack.yaml'));
+    expect(fs.existsSync(scanJson.savedPath!)).toBe(true);
+    expect(scanJson.applied.addedRules).toBe(0);
+
+    // 2. Vite/bundler TypeScript project (`moduleResolution: bundler`) must NOT emit false-positive .js ext rule
+    const viteRepo = makeTempDir('lattice-vite-scan-');
+    fs.writeFileSync(
+      path.join(viteRepo, 'package.json'),
+      JSON.stringify({
+        name: 'vite-web',
+        type: 'module',
+        dependencies: { react: '^19.0.0' },
+        devDependencies: { typescript: '^5.8.0', vite: '^6.0.0' },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(viteRepo, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { moduleResolution: 'bundler' } }),
+    );
+    const viteScanned = scanRepoForRulePack(viteRepo);
+    expect(viteScanned.pack.rules.some((r) => r.id === 'scan-ts-esm-js-ext')).toBe(false);
+    expect(viteScanned.pack.rules.some((r) => r.id === 'scan-react-no-dangerous-html')).toBe(true);
   });
 });

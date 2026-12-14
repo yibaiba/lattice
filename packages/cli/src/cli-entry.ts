@@ -1,10 +1,15 @@
 import fs from 'node:fs';
+import path from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import { Command } from 'commander';
 import {
   applyRulePackToRepo,
   detectInstalledClients,
   initProject,
   listAvailableRulePacks,
+  mergeRulePackIntoConfig,
+  saveRulePackFile,
+  scanRepoForRulePack,
   uninstallProject,
   upgradeProject,
   type AdapterTarget,
@@ -28,7 +33,6 @@ import {
   createCheckpoint,
   createManagedWorktree,
   createTask,
-  detectStackTags,
   diffSinceCheckpoint,
   ensureSynced,
   finishSessionHandoff,
@@ -87,6 +91,7 @@ import {
   runMergeQueueAsync,
   runModelArenaAsync,
   runRepoDoctor,
+  saveConfig,
   saveLesson,
   saveSessionMemory,
   saveStateFact,
@@ -205,7 +210,17 @@ export async function runMainCli(argv: string[]): Promise<void> {
   program
     .command('init')
     .description('Initialize Lattice in the current repository (non-destructive)')
-    .option('--auto', 'Auto-detect ecosystem, workspace packages, and gate commands', false)
+    .option(
+      '--auto',
+      'Auto-detect ecosystem, gate commands, and project-tailored rules (non-interactive)',
+      false,
+    )
+    .option(
+      '-y, --yes',
+      'Non-interactive full auto setup (gate commands + scanned rules + git pre-commit)',
+      false,
+    )
+    .option('--no-auto-rules', 'Skip auto-scanning project rules during --auto init')
     .option('--dry-run', 'Preview planned changes without writing files', false)
     .option('--git-hooks', 'Install optional 1-line Git pre-commit safety gate', false)
     .option('--sync-mode <mode>', 'Sync mode: git | local', 'git')
@@ -229,35 +244,82 @@ export async function runMainCli(argv: string[]): Promise<void> {
       '--pack <name...>',
       'Apply team rule packs (e.g. ts-esm-strict, nestjs-layered, python-pytest)',
     )
-    .action((opts) => {
-      const targets = collectTargets(opts, globalCwd());
+    .action(async (opts) => {
+      const cwd = globalCwd();
+      const targets = collectTargets(opts, cwd);
       const withMcp = Boolean(opts.withMcp);
+      let auto = Boolean(opts.auto || opts.yes);
+      let autoRules = opts.autoRules !== false;
+      let gitHooks = Boolean(opts.gitHooks || opts.yes);
+      const explicitPacks = opts.pack as string[] | undefined;
+
+      // Single-prompt friendly confirmation ONLY for bare interactive human TTY runs;
+      // never blocks AI agents, scripts, pipes, --auto, --yes, --dry-run, or --json.
+      const isInteractiveBareInit =
+        Boolean(process.stdin.isTTY && process.stdout.isTTY) &&
+        !auto &&
+        !opts.dryRun &&
+        !globalJson() &&
+        (!explicitPacks || explicitPacks.length === 0);
+
+      if (isInteractiveBareInit) {
+        const preview = scanRepoForRulePack(cwd);
+        const cmds = preview.profile.suggestedCommands.map((c) => c.cmd);
+        const ruleCount = preview.pack.rules.length;
+        if (cmds.length > 0 || ruleCount > 0 || !gitHooks) {
+          process.stdout.write(
+            `Detected ${preview.profile.ecosystem}${preview.profile.packageManager ? ` (${preview.profile.packageManager})` : ''}${preview.stackTags.length > 0 ? ` [${preview.stackTags.join(', ')}]` : ''}:\n` +
+              `  Gate commands : ${cmds.length > 0 ? cmds.join(', ') : '(none detected)'}\n` +
+              `  Project rules : ${ruleCount} scanned rule(s)${
+                ruleCount > 0
+                  ? ` (${preview.pack.rules
+                      .map((r) => r.id)
+                      .slice(0, 4)
+                      .join(', ')}${ruleCount > 4 ? ', ...' : ''})`
+                  : ''
+              }\n` +
+              `  Git pre-commit: ${gitHooks ? 'enabled' : 'recommended (`lt gate --staged`)'}\n`,
+          );
+          const rl = createInterface({ input: process.stdin, output: process.stdout });
+          try {
+            const ans = (
+              await rl.question(
+                'Apply detected gate commands, project rules, and git pre-commit hook? [Y/n] ',
+              )
+            )
+              .trim()
+              .toLowerCase();
+            if (ans === '' || ans === 'y' || ans === 'yes') {
+              auto = true;
+              autoRules = true;
+              gitHooks = true;
+            }
+          } finally {
+            rl.close();
+          }
+        }
+      }
+
       const res = initProject({
-        cwd: globalCwd(),
+        cwd,
         targets,
-        auto: Boolean(opts.auto),
+        auto,
+        autoRules,
         dryRun: Boolean(opts.dryRun),
-        gitHooks: Boolean(opts.gitHooks),
+        gitHooks,
         syncMode: opts.syncMode === 'local' ? 'local' : 'git',
         actor: opts.user as string | undefined,
         modelFamily: opts.model as ModelFamily | undefined,
         commandBin: opts.bin as string | undefined,
-        packs: opts.pack as string[] | undefined,
+        packs: explicitPacks,
         withMcp,
       });
+
       let packHint = '';
-      if (opts.auto && (!opts.pack || (opts.pack as string[]).length === 0)) {
-        const stacks = detectStackTags(res.repoRoot);
-        const rec = stacks.includes('nestjs')
-          ? 'nestjs-layered'
-          : stacks.includes('typescript') && stacks.includes('esm')
-            ? 'ts-esm-strict'
-            : stacks.includes('python')
-              ? 'python-pytest'
-              : null;
-        if (rec) {
-          packHint = `\nTip: apply recommended team rule pack with \`lt pack apply ${rec}\``;
-        }
+      if (res.scannedPack && res.scannedPack.pack.rules.length > 0) {
+        packHint = `\nTip: inspect or export tailored project rules via \`lt pack scan --save\``;
+      } else if (!auto && (!explicitPacks || explicitPacks.length === 0)) {
+        packHint = `\nTip: auto-scan & apply project-specific rules anytime via \`lt pack scan --apply\``;
       }
       printOut(
         res,
@@ -2421,6 +2483,68 @@ export async function runMainCli(argv: string[]): Promise<void> {
       `Applied rule pack '${res.pack.name}' (+${res.addedRules.length} rules, +${res.addedForbiddenPaths.length} forbidden paths)`,
     );
   });
+
+  packCmd
+    .command('scan')
+    .description(
+      'Scan repo (package.json, tsconfig, layer layout, AGENTS.md/CLAUDE.md) to generate tailored hard rules',
+    )
+    .option('--apply', 'Merge scanned rules & forbidden paths into .lattice/lattice.yaml', false)
+    .option('--save', 'Save generated pack to .lattice/packs/<name>.yaml', false)
+    .option('--out <path>', 'Write generated YAML/JSON pack to a specific file path')
+    .option('--name <name>', 'Custom pack name (defaults to <repo>-rules)')
+    .action((opts) => {
+      const cwd = globalCwd();
+      const paths = resolveRepoPaths(cwd);
+      const scanned = scanRepoForRulePack(paths.worktreeRoot, {
+        name: opts.name as string | undefined,
+      });
+
+      let savedPath: string | null = null;
+      if (opts.out || opts.save) {
+        const target = opts.out
+          ? path.resolve(paths.worktreeRoot, opts.out as string)
+          : path.join(paths.latticeDir, 'packs', `${scanned.pack.name}.yaml`);
+        savedPath = saveRulePackFile(scanned.pack, target);
+      }
+
+      let applied: { addedRules: number; addedForbiddenPaths: number } | null = null;
+      if (opts.apply) {
+        const current = loadConfig(paths);
+        const merged = mergeRulePackIntoConfig(current, scanned.pack);
+        saveConfig(paths, merged.config);
+        applied = {
+          addedRules: merged.addedRules.length,
+          addedForbiddenPaths: merged.addedForbiddenPaths.length,
+        };
+      }
+
+      const evMap = new Map(scanned.evidence.map((e) => [e.ruleId, e]));
+      const lines: string[] = [
+        `Scanned ${scanned.repoRoot} (${scanned.profile.ecosystem}${scanned.profile.packageManager ? `/${scanned.profile.packageManager}` : ''}${scanned.stackTags.length > 0 ? ` | stacks: ${scanned.stackTags.join(', ')}` : ''})`,
+        `  Gate commands : ${scanned.profile.suggestedCommands.length > 0 ? scanned.profile.suggestedCommands.map((c) => c.cmd).join(', ') : '(none)'}`,
+        `  Generated pack: ${scanned.pack.name} (${scanned.pack.rules.length} rule(s), ${scanned.pack.forbiddenPaths.length} forbidden path(s))`,
+      ];
+      for (const r of scanned.pack.rules) {
+        const ev = evMap.get(r.id);
+        lines.push(
+          `    [${r.action}${r.failClosed ? '/failClosed' : ''}] ${r.id} (${(r.paths ?? ['**/*']).join(', ')}) — ${ev ? `${ev.source}: ${ev.reason}` : r.message}`,
+        );
+      }
+      if (savedPath) lines.push(`  SAVED pack -> ${savedPath}`);
+      if (applied) {
+        lines.push(
+          `  APPLIED into .lattice/lattice.yaml (+${applied.addedRules} rules, +${applied.addedForbiddenPaths} forbidden paths)`,
+        );
+      }
+      if (!savedPath && !applied) {
+        lines.push(
+          `  Run \`lt pack scan --apply\` to activate in lattice.yaml, or \`lt pack scan --save\` to export editable YAML.`,
+        );
+      }
+
+      printOut({ ...scanned, savedPath, applied }, globalJson(), lines.join('\n'));
+    });
 
   program
     .command('ui')

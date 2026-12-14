@@ -3,6 +3,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import {
   CustomRuleSchema,
+  detectStackTags,
   getLatticeHome,
   loadConfig,
   saveConfig,
@@ -11,6 +12,7 @@ import {
   type RepoPaths,
 } from '@lattice/core';
 import { z } from 'zod';
+import { detectRepoProfile, type DetectedRepoProfile } from './detect.js';
 
 export const RulePackSchema = z.object({
   name: z.string().min(1),
@@ -293,4 +295,424 @@ export function applyRulePackToRepo(
     addedRules: merged.addedRules,
     addedForbiddenPaths: merged.addedForbiddenPaths,
   };
+}
+
+export interface ScannedRuleEvidence {
+  ruleId: string;
+  source: 'package.json' | 'tsconfig.json' | 'layout' | 'docs';
+  reason: string;
+}
+
+export interface ScannedRulePackResult {
+  repoRoot: string;
+  pack: RulePack;
+  profile: DetectedRepoProfile;
+  stackTags: string[];
+  recommendedBuiltinPacks: string[];
+  evidence: ScannedRuleEvidence[];
+}
+
+const ORDERED_ARCH_LAYERS = ['kernel', 'platform', 'core', 'business', 'interaction'] as const;
+
+function readJsonSafe(filePath: string): Record<string, unknown> | null {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    // Strip simple single-line // comments for tsconfig.json compatibility
+    const cleaned = raw.replace(/^\s*\/\/.*$/gm, '');
+    const parsed: unknown = JSON.parse(cleaned);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectWorkspaceDeps(repoRoot: string): {
+  deps: Set<string>;
+  hasTypeModule: boolean;
+} {
+  const deps = new Set<string>();
+  let hasTypeModule = false;
+  const pkgFiles = [path.join(repoRoot, 'package.json')];
+  for (const parent of ['apps', 'packages']) {
+    const dir = path.join(repoRoot, parent);
+    if (!fs.existsSync(dir)) continue;
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          pkgFiles.push(path.join(dir, entry.name, 'package.json'));
+        }
+      }
+    } catch {
+      // Ignore unreadable directories
+    }
+  }
+  for (const pf of pkgFiles) {
+    const obj = readJsonSafe(pf);
+    if (!obj) continue;
+    if (obj.type === 'module') hasTypeModule = true;
+    for (const bucket of ['dependencies', 'devDependencies', 'peerDependencies']) {
+      const rec = obj[bucket];
+      if (rec && typeof rec === 'object' && !Array.isArray(rec)) {
+        for (const key of Object.keys(rec as Record<string, unknown>)) {
+          deps.add(key);
+        }
+      }
+    }
+  }
+  return { deps, hasTypeModule };
+}
+
+function readProjectInstructionDocs(repoRoot: string): string {
+  const parts: string[] = [];
+  for (const rel of ['AGENTS.md', 'CLAUDE.md', '.cursorrules']) {
+    const abs = path.join(repoRoot, rel);
+    if (!fs.existsSync(abs)) continue;
+    try {
+      const raw = fs.readFileSync(abs, 'utf8');
+      // Strip Lattice's own managed block so we only analyze the user's real repository rules
+      const stripped = raw.replace(
+        /<!--\s*lattice:start\s*-->[\s\S]*?<!--\s*lattice:end\s*-->/gi,
+        '',
+      );
+      if (stripped.trim()) parts.push(stripped);
+    } catch {
+      // Ignore unreadable doc
+    }
+  }
+  return parts.join('\n\n');
+}
+
+function detectPresentArchLayers(repoRoot: string): string[] {
+  const candidateRoots = [path.join(repoRoot, 'src'), path.join(repoRoot, 'src', 'modules')];
+  const appsDir = path.join(repoRoot, 'apps');
+  if (fs.existsSync(appsDir)) {
+    try {
+      for (const entry of fs.readdirSync(appsDir, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          candidateRoots.push(
+            path.join(appsDir, entry.name, 'src'),
+            path.join(appsDir, entry.name, 'src', 'modules'),
+          );
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  let best: string[] = [];
+  for (const srcRoot of candidateRoots) {
+    if (!fs.existsSync(srcRoot)) continue;
+    const found = ORDERED_ARCH_LAYERS.filter((layer) => {
+      const abs = path.join(srcRoot, layer);
+      return fs.existsSync(abs) && fs.statSync(abs).isDirectory();
+    });
+    if (found.length > best.length) best = found;
+  }
+  return best;
+}
+
+/**
+ * Zero-LLM, deterministic (<15ms) repository scanner that inspects `package.json` (root + workspaces),
+ * `tsconfig.json`, directory layer layout, and user instruction docs (`AGENTS.md` / `CLAUDE.md`)
+ * to generate a high-precision, project-tailored enforceable Rule Pack.
+ */
+export function scanRepoForRulePack(
+  repoRoot: string,
+  opts?: { name?: string },
+): ScannedRulePackResult {
+  const resolvedRoot = fs.existsSync(repoRoot) ? fs.realpathSync(repoRoot) : path.resolve(repoRoot);
+  const repoSlug =
+    (opts?.name ?? `${path.basename(resolvedRoot)}-rules`)
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'project-rules';
+
+  const profile = detectRepoProfile(resolvedRoot);
+  const stackTags = detectStackTags(resolvedRoot);
+  const { deps, hasTypeModule } = collectWorkspaceDeps(resolvedRoot);
+  const docsText = readProjectInstructionDocs(resolvedRoot);
+
+  const tsconfig =
+    readJsonSafe(path.join(resolvedRoot, 'tsconfig.base.json')) ??
+    readJsonSafe(path.join(resolvedRoot, 'tsconfig.json'));
+  const compilerOpts =
+    tsconfig?.compilerOptions && typeof tsconfig.compilerOptions === 'object'
+      ? (tsconfig.compilerOptions as Record<string, unknown>)
+      : {};
+  const moduleRes = String(compilerOpts.moduleResolution ?? '').toLowerCase();
+
+  const hasTs =
+    stackTags.includes('typescript') ||
+    deps.has('typescript') ||
+    fs.existsSync(path.join(resolvedRoot, 'tsconfig.json'));
+  const hasNest =
+    stackTags.includes('nestjs') || deps.has('@nestjs/core') || deps.has('@nestjs/common');
+  const hasReact = deps.has('react') || deps.has('next');
+  const hasDb =
+    deps.has('prisma') ||
+    deps.has('@prisma/client') ||
+    deps.has('drizzle-orm') ||
+    deps.has('typeorm') ||
+    deps.has('pg');
+  const isNodeEsmTs =
+    hasTs &&
+    (moduleRes === 'nodenext' ||
+      moduleRes === 'node16' ||
+      (hasTypeModule && moduleRes !== 'bundler') ||
+      /\.js`?\s+relative\s+imports/i.test(docsText));
+
+  const rules: CustomRule[] = [];
+  const forbiddenPaths: string[] = [];
+  const evidence: ScannedRuleEvidence[] = [];
+  const recommendedBuiltinPacks: string[] = [];
+
+  const addRule = (
+    rule: CustomRule,
+    source: ScannedRuleEvidence['source'],
+    reason: string,
+  ): void => {
+    if (rules.some((r) => r.id === rule.id)) return;
+    rules.push(rule);
+    evidence.push({ ruleId: rule.id, source, reason });
+  };
+
+  if (hasNest) recommendedBuiltinPacks.push('nestjs-layered');
+  else if (isNodeEsmTs) recommendedBuiltinPacks.push('ts-esm-strict');
+  if (profile.ecosystem === 'python') recommendedBuiltinPacks.push('python-pytest');
+
+  // 1. TypeScript security & ESM import hygiene
+  if (hasTs) {
+    addRule(
+      {
+        id: 'scan-ts-no-eval',
+        when: 'pre_edit',
+        paths: ['**/*.ts', '**/*.tsx', '**/*.mts'],
+        forbidRegex: '\\b(?:eval|new\\s+Function)\\s*\\(',
+        action: 'block',
+        message: 'Forbidden dynamic code execution (eval / new Function) in TypeScript source.',
+        failClosed: true,
+      },
+      'package.json',
+      'Detected TypeScript project',
+    );
+  }
+
+  if (isNodeEsmTs) {
+    addRule(
+      {
+        id: 'scan-ts-esm-js-ext',
+        when: 'pre_edit',
+        paths: ['src/**/*.ts', 'apps/**/*.ts', 'packages/**/*.ts'],
+        forbidRegex: 'from\\s+[\'"]\\.{1,2}/[^\'"]+\\.ts[\'"]',
+        action: 'block',
+        message: 'TypeScript ESM relative imports must use .js extension (not .ts).',
+        failClosed: false,
+      },
+      moduleRes === 'nodenext' || moduleRes === 'node16' ? 'tsconfig.json' : 'package.json',
+      moduleRes ? `moduleResolution=${moduleRes}` : 'package.json uses ESM ("type": "module")',
+    );
+  }
+
+  // 2. Layered architecture enforcement (only for layers that actually exist on disk!)
+  const presentLayers = detectPresentArchLayers(resolvedRoot);
+  const docsMentionLayers =
+    /lower\s+layers\s+cannot\s+import\s+higher\s+layers|kernel\s*(?:→|->)\s*platform/i.test(
+      docsText,
+    );
+  if (presentLayers.length >= 2 && (hasNest || docsMentionLayers)) {
+    for (let i = 0; i < presentLayers.length - 1; i++) {
+      const lower = presentLayers[i]!;
+      const higher = presentLayers.slice(i + 1);
+      addRule(
+        {
+          id: `scan-layer-${lower}`,
+          when: 'pre_edit',
+          paths: [`**/${lower}/**/*.ts`],
+          forbidRegex: `from\\s+['"][^'"]*(?:${higher.map((h) => `/${h}/`).join('|')})`,
+          action: 'block',
+          message: `Layer violation: '${lower}' cannot import higher layers (${higher.join('/')}).`,
+          failClosed: true,
+        },
+        'layout',
+        `Detected ordered architecture layers (${presentLayers.join(' -> ')})`,
+      );
+    }
+  }
+
+  // 3. Docs-derived high-precision conventions (AGENTS.md / CLAUDE.md)
+  if (
+    hasNest &&
+    /(?:do\s+not\s+use\s+PUT,\s*PATCH,\s*DELETE|GET\/POST\s+\/api\/\{Action\}|禁止\s*PUT)/i.test(
+      docsText,
+    )
+  ) {
+    addRule(
+      {
+        id: 'scan-nest-action-http-only',
+        when: 'pre_edit',
+        paths: ['**/*.controller.ts'],
+        forbidRegex: '@(?:Put|Patch|Delete)\\s*\\(',
+        action: 'block',
+        message:
+          'HTTP Action API policy: use GET/POST /api/{Action} only; PUT/PATCH/DELETE decorators are forbidden.',
+        failClosed: false,
+      },
+      'docs',
+      'AGENTS.md / CLAUDE.md enforces GET/POST /api/{Action} without PUT/PATCH/DELETE',
+    );
+  }
+
+  if (/\b(?:AUTH_DEV_FAKE|LLM_FAKE)\b/.test(docsText)) {
+    addRule(
+      {
+        id: 'scan-doc-isolate-fake-flags',
+        when: 'pre_edit',
+        paths: ['src/**/*.ts', 'apps/**/src/**/*.ts', 'packages/**/src/**/*.ts'],
+        excludePaths: ['**/*.test.ts', '**/*.int.test.ts', '**/test/**'],
+        forbidRegex: '\\b(?:AUTH_DEV_FAKE|LLM_FAKE)\\s*===?\\s*[\'"]?1',
+        action: 'warn',
+        message: 'Keep dev/fake auth or LLM switches isolated outside business runtime code.',
+        failClosed: false,
+      },
+      'docs',
+      'AGENTS.md / CLAUDE.md requires isolating AUTH_DEV_FAKE / LLM_FAKE branches',
+    );
+  }
+
+  if (/(?:avoid|no|forbid|禁止)\s+`?console\.log`?|structured\s+logger/i.test(docsText)) {
+    addRule(
+      {
+        id: 'scan-doc-no-console-log',
+        when: 'pre_edit',
+        paths: ['src/**/*.ts', 'apps/**/src/**/*.ts', 'packages/**/src/**/*.ts'],
+        excludePaths: ['**/*.test.ts', '**/cli/**', '**/scripts/**'],
+        forbidRegex: '\\bconsole\\.log\\s*\\(',
+        action: 'warn',
+        message: 'Avoid stray console.log in runtime source; use structured logger.',
+        failClosed: false,
+      },
+      'docs',
+      'Project instructions forbid console.log or require structured logging',
+    );
+  }
+
+  // 4. Frontend / DB / Multi-language high-precision rules
+  if (hasReact) {
+    addRule(
+      {
+        id: 'scan-react-no-dangerous-html',
+        when: 'pre_edit',
+        paths: ['**/*.tsx', '**/*.jsx'],
+        forbidRegex: '\\bdangerouslySetInnerHTML\\b',
+        action: 'warn',
+        message: 'Review dangerouslySetInnerHTML usage carefully to prevent XSS.',
+        failClosed: false,
+      },
+      'package.json',
+      'Detected React / Next.js dependency',
+    );
+  }
+
+  if (hasDb) {
+    addRule(
+      {
+        id: 'scan-db-no-destructive-sql',
+        when: 'pre_edit',
+        paths: ['src/**/*.ts', 'apps/**/src/**/*.ts', 'packages/**/src/**/*.ts'],
+        excludePaths: ['**/*.test.ts', '**/*.int.test.ts', '**/migrations/**', '**/migration/**'],
+        forbidRegex: '\\b(?:DROP\\s+TABLE|TRUNCATE\\s+TABLE)\\b',
+        action: 'block',
+        message:
+          'Destructive SQL (DROP TABLE / TRUNCATE TABLE) is blocked outside migrations/tests.',
+        failClosed: false,
+      },
+      'package.json',
+      'Detected SQL/ORM database dependency (Prisma / Drizzle / TypeORM / pg)',
+    );
+  }
+
+  if (profile.ecosystem === 'python') {
+    for (const r of BUILTIN_RULE_PACKS['python-pytest']!.rules) {
+      addRule(r, 'package.json', 'Detected Python project (pyproject.toml / pytest.ini)');
+    }
+    forbiddenPaths.push('**/.venv/**');
+  }
+
+  if (profile.ecosystem === 'go') {
+    addRule(
+      {
+        id: 'scan-go-no-panic-in-pkg',
+        when: 'pre_edit',
+        paths: ['**/*.go'],
+        excludePaths: ['**/*_test.go', '**/cmd/**', 'main.go'],
+        forbidRegex: '\\bpanic\\s*\\(',
+        action: 'warn',
+        message: 'Prefer returning errors instead of calling panic() in Go library packages.',
+        failClosed: false,
+      },
+      'package.json',
+      'Detected Go module (go.mod)',
+    );
+  }
+
+  if (profile.ecosystem === 'rust') {
+    addRule(
+      {
+        id: 'scan-rust-warn-unsafe',
+        when: 'pre_edit',
+        paths: ['**/*.rs'],
+        excludePaths: ['**/tests/**'],
+        forbidRegex: '\\bunsafe\\s*\\{',
+        action: 'warn',
+        message: 'Review unsafe block carefully and document safety invariants.',
+        failClosed: false,
+      },
+      'package.json',
+      'Detected Rust crate (Cargo.toml)',
+    );
+  }
+
+  if (profile.ecosystem === 'node') {
+    forbiddenPaths.push('**/.env.production', '**/.env.local');
+  }
+
+  const tags = [
+    ...new Set([
+      ...stackTags,
+      ...(hasReact ? ['react'] : []),
+      ...(hasDb ? ['sql'] : []),
+      ...(presentLayers.length >= 2 ? ['layered'] : []),
+    ]),
+  ].sort();
+
+  const pack: RulePack = {
+    name: repoSlug,
+    description: `Auto-scanned project rules for ${path.basename(resolvedRoot)} (${tags.join(', ') || profile.ecosystem})`,
+    tags,
+    forbiddenPaths: [...new Set(forbiddenPaths)],
+    rules,
+  };
+
+  return {
+    repoRoot: resolvedRoot,
+    pack,
+    profile,
+    stackTags: tags,
+    recommendedBuiltinPacks,
+    evidence,
+  };
+}
+
+export function saveRulePackFile(pack: RulePack, filePath: string): string {
+  const abs = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  const content = abs.endsWith('.json')
+    ? JSON.stringify(pack, null, 2) + '\n'
+    : YAML.stringify(pack, { lineWidth: 100 });
+  fs.writeFileSync(abs, content, 'utf8');
+  return abs;
 }

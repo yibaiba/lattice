@@ -17,7 +17,12 @@ import {
   type SyncMode,
 } from '@lattice/core';
 import { buildAutoConfig, type DetectedRepoProfile } from './detect.js';
-import { mergeRulePackIntoConfig, resolveRulePack } from './packs.js';
+import {
+  mergeRulePackIntoConfig,
+  resolveRulePack,
+  scanRepoForRulePack,
+  type ScannedRulePackResult,
+} from './packs.js';
 import { renderPiExtension } from './pi-extension.js';
 import { LATTICE_MARKER_END, LATTICE_MARKER_START, renderLatticeDocs } from './skills.js';
 
@@ -28,6 +33,8 @@ export interface InitOptions {
   cwd: string;
   targets: AdapterTarget[];
   auto?: boolean;
+  /** Auto-scan repo conventions into lattice.yaml rules during --auto fresh init (default true when auto=true and no explicit packs) */
+  autoRules?: boolean;
   dryRun?: boolean;
   gitHooks?: boolean;
   syncMode?: SyncMode;
@@ -49,6 +56,7 @@ export interface InitResult {
   dryRun: boolean;
   repoRoot: string;
   profile?: DetectedRepoProfile;
+  scannedPack?: ScannedRulePackResult;
   actions: PlannedAction[];
   indexedFiles: number;
 }
@@ -381,12 +389,29 @@ export function initProject(opts: InitOptions): InitResult {
   const actions: PlannedAction[] = [];
 
   let profile: DetectedRepoProfile | undefined;
+  let scannedPack: ScannedRulePackResult | undefined;
   let configToWrite = defaultConfig({ syncMode });
 
   if (opts.auto) {
     const auto = buildAutoConfig(paths.worktreeRoot, syncMode);
     configToWrite = auto.config;
     profile = auto.profile;
+
+    if (opts.autoRules !== false && (!opts.packs || opts.packs.length === 0)) {
+      scannedPack = scanRepoForRulePack(paths.worktreeRoot);
+      if (
+        !fs.existsSync(paths.configPath) &&
+        (scannedPack.pack.rules.length > 0 || scannedPack.pack.forbiddenPaths.length > 0)
+      ) {
+        const merged = mergeRulePackIntoConfig(configToWrite, scannedPack.pack);
+        configToWrite = merged.config;
+        actions.push({
+          op: 'update',
+          path: paths.configPath,
+          detail: `Auto-scanned project rules '${scannedPack.pack.name}' (+${merged.addedRules.length} rules, +${merged.addedForbiddenPaths.length} forbidden paths)`,
+        });
+      }
+    }
   }
 
   // Apply requested declarative Rule Packs (e.g. ts-esm-strict, nestjs-layered, python-pytest)
@@ -851,6 +876,7 @@ export function initProject(opts: InitOptions): InitResult {
     dryRun,
     repoRoot: paths.mainRepoRoot,
     profile,
+    scannedPack,
     actions,
     indexedFiles,
   };

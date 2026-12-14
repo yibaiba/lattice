@@ -162,7 +162,8 @@ export function applyRuleGraduations(
 
   const nextConfig: LatticeConfig = {
     ...config,
-    rules: [...config.rules, ...selected.map((s) => s.proposedRule)],
+    // Prepend graduated team vaccines ahead of generic auto-scanned rules so team-specific messages win
+    rules: [...selected.map((s) => s.proposedRule), ...config.rules],
   };
   saveConfig(paths, nextConfig);
 
