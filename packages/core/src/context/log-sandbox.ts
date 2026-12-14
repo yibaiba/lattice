@@ -24,6 +24,8 @@ export interface LogDigest {
   redactedSecretsCount?: number;
 }
 
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*m`, 'g');
+
 /**
  * Language-aware smart error parser for tsc, Vitest/Jest, ESLint, Playwright, Go, Rust, Python.
  * Turns thousands of log lines into a concise deduplicated fault table.
@@ -47,7 +49,10 @@ export function parseMultiLangDiagnostics(rawOutput: string): {
   };
 
   for (let i = 0; i < lines.length; i++) {
-    const line = (lines[i] ?? '').trim();
+    const line = (lines[i] ?? '')
+      .replace(ANSI_ESCAPE_RE, '')
+      .trim()
+      .replace(/^Write-Error:\s*/i, '');
     if (!line) continue;
 
     // Test summary counts (Vitest / Jest / Pytest / Go)

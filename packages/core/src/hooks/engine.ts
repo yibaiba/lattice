@@ -89,7 +89,8 @@ export interface HookDecision {
 
 const WRITE_TOOL_RE =
   /^(?:write|edit|multiedit|write_file|edit_file|replace|replace_file_content|multi_replace_file_content|notebookedit)$/i;
-const SHELL_TOOL_RE = /^(?:bash|shell|run_command|run_shell_command|terminal|execute)$/i;
+const SHELL_TOOL_RE =
+  /^(?:bash|shell|run_command|run_shell_command|terminal|execute|powershell|pwsh|run_powershell|cmd)$/i;
 const SUBAGENT_TOOL_RE = /^(?:agent|task|invoke_subagent|subagent)$/i;
 
 const DANGEROUS_SHELL_PATTERNS: Array<{ re: RegExp; ruleId: string; reason: string }> = [
@@ -104,12 +105,22 @@ const DANGEROUS_SHELL_PATTERNS: Array<{ re: RegExp; ruleId: string; reason: stri
     reason: 'Blocked catastrophic rm -rf target',
   },
   {
+    re: /\b(?:Remove-Item|ri|rd|rmdir)(?=[^\n]*\s-(?:Recurse|r)\b)(?=[^\n]*\s-(?:Force|fo)\b)[^\n]*\s['"]?(?:[A-Za-z]:\\|\/|~|\$HOME|\.\.)(?:['"]|\s|$)/i,
+    ruleId: 'no-destructive-rm',
+    reason: 'Blocked catastrophic PowerShell recursive delete target',
+  },
+  {
+    re: /\b(?:del|erase|rd|rmdir)\b(?=[^\n]*\/[sS]\b)(?=[^\n]*\/[qQfF]\b)[^\n]*\s['"]?(?:[A-Za-z]:\\|\/|~|\.\.)(?:['"]|\s|$)/i,
+    ruleId: 'no-destructive-rm',
+    reason: 'Blocked catastrophic Windows recursive delete target',
+  },
+  {
     re: /\bgit\s+reset\s+--hard\b/i,
     ruleId: 'no-hard-reset',
     reason: 'Blocked git reset --hard (use `lt rollback` for reversible shadow rollback)',
   },
   {
-    re: /(?:(?:^|[;&|]\s*)[^\n]*?>+\s*|(?:\b(?:tee|cp|mv|install)\b[^\n]*?\s|\bsed\s+[^\n]*?-i[^\n]*?\s|\bdd\b[^\n]*?\bof=))['"]?(?:[^\s'"/]+\/)*(?:\.env(?:\.(?!example\b)[\w.-]+)?|\.secrets(?:\/[^\s'"]*)?)['"]?(?:\s|$|[;&|])/i,
+    re: /(?:(?:^|[;&|]\s*)[^\n]*?>+\s*|(?:\b(?:tee|cp|mv|install|Set-Content|sc|Add-Content|ac|Out-File|Copy-Item|cpi|Move-Item|mi|New-Item)\b[^\n]*?\s|\bsed\s+[^\n]*?-i[^\n]*?\s|\bdd\b[^\n]*?\bof=))['"]?(?:[^\s'"/\\]+[/\\])*(?:\.env(?:\.(?!example\b)[\w.-]+)?|\.secrets(?:[/\\][^\s'"]*)?)['"]?(?:\s|$|[;&|])/i,
     ruleId: 'no-shell-secret-write',
     reason: 'Blocked shell command writing into forbidden secret file (.env / .secrets)',
   },

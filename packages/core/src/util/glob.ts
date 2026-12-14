@@ -5,7 +5,12 @@ export function normalizeRelPath(p: string): string {
 }
 
 function matchSingleGlob(target: string, pattern: string): boolean {
-  if (target === pattern) return true;
+  const normPat = normalizeRelPath(pattern);
+  if (target === normPat) return true;
+  // Plain directory path (e.g. `src/auth` or `src/auth/`) matches all files inside it
+  if (normPat.length > 0 && !/[*?[\]{}]/.test(normPat) && target.startsWith(`${normPat}/`)) {
+    return true;
+  }
   if (picomatch.isMatch(target, pattern, { dot: true })) return true;
   // Support literal parentheses in directory names (e.g. Next.js `app/(auth)/**`, `src/my app (v2)/**`)
   if (/[()]/.test(pattern)) {

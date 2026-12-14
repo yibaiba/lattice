@@ -361,8 +361,8 @@ export function resolveWindowsShimExec(
   const hasSep = command.includes('/') || command.includes('\\');
   if (hasSep) {
     candidates.push(command);
-    if (!/\.(?:exe|cmd|bat)$/i.test(command)) {
-      candidates.push(`${command}.exe`, `${command}.cmd`, `${command}.bat`);
+    if (!/\.(?:exe|cmd|bat|ps1)$/i.test(command)) {
+      candidates.push(`${command}.exe`, `${command}.cmd`, `${command}.bat`, `${command}.ps1`);
     }
   } else {
     const dirs = pathEnv.split(path.delimiter).filter(Boolean);
@@ -371,6 +371,7 @@ export function resolveWindowsShimExec(
         path.join(dir, `${command}.exe`),
         path.join(dir, `${command}.cmd`),
         path.join(dir, `${command}.bat`),
+        path.join(dir, `${command}.ps1`),
       );
     }
   }
@@ -381,14 +382,23 @@ export function resolveWindowsShimExec(
       if (/\.exe$/i.test(cand)) {
         return { file: cand, prefixArgs: [] };
       }
-      if (/\.(?:cmd|bat)$/i.test(cand)) {
+      if (/\.(?:cmd|bat|ps1)$/i.test(cand)) {
         const stat = fs.statSync(cand);
         if (stat.size > 16 * 1024) continue;
         const raw = fs.readFileSync(cand, 'utf8');
-        const m = raw.match(/"(?:%dp0%|%~dp0)[\\/]*([^"\r\n]+\.(?:m|c)?js)"/i);
-        if (m?.[1]) {
-          const relScript = m[1].replace(/\\/g, path.sep);
+        // 1. Relative npm/pnpm/yarn shim using %dp0% / %~dp0 / $basedir
+        const relM = raw.match(/["'](?:%dp0%|%~dp0|\$basedir)[\\/]*([^"'\r\n]+\.(?:m|c)?js)["']/i);
+        if (relM?.[1]) {
+          const relScript = relM[1].replace(/\\/g, path.sep);
           const resolvedScript = path.resolve(path.dirname(cand), relScript);
+          if (fs.existsSync(resolvedScript) && fs.statSync(resolvedScript).isFile()) {
+            return { file: nodeExecPath, prefixArgs: [resolvedScript] };
+          }
+        }
+        // 2. Direct absolute-path Node wrapper (e.g. Lattice `lattice.cmd` / `lattice.ps1`)
+        const absM = raw.match(/\bnode(?:\.exe)?\b[^\r\n]*?["']([^"'\r\n]+\.(?:m|c)?js)["']/i);
+        if (absM?.[1]) {
+          const resolvedScript = absM[1].replace(/''/g, "'");
           if (fs.existsSync(resolvedScript) && fs.statSync(resolvedScript).isFile()) {
             return { file: nodeExecPath, prefixArgs: [resolvedScript] };
           }

@@ -2,6 +2,24 @@
 import fs from 'node:fs';
 import { enableCompileCache } from 'node:module';
 
+// Suppress Node 22's noisy `ExperimentalWarning: SQLite` on stderr so PowerShell
+// ($ErrorActionPreference='Stop'), hook JSON parsers, and MCP stdio stay clean.
+const origEmitWarning = process.emitWarning.bind(process);
+process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
+  const msg = typeof warning === 'string' ? warning : warning?.message;
+  const type =
+    typeof args[0] === 'string' ? args[0] : (args[0] as { type?: string } | undefined)?.type;
+  if (
+    (type === 'ExperimentalWarning' ||
+      (warning instanceof Error && warning.name === 'ExperimentalWarning')) &&
+    typeof msg === 'string' &&
+    msg.includes('SQLite')
+  ) {
+    return;
+  }
+  return (origEmitWarning as (...a: unknown[]) => void)(warning, ...args);
+}) as typeof process.emitWarning;
+
 try {
   enableCompileCache();
 } catch {

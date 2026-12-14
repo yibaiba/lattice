@@ -117,17 +117,17 @@ function linkBinary(name) {
 
     fs.writeFileSync(
       ps1Path,
-      `#!/usr/bin/env pwsh\r\n# lattice-cli-shim\r\n& node '${psTarget}' @args\r\nexit $LASTEXITCODE\r\n`,
+      `#!/usr/bin/env pwsh\r\n# lattice-cli-shim\r\nif ($MyInvocation.ExpectingInput) {\r\n  $input | & node --disable-warning=ExperimentalWarning '${psTarget}' @args\r\n} else {\r\n  & node --disable-warning=ExperimentalWarning '${psTarget}' @args\r\n}\r\nexit $LASTEXITCODE\r\n`,
       'utf8',
     );
     fs.writeFileSync(
       cmdPath,
-      `@echo off\r\nrem lattice-cli-shim\r\nnode "${cmdTarget}" %*\r\n`,
+      `@echo off\r\nrem lattice-cli-shim\r\nnode --disable-warning=ExperimentalWarning "${cmdTarget}" %*\r\n`,
       'utf8',
     );
     fs.writeFileSync(
       shPath,
-      `#!/usr/bin/env sh\n# lattice-cli-shim\nexec node "${posixTarget}" "$@"\n`,
+      `#!/usr/bin/env sh\n# lattice-cli-shim\nexec node --disable-warning=ExperimentalWarning "${posixTarget}" "$@"\n`,
       'utf8',
     );
     return;
