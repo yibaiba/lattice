@@ -24,12 +24,20 @@ export interface RepoPaths {
   localIdentityPath: string;
 }
 
+export function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  }
+  return trimmed;
+}
+
 export function runGit(
   cwd: string,
   args: string[],
   envExtra?: Record<string, string>,
 ): { ok: boolean; stdout: string; stderr: string; status: number } {
-  const res = spawnSync('git', args, {
+  const res = spawnSync('git', ['-c', 'core.quotepath=false', ...args], {
     cwd,
     encoding: 'utf8',
     env: envExtra ? { ...process.env, ...envExtra } : process.env,
@@ -48,7 +56,7 @@ export function runGitOrThrow(
   args: string[],
   envExtra?: Record<string, string>,
 ): string {
-  return execFileSync('git', args, {
+  return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
     cwd,
     encoding: 'utf8',
     env: envExtra ? { ...process.env, ...envExtra } : process.env,
@@ -191,7 +199,7 @@ export function isWorkingTreeClean(cwd: string): { clean: boolean; dirtyFiles: s
   const dirtyFiles = res.stdout
     .split(/\r?\n/)
     .filter((line) => line.length > 0)
-    .map((line) => normalizeRelPath(line.slice(3).trim()));
+    .map((line) => normalizeRelPath(unquoteGitPath(line.slice(3))));
   return { clean: dirtyFiles.length === 0, dirtyFiles };
 }
 
@@ -201,7 +209,7 @@ export function getDiffFiles(cwd: string, baseRef: string, stagedOnly = false): 
     const staged = runGit(cwd, ['diff', '--cached', '--name-only']);
     if (staged.ok) {
       for (const line of staged.stdout.split(/\r?\n/)) {
-        if (line.trim()) files.add(normalizeRelPath(line.trim()));
+        if (line.trim()) files.add(normalizeRelPath(unquoteGitPath(line)));
       }
     }
     return [...files].sort();
@@ -211,13 +219,13 @@ export function getDiffFiles(cwd: string, baseRef: string, stagedOnly = false): 
     const committed = runGit(cwd, ['diff', '--name-only', `${baseRef}...HEAD`]);
     if (committed.ok) {
       for (const line of committed.stdout.split(/\r?\n/)) {
-        if (line.trim()) files.add(normalizeRelPath(line.trim()));
+        if (line.trim()) files.add(normalizeRelPath(unquoteGitPath(line)));
       }
     } else {
       const direct = runGit(cwd, ['diff', '--name-only', `${baseRef}..HEAD`]);
       if (direct.ok) {
         for (const line of direct.stdout.split(/\r?\n/)) {
-          if (line.trim()) files.add(normalizeRelPath(line.trim()));
+          if (line.trim()) files.add(normalizeRelPath(unquoteGitPath(line)));
         }
       }
     }
@@ -228,7 +236,7 @@ export function getDiffFiles(cwd: string, baseRef: string, stagedOnly = false): 
     for (const line of working.stdout.split(/\r?\n/)) {
       if (!line.trim()) continue;
       const filePart = line.slice(3).trim().split(' -> ').pop() ?? '';
-      if (filePart) files.add(normalizeRelPath(filePart));
+      if (filePart) files.add(normalizeRelPath(unquoteGitPath(filePart)));
     }
   }
 
@@ -266,8 +274,10 @@ export function getAddedDiffLines(
     const lines = res.stdout.split(/\r?\n/);
     for (const raw of lines) {
       if (raw.startsWith('diff --git ')) {
-        const m = raw.match(/^diff --git a\/(.+?) b\/(.+)$/);
-        currentFile = m?.[2] ? normalizeRelPath(m[2]) : '';
+        const quotedM = raw.match(/^diff --git "a\/(.+?)" "b\/(.+)"$/);
+        const plainM = raw.match(/^diff --git a\/(.+?) b\/(.+)$/);
+        const bPath = quotedM?.[2] ? unquoteGitPath(`"${quotedM[2]}"`) : plainM?.[2];
+        currentFile = bPath ? normalizeRelPath(bPath) : '';
         currentLine = 0;
         continue;
       }
@@ -293,7 +303,7 @@ export function getAddedDiffLines(
     const untracked = runGit(cwd, ['ls-files', '--others', '--exclude-standard']);
     if (untracked.ok && untracked.stdout) {
       for (const rel of untracked.stdout.split(/\r?\n/)) {
-        const trimmed = rel.trim();
+        const trimmed = unquoteGitPath(rel);
         if (!trimmed) continue;
         const abs = path.join(cwd, trimmed);
         try {

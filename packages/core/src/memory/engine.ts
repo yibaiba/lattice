@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { redactSecrets } from '../gates/boundary.js';
 import { type LatticeConfig, type LessonRecord, type SessionMemory } from '../schema/index.js';
 import { checkStaleSpecs, indexLivingSpecs } from '../specs/index.js';
 import {
@@ -47,10 +48,10 @@ export function saveSessionMemory(
     branch: input.branch ?? (paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : ''),
     taskId: input.taskId,
     topicKey: input.topicKey,
-    summary: input.summary.trim(),
-    decisions: input.decisions ?? [],
-    openLoops: input.openLoops ?? [],
-    nextStep: input.nextStep ?? '',
+    summary: redactSecrets(input.summary.trim()).redacted,
+    decisions: (input.decisions ?? []).map((d) => redactSecrets(d).redacted),
+    openLoops: (input.openLoops ?? []).map((l) => redactSecrets(l).redacted),
+    nextStep: redactSecrets(input.nextStep ?? '').redacted,
     createdAt: nowIso(),
   };
 
@@ -82,15 +83,16 @@ export function saveStateFact(
   value: string,
   actor: string,
 ): StateFact {
+  const safeValue = redactSecrets(value.trim()).redacted;
   const evt = appendEvent(db, paths.streamPath, config.syncMode, {
     type: 'memory.state',
     actor,
     role: 'implementer',
-    payload: { topicKey: topicKey.trim(), value: value.trim() },
+    payload: { topicKey: topicKey.trim(), value: safeValue },
   });
   return {
     topicKey: topicKey.trim(),
-    value: value.trim(),
+    value: safeValue,
     actor,
     validFrom: evt.ts,
     validUntil: null,
@@ -151,9 +153,9 @@ export function saveLesson(
     topicKey: input.topicKey,
     pathGlobs: input.pathGlobs && input.pathGlobs.length > 0 ? input.pathGlobs : ['**/*'],
     errorFingerprint: input.errorFingerprint,
-    trigger: input.trigger.trim(),
-    rule: input.rule.trim(),
-    fixPattern: input.fixPattern?.trim() ?? '',
+    trigger: redactSecrets(input.trigger.trim()).redacted,
+    rule: redactSecrets(input.rule.trim()).redacted,
+    fixPattern: redactSecrets(input.fixPattern?.trim() ?? '').redacted,
     scope: input.scope ?? 'repo',
     hitCount: 0,
     createdAt: nowIso(),

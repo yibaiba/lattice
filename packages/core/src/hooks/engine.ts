@@ -98,7 +98,7 @@ const DANGEROUS_SHELL_PATTERNS: Array<{ re: RegExp; ruleId: string; reason: stri
     reason: 'Blocked destructive git force push',
   },
   {
-    re: /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(?:\/|~|\$HOME|\.\.)(?:\s|$)/,
+    re: /\brm(?=[^\n]*\s(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s|$))(?=[^\n]*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?:\s|$))\s+(?:-[a-zA-Z-]+\s+)+(?:\/|~|\$HOME|\.\.)(?:\s|$)/,
     ruleId: 'no-destructive-rm',
     reason: 'Blocked catastrophic rm -rf target',
   },
@@ -108,9 +108,9 @@ const DANGEROUS_SHELL_PATTERNS: Array<{ re: RegExp; ruleId: string; reason: stri
     reason: 'Blocked git reset --hard (use `lt rollback` for reversible shadow rollback)',
   },
   {
-    re: /(?:^|[;&|]\s*)[^\n]*?>+\s*['"]?(?:[^\s'"/]+\/)*(?:\.env(?:\.(?!example\b)[\w.-]+)?|\.secrets(?:\/[^\s'"]*)?)['"]?(?:\s|$|[;&|])/i,
+    re: /(?:(?:^|[;&|]\s*)[^\n]*?>+\s*|(?:\b(?:tee|cp|mv|install)\b[^\n]*?\s|\bsed\s+[^\n]*?-i[^\n]*?\s|\bdd\b[^\n]*?\bof=))['"]?(?:[^\s'"/]+\/)*(?:\.env(?:\.(?!example\b)[\w.-]+)?|\.secrets(?:\/[^\s'"]*)?)['"]?(?:\s|$|[;&|])/i,
     ruleId: 'no-shell-secret-write',
-    reason: 'Blocked shell redirection writing into forbidden secret file (.env / .secrets)',
+    reason: 'Blocked shell command writing into forbidden secret file (.env / .secrets)',
   },
 ];
 

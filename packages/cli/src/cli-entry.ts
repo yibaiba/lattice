@@ -758,7 +758,24 @@ export async function runMainCli(argv: string[]): Promise<void> {
       .option('--review-cmd-override <cmd>', 'Custom shell command override for reviewer worker')
       .option('--dry-run', 'Preview runnable wave without spawning workers', false);
 
-  const executeWaveRun = async (opts: Record<string, unknown>) => {
+  const mergeWaveRunOpts = (
+    opts: Record<string, unknown>,
+    cmd?: Command,
+  ): Record<string, unknown> => {
+    const parent = cmd?.parent;
+    if (!parent || parent.name() !== 'wave') return opts;
+    const parentOpts = parent.opts() as Record<string, unknown>;
+    const merged: Record<string, unknown> = { ...opts };
+    for (const key of Object.keys(parentOpts)) {
+      if (cmd.getOptionValueSource(key) !== 'cli' && parent.getOptionValueSource(key) === 'cli') {
+        merged[key] = parentOpts[key];
+      }
+    }
+    return merged;
+  };
+
+  const executeWaveRun = async (rawOpts: Record<string, unknown>, cmd?: Command) => {
+    const opts = mergeWaveRunOpts(rawOpts, cmd);
     const { paths, config, identity, db } = openCtx(globalCwd());
     try {
       const detected = detectInstalledClients({ repoRoot: paths.mainRepoRoot });

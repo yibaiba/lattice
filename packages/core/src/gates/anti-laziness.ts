@@ -84,6 +84,11 @@ const SUPPRESSION_PATTERNS: Array<{ re: RegExp; ruleId: string; label: string }>
     label: 'skipped or todo test',
   },
   {
+    re: /\b(?:test|it|describe)\.only\s*\(|\b(?:fit|fdescribe)\s*\(/,
+    ruleId: 'no-focused-test',
+    label: 'focused test (.only/fit) that skips the rest of the test suite',
+  },
+  {
     re: /@pytest\.mark\.skip\b|@(?:Disabled|Ignore)\b|#\[ignore\]|\bt\.Skip\s*\(|\[(?:Fact|Theory)\s*\([^)]*Skip\s*=/,
     ruleId: 'no-skipped-test',
     label: 'skipped test annotation/directive',

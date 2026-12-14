@@ -2,7 +2,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { getHeadSha, nowIso, runGit, shortId, type RepoPaths } from '../util/index.js';
+import {
+  getHeadSha,
+  nowIso,
+  resolvePathWithinRepo,
+  runGit,
+  shortId,
+  unquoteGitPath,
+  type RepoPaths,
+} from '../util/index.js';
 
 export interface CheckpointRecord {
   id: string;
@@ -243,7 +251,10 @@ export function diffSinceCheckpoint(
   ]);
   const patch = runGit(paths.worktreeRoot, ['diff-tree', '-p', ckpt.treeSha, current.treeSha]);
   const changedFiles = nameOnly.ok
-    ? nameOnly.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0)
+    ? nameOnly.stdout
+        .split(/\r?\n/)
+        .map((l) => unquoteGitPath(l))
+        .filter((l) => l.length > 0)
     : [];
 
   return {
@@ -295,7 +306,7 @@ export function rollbackToCheckpoint(
       if (!line.trim()) continue;
       const parts = line.split('\t');
       const status = parts[0] ?? '';
-      const file = parts[1] ?? '';
+      const file = unquoteGitPath(parts[1] ?? '');
       if (!file) continue;
       if (status === 'D') {
         filesRemoved.push(file);
@@ -334,9 +345,9 @@ export function rollbackToCheckpoint(
       }
     }
     for (const rel of filesRemoved) {
-      const abs = path.resolve(paths.worktreeRoot, rel);
-      if (abs.startsWith(path.resolve(paths.worktreeRoot)) && fs.existsSync(abs)) {
-        fs.unlinkSync(abs);
+      const resolved = resolvePathWithinRepo(paths.worktreeRoot, rel);
+      if (resolved.withinRepo && fs.existsSync(resolved.realPath)) {
+        fs.unlinkSync(resolved.realPath);
       }
     }
   } finally {

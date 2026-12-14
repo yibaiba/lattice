@@ -74,16 +74,32 @@ export function parseMultiLangDiagnostics(rawOutput: string): {
       continue;
     }
 
-    // TypeScript / Go / Rust / ESLint colon format: src/foo.ts:12:5 - error TS2345: ...
+    // TypeScript / Go / Rust / Java / ESLint colon format:
+    //   src/foo.ts:12:5 - error TS2345: ...
+    //   ./pkg/calc_test.go:42: expected 5 got 4
+    //   src/App.java:25: error: incompatible types
     const colonErr = line.match(
-      /^([^\s:]+):(\d+)(?::\d+)?\s*(?:-|\s)\s*(?:error\s+)?(TS\d+|E\d+)?[:\s]+(.+)$/i,
+      /^([^\s:]+):(\d+)(?::\d+)?(?::|\s*(?:-|\s))\s*(?:error\s+)?(TS\d+|E\d+)?[:\s]+(.+)$/i,
     );
-    if (colonErr && /\b(error|failed|undefined|cannot|expected)\b/i.test(line)) {
+    if (
+      colonErr &&
+      /\b(error|failed|fail|undefined|cannot|expected|incompatible|panic)\b/i.test(line)
+    ) {
       add({
         file: colonErr[1],
         line: Number.parseInt(colonErr[2]!, 10),
         code: colonErr[3] || undefined,
         message: colonErr[4]!,
+      });
+      continue;
+    }
+
+    // Pytest short summary: FAILED tests/test_auth.py::test_token - AssertionError: ...
+    const pytestFail = line.match(/^FAILED\s+([^\s:]+)::([^\s]+)(?:\s*-\s*(.+))?$/);
+    if (pytestFail) {
+      add({
+        file: pytestFail[1],
+        message: pytestFail[3] ? `${pytestFail[2]} - ${pytestFail[3]}` : pytestFail[2]!,
       });
       continue;
     }
@@ -107,10 +123,16 @@ export function parseMultiLangDiagnostics(rawOutput: string): {
       continue;
     }
 
-    // Rust error[E0308]: ...
+    // Rust error[E0308]: ... followed by ` --> src/main.rs:18:9`
     const rustErr = line.match(/^error\[(E\d+)\]:\s+(.+)$/);
     if (rustErr) {
-      add({ code: rustErr[1], message: rustErr[2]! });
+      const nextLoc = (lines[i + 1] ?? '').trim().match(/^-->\s*([^\s:]+):(\d+)(?::\d+)?/);
+      add({
+        file: nextLoc?.[1],
+        line: nextLoc?.[2] ? Number.parseInt(nextLoc[2], 10) : undefined,
+        code: rustErr[1],
+        message: rustErr[2]!,
+      });
       continue;
     }
 

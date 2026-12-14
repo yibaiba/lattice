@@ -4,6 +4,19 @@ export function normalizeRelPath(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
 }
 
+function matchSingleGlob(target: string, pattern: string): boolean {
+  if (target === pattern) return true;
+  if (picomatch.isMatch(target, pattern, { dot: true })) return true;
+  // Support literal parentheses in directory names (e.g. Next.js `app/(auth)/**`, `src/my app (v2)/**`)
+  if (/[()]/.test(pattern)) {
+    const escaped = pattern.replace(/(?<![@!+*?])\(([^()|]+)\)/g, '\\($1\\)');
+    if (escaped !== pattern && picomatch.isMatch(target, escaped, { dot: true })) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Matches a relative path against a list of glob patterns with support for `!negation` patterns.
  * Order matters: later `!pattern` negates earlier positive matches.
@@ -17,10 +30,10 @@ export function matchGlobList(relPath: string, patterns: string[]): boolean {
     if (!pattern) continue;
     if (pattern.startsWith('!')) {
       const inner = pattern.slice(1);
-      if (picomatch.isMatch(target, inner, { dot: true })) {
+      if (matchSingleGlob(target, inner)) {
         matched = false;
       }
-    } else if (picomatch.isMatch(target, pattern, { dot: true })) {
+    } else if (matchSingleGlob(target, pattern)) {
       matched = true;
     }
   }

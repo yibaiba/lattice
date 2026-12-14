@@ -790,8 +790,38 @@ export function recordVerdict(
     );
   }
 
-  // Verify requires review approved first (except direct_push async audit or admin)
-  if (params.kind === 'verify' && task.rigor === 'L2' && !task.directPush) {
+  // State-machine guard: never allow approving unsubmitted/draft/claimed/rework tasks or rejecting terminal/draft tasks
+  if (task.status === 'draft' || task.status === 'merged' || task.status === 'archived') {
+    throw new Error(
+      `Cannot record ${params.kind} verdict on ${task.id} in status '${task.status}'.`,
+    );
+  }
+  if (params.decision === 'approve') {
+    const allowedReviewStatuses: Set<TaskStatus> =
+      task.rigor === 'L2'
+        ? new Set(['reviewing', 'audit_pending'])
+        : new Set(['reviewing', 'audit_pending', 'done']);
+    const allowedVerifyStatuses: Set<TaskStatus> =
+      task.rigor === 'L2' && !task.directPush
+        ? params.role === 'admin'
+          ? new Set(['reviewing', 'verifying', 'audit_pending'])
+          : new Set(['verifying'])
+        : new Set(['verifying', 'audit_pending', 'done']);
+
+    if (params.kind === 'review' && !allowedReviewStatuses.has(task.status)) {
+      throw new Error(
+        `Cannot approve review on ${task.id} while status is '${task.status}'. Pass 'lt gate ${task.id}' and 'lt submit ${task.id}' first.`,
+      );
+    }
+    if (params.kind === 'verify' && !allowedVerifyStatuses.has(task.status)) {
+      throw new Error(
+        task.rigor === 'L2' && !task.directPush && task.status === 'reviewing'
+          ? `Cannot verify ${task.id} while status is '${task.status}'. Review must approve first.`
+          : `Cannot approve verify on ${task.id} while status is '${task.status}'. Submit and complete prior audit step first.`,
+      );
+    }
+  } else if (params.kind === 'verify' && task.rigor === 'L2' && !task.directPush) {
+    // Rejecting a verify still requires review approved first (except direct_push async audit or admin)
     if (task.status !== 'verifying' && params.role !== 'admin') {
       throw new Error(
         `Cannot verify ${task.id} while status is '${task.status}'. Review must approve first.`,

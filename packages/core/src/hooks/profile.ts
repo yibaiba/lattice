@@ -313,9 +313,18 @@ export function assessEditRisk(
   relPaths: string[],
   task: TaskRecord | null,
 ): RiskAssessment {
-  const highRiskPath = relPaths.some((p) => matchGlobList(p, DEFAULT_HIGH_RISK_GLOBS));
+  // Include task allowGlobs (normalized to sample paths) so session_start & `lt mode`
+  // enforce the Risk Floor as soon as a sensitive task (auth/billing/migrations) is claimed
+  const candidatePaths = [...relPaths];
+  if (task?.allowGlobs) {
+    for (const g of task.allowGlobs) {
+      const sample = g.trim().replace(/\*\*+/g, 'x').replace(/\*/g, 'x');
+      if (sample) candidatePaths.push(sample);
+    }
+  }
+  const highRiskPath = candidatePaths.some((p) => matchGlobList(p, DEFAULT_HIGH_RISK_GLOBS));
   let highBlastCallers = 0;
-  for (const p of relPaths.slice(0, 12)) {
+  for (const p of candidatePaths.slice(0, 12)) {
     const cnt = getDirectDownstreamCallerCount(db, p);
     if (cnt > highBlastCallers) highBlastCallers = cnt;
   }
