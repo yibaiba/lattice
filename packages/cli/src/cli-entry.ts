@@ -1062,10 +1062,16 @@ export async function runMainCli(argv: string[]): Promise<void> {
           testCommand: opts.testCmd as string | undefined,
           actor: identity.actor,
         });
+        const mutLine = report.mutation
+          ? report.mutation.skippedReason
+            ? `\n  Mutation Probe: skipped (${report.mutation.skippedReason})`
+            : `\n  Mutation Probe: ${report.mutation.killedCount}/${report.mutation.testedCount} killed (${report.mutation.killScore}% kill score${report.mutation.sandboxStrategy ? `, sandbox=${report.mutation.sandboxStrategy}` : ''})`
+          : '';
         printOut(
           report,
           globalJson(),
           `${report.passed ? 'PASS' : 'FAIL'} gate ${report.id} (${report.durationMs}ms, ${report.issues.length} issue(s), ${report.escapes.length} escape(s))` +
+            mutLine +
             (report.issues.length > 0
               ? '\n' +
                 report.issues
@@ -1132,13 +1138,26 @@ export async function runMainCli(argv: string[]): Promise<void> {
     program
       .command(`${kind} <taskId>`)
       .description(`Record independent ${kind} verdict`)
-      .requiredOption('--decision <decision>', 'approve | reject')
+      .option('--decision <decision>', 'approve | reject')
+      .option('--approve', 'Shorthand for --decision approve', false)
+      .option('--reject', 'Shorthand for --decision reject', false)
       .option('--actor <actor>', 'Auditor actor')
       .option('--role <role>', 'Role', kind === 'review' ? 'reviewer' : 'verifier')
       .option('--model <family>', 'Model family')
       .option('--summary <text>', 'Verdict summary', '')
       .option('--finding <msg...>', 'Finding in "severity:message" format (required on reject)')
       .action((taskId: string, opts) => {
+        if (opts.approve && opts.reject) {
+          throw new Error('Cannot specify both --approve and --reject.');
+        }
+        const rawDecision =
+          (opts.decision as string | undefined) ??
+          (opts.approve ? 'approve' : opts.reject ? 'reject' : undefined);
+        if (rawDecision !== 'approve' && rawDecision !== 'reject') {
+          throw new Error(
+            `Must specify --approve, --reject, or --decision <approve|reject> for lt ${kind}.`,
+          );
+        }
         const { paths, config, identity, db } = openCtx(globalCwd());
         try {
           const findings = ((opts.finding as string[] | undefined) ?? []).map((raw) => {
@@ -1154,7 +1173,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           const res = recordVerdict(db, paths, config, {
             taskId,
             kind,
-            decision: opts.decision as 'approve' | 'reject',
+            decision: rawDecision,
             actor: (opts.actor as string | undefined) ?? identity.actor,
             role: opts.role as Role,
             modelFamily: (opts.model as ModelFamily | undefined) ?? identity.modelFamily,

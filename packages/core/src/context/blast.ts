@@ -35,6 +35,27 @@ function isTestFile(relPath: string): boolean {
   return TEST_FILE_RE.test(relPath);
 }
 
+/**
+ * Verifies an indexed repo file still exists on disk; prunes stale rows from
+ * `repo_files`, `repo_symbols_fts`, and `repo_edges` when deleted so blast/gate
+ * warnings never cite ghost files.
+ */
+function isLiveIndexedFile(db: DatabaseSync, repoRoot: string, relPath: string): boolean {
+  const norm = normalizeRelPath(relPath);
+  const abs = path.join(repoRoot, norm);
+  if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+    return true;
+  }
+  try {
+    db.prepare('DELETE FROM repo_files WHERE rel_path = ?').run(norm);
+    db.prepare('DELETE FROM repo_symbols_fts WHERE rel_path = ?').run(norm);
+    db.prepare('DELETE FROM repo_edges WHERE from_file = ? OR to_file = ?').run(norm, norm);
+  } catch {
+    // Non-fatal stale index cleanup
+  }
+  return false;
+}
+
 function parseTargetRef(
   repoRoot: string,
   ref: string,
@@ -110,6 +131,7 @@ export function computeBlastRadius(
           continue;
         }
         if (visited.has(edge.from_file)) continue;
+        if (!isLiveIndexedFile(db, paths.worktreeRoot, edge.from_file)) continue;
         visited.add(edge.from_file);
         impacted.push({
           file: edge.from_file,
@@ -205,7 +227,10 @@ export function findUnmodifiedDownstreamCallers(
     const edges = stmt.all(norm) as Array<{ from_file: string; kind: string }>;
     const untouchedCallers = edges
       .map((e) => e.from_file)
-      .filter((caller) => !touchedSet.has(caller) && !isTestFile(caller));
+      .filter(
+        (caller) =>
+          !touchedSet.has(caller) && !isTestFile(caller) && isLiveIndexedFile(db, repoRoot, caller),
+      );
     if (untouchedCallers.length > 0) {
       issues.push({
         gate: 'blast-radius',

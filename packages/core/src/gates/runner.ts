@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   type AcCheckResult,
   type GateIssue,
+  type GateMutationSummary,
   type GateReport,
   type LatticeConfig,
   type TaskRecord,
@@ -63,6 +64,7 @@ export function runDeterministicGate(
 
   const issues: GateIssue[] = [];
   const acResults: AcCheckResult[] = [];
+  let mutationSummary: GateMutationSummary | undefined;
 
   // 1. Spec tamper lock
   issues.push(...checkSpecTamper(paths, task));
@@ -252,6 +254,14 @@ export function runDeterministicGate(
         testCommand: opts.testCommand,
       });
       issues.push(...mut.issues);
+      mutationSummary = {
+        testedCount: mut.testedCount,
+        killedCount: mut.killedCount,
+        survivedCount: mut.survivedCount,
+        killScore: mut.killScore,
+        sandboxStrategy: mut.sandboxStrategy,
+        skippedReason: mut.skippedReason,
+      };
     }
   }
 
@@ -266,6 +276,7 @@ export function runDeterministicGate(
     acResults,
     escapes: lazy.escapes,
     touchedFiles,
+    mutation: mutationSummary,
     durationMs: Date.now() - startMs,
     createdAt: nowIso(),
   };

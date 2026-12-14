@@ -133,6 +133,16 @@ export const AuditableEscapeSchema = z.object({
 });
 export type AuditableEscape = z.infer<typeof AuditableEscapeSchema>;
 
+export const GateMutationSummarySchema = z.object({
+  testedCount: z.number().int().nonnegative(),
+  killedCount: z.number().int().nonnegative(),
+  survivedCount: z.number().int().nonnegative(),
+  killScore: z.number().nonnegative(),
+  sandboxStrategy: z.enum(['worktree', 'copy']).optional(),
+  skippedReason: z.string().optional(),
+});
+export type GateMutationSummary = z.infer<typeof GateMutationSummarySchema>;
+
 export const GateReportSchema = z.object({
   id: z.string().min(1),
   taskId: z.string().optional(),
@@ -143,6 +153,7 @@ export const GateReportSchema = z.object({
   acResults: z.array(AcCheckResultSchema).default([]),
   escapes: z.array(AuditableEscapeSchema).default([]),
   touchedFiles: z.array(z.string()).default([]),
+  mutation: GateMutationSummarySchema.optional(),
   durationMs: z.number().nonnegative(),
   createdAt: z.string(),
 });

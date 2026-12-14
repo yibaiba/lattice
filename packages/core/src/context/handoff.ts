@@ -71,7 +71,9 @@ export function collectDependencyContext(
     if (gateRow) {
       try {
         const rep = JSON.parse(gateRow.report_json) as GateReport;
-        touchedFiles = (rep.touchedFiles ?? []).slice(0, 6);
+        touchedFiles = (rep.touchedFiles ?? [])
+          .filter((f) => !f.startsWith('.lattice/'))
+          .slice(0, 6);
       } catch {
         // Ignore malformed report
       }
@@ -144,9 +146,13 @@ export function buildHandoffPacket(
     }
   }
 
-  const touchedFiles = paths.isGitRepo
-    ? getDiffFiles(paths.worktreeRoot, task.baseSha ?? 'HEAD').slice(0, 20)
-    : (latestGate?.touchedFiles.slice(0, 20) ?? []);
+  const touchedFiles = (
+    paths.isGitRepo
+      ? getDiffFiles(paths.worktreeRoot, task.baseSha ?? 'HEAD')
+      : (latestGate?.touchedFiles ?? [])
+  )
+    .filter((f) => !f.startsWith('.lattice/'))
+    .slice(0, 20);
 
   const upstreamContext = collectDependencyContext(db, task);
 

@@ -21,14 +21,28 @@ if (process.argv[2] === 'hook' && process.argv[3] && process.argv[3] !== 'test')
     await runHookCliFast(process.argv.slice(3));
   }
 } else {
-  const cliBundledUrl = new URL('./cli-bundle.mjs', import.meta.url);
-  if (fs.existsSync(cliBundledUrl)) {
-    const mod = (await import(cliBundledUrl.href)) as {
-      runMainCli: (argv: string[]) => Promise<void>;
-    };
-    await mod.runMainCli(process.argv);
-  } else {
-    const { runMainCli } = await import('./cli-entry.js');
-    await runMainCli(process.argv);
+  try {
+    const cliBundledUrl = new URL('./cli-bundle.mjs', import.meta.url);
+    if (fs.existsSync(cliBundledUrl)) {
+      const mod = (await import(cliBundledUrl.href)) as {
+        runMainCli: (argv: string[]) => Promise<void>;
+      };
+      await mod.runMainCli(process.argv);
+    } else {
+      const { runMainCli } = await import('./cli-entry.js');
+      await runMainCli(process.argv);
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const wantsJson = process.argv.includes('--json');
+    if (wantsJson) {
+      process.stderr.write(JSON.stringify({ error: message }) + '\n');
+    } else {
+      process.stderr.write(`Error: ${message}\n`);
+      if (process.env.LATTICE_DEBUG === '1' && err instanceof Error && err.stack) {
+        process.stderr.write(`${err.stack}\n`);
+      }
+    }
+    process.exitCode = 1;
   }
 }

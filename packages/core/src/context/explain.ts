@@ -58,7 +58,9 @@ export function buildTaskExplainBrief(
   const delta = doc ? parseDeltaFromBody(doc.body) : { added: [], modified: [], removed: [] };
 
   const baseRef = task.baseSha ?? 'HEAD';
-  const touchedFiles = paths.isGitRepo ? getDiffFiles(paths.worktreeRoot, baseRef, false) : [];
+  const touchedFiles = paths.isGitRepo
+    ? getDiffFiles(paths.worktreeRoot, baseRef, false).filter((f) => !f.startsWith('.lattice/'))
+    : [];
   let commits: string[] = [];
   if (paths.isGitRepo && task.baseSha && task.baseSha !== 'UNBORN') {
     const logRes = runGit(paths.worktreeRoot, ['log', '--oneline', `${task.baseSha}..HEAD`]);
@@ -113,7 +115,11 @@ export function buildTaskExplainBrief(
     `- **Rigor / Status**: \`${task.rigor}\` / \`${task.status}\`${task.domain ? ` | **Domain**: \`${task.domain}\`` : ''}${task.assignee ? ` | **Implementer**: \`${task.assignee}\` (${task.assigneeModel ?? 'other'})` : ''}`,
   );
   md.push(
-    `- **Gate**: ${latestGate ? (latestGate.passed ? `PASS (\`${latestGate.headSha.slice(0, 8)}\`, ${latestGate.durationMs}ms)` : `FAIL (${latestGate.issues.length} issue(s))`) : 'Not run yet'}`,
+    `- **Gate**: ${latestGate ? (latestGate.passed ? `PASS (\`${latestGate.headSha.slice(0, 8)}\`, ${latestGate.durationMs}ms)` : `FAIL (${latestGate.issues.length} issue(s))`) : 'Not run yet'}${
+      latestGate?.mutation && !latestGate.mutation.skippedReason
+        ? ` | **Mutation**: ${latestGate.mutation.killedCount}/${latestGate.mutation.testedCount} killed (${latestGate.mutation.killScore}%)`
+        : ''
+    }`,
   );
   md.push(
     `- **TDD Red→Green**: ${tddProof.satisfied ? `Verified (\`${tddProof.redRunId}\` → \`${tddProof.greenRunId}\`)` : 'Not recorded'}`,

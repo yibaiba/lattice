@@ -15,6 +15,10 @@ export interface AntiLazinessResult {
 const TEST_FILE_RE =
   /(?:^|\/)(?:__tests__\/|tests?\/|.*\.(?:test|spec)\.[cm]?[jt]sx?$|.*_test\.(?:go|py|rs)$)/i;
 
+// Documentation files frequently quote anti-patterns (e.g., SKILL.md warning against `// ... existing code`).
+// Change Specs have their own dedicated anti-laziness validator in `specs/manage.ts`.
+const DOC_FILE_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
+
 const ALLOW_COMMENT_RE = /(?:\/\/|#)\s*lattice-allow:\s*([a-z0-9_-]+)\s*(?:\(([^)]*)\)|(.*))?$/i;
 
 const TRUNCATION_PATTERNS: Array<{ re: RegExp; label: string }> = [
@@ -155,7 +159,7 @@ export function scanLinesForLaziness(
   const byFile = new Map<string, ScanLine[]>();
   for (const entry of lines) {
     const norm = normalizeRelPath(entry.file);
-    if (matchGlobList(norm, cfg.excludeGlobs)) continue;
+    if (DOC_FILE_RE.test(norm) || matchGlobList(norm, cfg.excludeGlobs)) continue;
     const arr = byFile.get(norm) ?? [];
     arr.push({ ...entry, file: norm });
     byFile.set(norm, arr);
