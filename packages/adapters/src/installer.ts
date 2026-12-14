@@ -429,7 +429,9 @@ export function initProject(opts: InitOptions): InitResult {
 
   writeFileManaged(
     path.join(paths.latticeDir, '.gitignore'),
-    syncMode === 'local' ? '.local/\nstream.jsonl\n' : '.local/\n',
+    syncMode === 'local'
+      ? '.local/\nstream.jsonl\nstream.jsonl.lock\n'
+      : '.local/\nstream.jsonl.lock\n',
     actions,
     dryRun,
     'Lattice .gitignore',

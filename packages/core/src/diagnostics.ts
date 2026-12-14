@@ -458,10 +458,22 @@ export function repairRepoDoctor(
     if (!fs.existsSync(gitignorePath)) {
       fs.writeFileSync(
         gitignorePath,
-        config.syncMode === 'local' ? '.local/\nstream.jsonl\n' : '.local/\n',
+        config.syncMode === 'local'
+          ? '.local/\nstream.jsonl\nstream.jsonl.lock\n'
+          : '.local/\nstream.jsonl.lock\n',
         'utf8',
       );
       repairs.push('Restored missing .lattice/.gitignore');
+    } else {
+      const gi = fs.readFileSync(gitignorePath, 'utf8');
+      if (!gi.includes('stream.jsonl.lock')) {
+        fs.writeFileSync(
+          gitignorePath,
+          `${gi.endsWith('\n') || gi.length === 0 ? gi : `${gi}\n`}stream.jsonl.lock\n`,
+          'utf8',
+        );
+        repairs.push('Added stream.jsonl.lock to .lattice/.gitignore');
+      }
     }
 
     const gitattrPath = path.join(paths.latticeDir, '.gitattributes');

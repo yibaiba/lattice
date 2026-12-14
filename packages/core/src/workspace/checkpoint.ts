@@ -56,18 +56,14 @@ export function listOrphanCheckpointRefs(db: DatabaseSync, paths: RepoPaths): st
     .map((r) => r.ref);
 }
 
-function getGitIndexPath(cwd: string): string | null {
-  const res = runGit(cwd, ['rev-parse', '--git-path', 'index']);
-  if (!res.ok || !res.stdout.trim()) return null;
-  return path.resolve(cwd, res.stdout.trim());
-}
-
 /**
  * Creates a completely invisible shadow snapshot of the working tree using a temporary
  * GIT_INDEX_FILE + `git write-tree`:
  * - Zero commits added to git log
  * - Zero branches created
  * - Zero mutations to the user's real staging index
+ * - Uses `git read-tree HEAD` (zeroed stat cache) instead of copying `.git/index` so same-second,
+ *   same-size file edits never trigger racy-git stale-stat skips
  * - Respects `.gitignore` (so `.env`, `node_modules`, `.lattice/.local/` are never touched)
  */
 export function createCheckpoint(
@@ -84,12 +80,10 @@ export function createCheckpoint(
     `lattice-idx-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
   );
   try {
-    const realIndex = getGitIndexPath(paths.worktreeRoot);
-    if (realIndex && fs.existsSync(realIndex)) {
-      fs.copyFileSync(realIndex, tmpIndex);
-    }
-
     const env = { GIT_INDEX_FILE: tmpIndex };
+    // Seed temp index from HEAD with zeroed stat entries (ignore failure on unborn repos)
+    runGit(paths.worktreeRoot, ['read-tree', 'HEAD'], env);
+
     const addRes = runGit(paths.worktreeRoot, ['add', '-A'], env);
     if (!addRes.ok) {
       throw new Error(`Shadow snapshot git add failed: ${addRes.stderr || addRes.stdout}`);
