@@ -17,6 +17,7 @@ import {
   getTaskById,
   indexSingleRepoFile,
   loadConfig,
+  matchVaccines,
   openStateDb,
   parseDeltaFromBody,
   recordVerdict,
@@ -24,6 +25,7 @@ import {
   runDeterministicGate,
   runExecutionWave,
   runModelArenaAsync,
+  saveLesson,
   scanContentForLaziness,
   submitTask,
   transitionTask,
@@ -823,6 +825,45 @@ execFileSync('git', ['commit', '-m', 'feat: arena impl']);
       expect(arenaRep.candidates[0]!.gatePassed).toBe(true);
       expect(arenaRep.candidates[0]!.touchedFiles).toBe(1);
       expect(arenaRep.candidates[0]!.diffLines).toBeLessThan(10);
+
+      // 5. Inline escape syntax accepts both `// lattice-allow: <rule> (reason)` and `// lattice-allow <rule>: reason` + wildcard `*`
+      const escNoColon = scanContentForLaziness(
+        'src/esc.mjs',
+        'export function f() {\n  // lattice-allow no-todo: Tracked in JIRA-99\n  // TODO: phase 2\n  return 1;\n}\n',
+        config,
+        { mode: 'gate' },
+      );
+      expect(escNoColon.issues).toHaveLength(0);
+      expect(escNoColon.escapes).toHaveLength(1);
+      expect(escNoColon.escapes[0]!.reason).toBe('Tracked in JIRA-99');
+
+      const escWildcard = scanContentForLaziness(
+        'src/esc.mjs',
+        'export function g() {\n  // lattice-allow * (emergency hotfix)\n  // TODO: cleanup\n  return 2;\n}\n',
+        config,
+        { mode: 'gate' },
+      );
+      expect(escWildcard.issues).toHaveLength(0);
+      expect(escWildcard.escapes).toHaveLength(1);
+      expect(escWildcard.escapes[0]!.reason).toBe('emergency hotfix');
+
+      // 6. matchVaccines deduplicates identical rules (e.g., inoculated global + local repo copies)
+      saveLesson(db2, paths, config, {
+        actor: 'alice',
+        trigger: 'dup check 1',
+        rule: 'Always append .js on ESM relative imports',
+        pathGlobs: ['src/**'],
+      });
+      saveLesson(db2, paths, config, {
+        actor: 'alice',
+        trigger: 'dup check 2',
+        rule: 'Always append .js on ESM relative imports',
+        pathGlobs: ['src/**'],
+      });
+      const deduped = matchVaccines(db2, paths, config, { relPath: 'src/arena.mjs', maxItems: 4 });
+      expect(
+        deduped.filter((v) => v.rule === 'Always append .js on ESM relative imports'),
+      ).toHaveLength(1);
     } finally {
       fs.rmSync(arenaWorker, { force: true });
       db2.close();

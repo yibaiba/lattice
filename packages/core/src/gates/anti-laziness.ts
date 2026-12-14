@@ -19,7 +19,8 @@ const TEST_FILE_RE =
 // Change Specs have their own dedicated anti-laziness validator in `specs/manage.ts`.
 const DOC_FILE_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
 
-const ALLOW_COMMENT_RE = /(?:\/\/|#)\s*lattice-allow:\s*([a-z0-9_-]+)\s*(?:\(([^)]*)\)|(.*))?$/i;
+const ALLOW_COMMENT_RE =
+  /(?:\/\/|#)\s*lattice-allow(?::\s*|\s+)([a-z0-9_*-]+)(?:\s*(?:\(([^)]*)\)|:\s*(.*)|\s+(.*)))?$/i;
 
 const TRUNCATION_PATTERNS: Array<{ re: RegExp; label: string }> = [
   {
@@ -131,7 +132,8 @@ function checkEscape(
   for (const candidate of [currentLineText, prevLineText ?? '']) {
     const m = candidate.match(ALLOW_COMMENT_RE);
     if (m && (m[1]?.toLowerCase() === ruleId.toLowerCase() || m[1] === '*')) {
-      const reason = (m[2] ?? m[3] ?? 'explicit inline escape').trim() || 'explicit inline escape';
+      const reason =
+        (m[2] ?? m[3] ?? m[4] ?? 'explicit inline escape').trim() || 'explicit inline escape';
       return { escaped: true, reason };
     }
   }

@@ -149,7 +149,7 @@ export function buildHandoffPacket(
   }
 
   const touchedFiles = (paths.isGitRepo ? gitCtx.touchedFiles : (latestGate?.touchedFiles ?? []))
-    .filter((f) => !f.startsWith('.lattice/'))
+    .filter((f) => f !== '.lattice' && !f.startsWith('.lattice/'))
     .slice(0, 20);
 
   const upstreamContext = collectDependencyContext(db, task);

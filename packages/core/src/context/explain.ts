@@ -110,7 +110,7 @@ export function resolveTaskGitContext(paths: RepoPaths, task: TaskRecord): TaskG
     const headSha = getHeadSha(gitCwd);
     const branch = getCurrentBranch(gitCwd);
     const touchedFiles = getDiffFiles(gitCwd, baseRef, false).filter(
-      (f) => !f.startsWith('.lattice/'),
+      (f) => f !== '.lattice' && !f.startsWith('.lattice/'),
     );
     const commits = getCommitsBetween(gitCwd, baseRef, 'HEAD');
     return { gitCwd, baseSha: baseRef, headSha, branch, touchedFiles, commits };
@@ -133,7 +133,7 @@ export function resolveTaskGitContext(paths: RepoPaths, task: TaskRecord): TaskG
         : (task.headSha ?? getHeadSha(paths.worktreeRoot));
     const baseRef = task.baseSha ?? 'HEAD';
     const touchedFiles = getCommittedDiffBetween(paths.worktreeRoot, baseRef, targetRef).filter(
-      (f) => !f.startsWith('.lattice/'),
+      (f) => f !== '.lattice' && !f.startsWith('.lattice/'),
     );
     const commits = getCommitsBetween(paths.worktreeRoot, baseRef, targetRef);
     return {
@@ -149,7 +149,7 @@ export function resolveTaskGitContext(paths: RepoPaths, task: TaskRecord): TaskG
   const baseRef = task.baseSha ?? 'HEAD';
   const headSha = getHeadSha(paths.worktreeRoot);
   const touchedFiles = getDiffFiles(paths.worktreeRoot, baseRef, false).filter(
-    (f) => !f.startsWith('.lattice/'),
+    (f) => f !== '.lattice' && !f.startsWith('.lattice/'),
   );
   const commits = getCommitsBetween(paths.worktreeRoot, baseRef, 'HEAD');
   return {

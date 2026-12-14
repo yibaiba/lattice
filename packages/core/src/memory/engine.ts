@@ -329,17 +329,24 @@ export function matchVaccines(
     scored.push({ lesson: l, score });
   }
 
-  scored.sort((a, b) => b.score - a.score);
+  scored.sort(
+    (a, b) =>
+      b.score - a.score || (a.lesson.scope === 'repo' ? -1 : b.lesson.scope === 'repo' ? 1 : 0),
+  );
 
   const matched: LessonRecord[] = [];
+  const seenRules = new Set<string>();
   const maxItems = query.maxItems ?? 2;
   const maxBytes = query.maxBytes ?? config.budget.maxVaccineInjectBytes;
   let usedBytes = 0;
 
   for (const { lesson: l } of scored) {
     if (matched.length >= maxItems) break;
+    const ruleKey = l.rule.trim().toLowerCase();
+    if (seenRules.has(ruleKey)) continue;
     const lineBytes = Buffer.byteLength(`${l.rule} ${l.fixPattern}`, 'utf8');
     if (usedBytes + lineBytes > maxBytes && matched.length > 0) break;
+    seenRules.add(ruleKey);
     usedBytes += lineBytes;
     matched.push(l);
 
