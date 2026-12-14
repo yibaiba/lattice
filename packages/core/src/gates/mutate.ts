@@ -186,7 +186,7 @@ function copyWorkspaceToSandbox(srcRoot: string, dstRoot: string): void {
 
       if (entry.name === 'node_modules') {
         try {
-          fs.symlinkSync(srcPath, dstPath, 'dir');
+          fs.symlinkSync(srcPath, dstPath, process.platform === 'win32' ? 'junction' : 'dir');
         } catch {
           // Ignore symlink failure if not needed
         }

@@ -716,7 +716,7 @@ export function initProject(opts: InitOptions): InitResult {
       '# lattice:end',
     );
     writeFileManaged(preCommitPath, mergedHook, actions, dryRun, 'Git pre-commit safety gate');
-    if (!dryRun && fs.existsSync(preCommitPath)) {
+    if (!dryRun && process.platform !== 'win32' && fs.existsSync(preCommitPath)) {
       fs.chmodSync(preCommitPath, 0o755);
     }
   }

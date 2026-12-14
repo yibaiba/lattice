@@ -1,4 +1,5 @@
 import { build } from 'esbuild';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -29,3 +30,9 @@ await build({
   entryPoints: [path.join(root, 'packages/cli/dist/cli-entry.js')],
   outfile: path.join(root, 'packages/cli/dist/cli-bundle.mjs'),
 });
+
+// Mark bin.js executable on POSIX without relying on Unix `chmod` in package.json
+const binJs = path.join(root, 'packages/cli/dist/bin.js');
+if (process.platform !== 'win32' && fs.existsSync(binJs)) {
+  fs.chmodSync(binJs, 0o755);
+}

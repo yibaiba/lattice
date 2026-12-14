@@ -155,6 +155,17 @@ function extractVerdictJson(raw: string): {
   };
 }
 
+function buildPlatformExec(command: string, args: string[]): { file: string; args: string[] } {
+  if (process.platform === 'win32' && !/\.exe$/i.test(command)) {
+    // Route npm-installed .cmd/.bat CLI shims through cmd.exe without DEP0190 shell+args warning
+    return {
+      file: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', command, ...args],
+    };
+  }
+  return { file: command, args };
+}
+
 function invokeHeadlessAgent(
   target: RelayTarget,
   prompt: string,
@@ -167,6 +178,7 @@ function invokeHeadlessAgent(
   const shellCmd = commandOverride?.trim() || envOverride?.trim() || null;
 
   const start = Date.now();
+  const execSpec = buildPlatformExec(driver.command, driver.args);
   const res = shellCmd
     ? spawnSync(shellCmd, {
         cwd,
@@ -177,7 +189,7 @@ function invokeHeadlessAgent(
         maxBuffer: 10 * 1024 * 1024,
         env: { ...process.env, LATTICE_RELAY_PROMPT: prompt, LATTICE_RELAY_TARGET: target },
       })
-    : spawnSync(driver.command, driver.args, {
+    : spawnSync(execSpec.file, execSpec.args, {
         cwd,
         encoding: 'utf8',
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -216,9 +228,10 @@ function invokeHeadlessAgentAsync(
       LATTICE_RELAY_TARGET: target,
     };
 
+    const execSpec = buildPlatformExec(driver.command, driver.args);
     const child = shellCmd
       ? spawn(shellCmd, { cwd, shell: true, stdio: ['pipe', 'pipe', 'pipe'], env })
-      : spawn(driver.command, driver.args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
+      : spawn(execSpec.file, execSpec.args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
 
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];

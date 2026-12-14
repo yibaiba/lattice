@@ -49,11 +49,21 @@ flowchart LR
 
 ## Quick Start
 
-### Option A: One-Line Installer (macOS / Linux, Node ≥ 22.13 + pnpm)
+### Option A: One-Line Installer (Node ≥ 22.13 + git + pnpm)
+
+**macOS / Linux / WSL2:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yibaiba/lattice/main/install.sh | bash
 ```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/yibaiba/lattice/main/install.ps1 | iex
+```
+
+_(Generates native `lattice.ps1` + `lattice.cmd` + Git Bash shims in `%LOCALAPPDATA%\lattice\bin` and adds it to your User `Path` automatically — no administrator privileges required.)_
 
 ### Option B: Local Clone & Global Link
 

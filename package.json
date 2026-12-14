@@ -8,14 +8,14 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "build": "tsc -b && node scripts/bundle-hook.mjs && chmod +x packages/cli/dist/bin.js",
+    "build": "tsc -b && node scripts/bundle-hook.mjs",
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "eslint packages test",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "clean": "rm -rf packages/*/dist packages/*/*.tsbuildinfo",
+    "clean": "node scripts/clean.mjs",
     "link:global": "pnpm build && node scripts/link-global.mjs",
     "ci:local": "pnpm format:check && pnpm lint && pnpm build && pnpm test"
   },

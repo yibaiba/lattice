@@ -34,11 +34,21 @@ Trellis 等传统 AI 规范框架存在模板膨胀、数十个提示词文件�
 
 ## 快速安装
 
-### 方式一：一条命令安装（macOS / Linux，需 Node ≥ 22.13 + pnpm）
+### 方式一：一条命令安装（需 Node ≥ 22.13 + git + pnpm）
+
+**macOS / Linux / WSL2：**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yibaiba/lattice/main/install.sh | bash
 ```
+
+**Windows（PowerShell）：**
+
+```powershell
+irm https://raw.githubusercontent.com/yibaiba/lattice/main/install.ps1 | iex
+```
+
+_（无需管理员权限，自动在 `%LOCALAPPDATA%\lattice\bin` 生成 `.ps1` / `.cmd` / Git Bash 三套垫片并写入当前用户 `Path`，内置 `lt` 同名冲突保护。）_
 
 ### 方式二：克隆到本地并全局链接
 

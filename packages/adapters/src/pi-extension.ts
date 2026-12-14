@@ -69,24 +69,35 @@ interface PiExtensionAPI {
   sendMessage?: (message: Record<string, unknown>, opts?: Record<string, unknown>) => void;
 }
 
+function execLattice(
+  args: string[],
+  opts: { cwd: string; input?: string; timeout: number },
+) {
+  const fullArgs = [...LATTICE_PREFIX_ARGS, ...args];
+  const useCmd = process.platform === 'win32' && !/\\.exe$/i.test(LATTICE_CMD);
+  const file = useCmd ? process.env.ComSpec || 'cmd.exe' : LATTICE_CMD;
+  const finalArgs = useCmd ? ['/d', '/s', '/c', LATTICE_CMD, ...fullArgs] : fullArgs;
+  return spawnSync(file, finalArgs, {
+    cwd: opts.cwd,
+    input: opts.input,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeout: opts.timeout,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+}
+
 function callLatticeHook(
   event: string,
   payload: Record<string, unknown>,
   cwd: string,
 ): PiHookResponse {
   try {
-    const res = spawnSync(
-      LATTICE_CMD,
-      [...LATTICE_PREFIX_ARGS, 'hook', event, '--client', 'pi', '--cwd', cwd],
-      {
-        cwd,
-        input: JSON.stringify(payload),
-        encoding: 'utf8',
-        stdio: ['pipe', 'pipe', 'pipe'],
-        timeout: 5000,
-        maxBuffer: 4 * 1024 * 1024,
-      },
-    );
+    const res = execLattice(['hook', event, '--client', 'pi', '--cwd', cwd], {
+      cwd,
+      input: JSON.stringify(payload),
+      timeout: 5000,
+    });
     if (res.error || !res.stdout) return { block: false };
     const parsed = JSON.parse(res.stdout.trim()) as PiHookResponse;
     return parsed && typeof parsed === 'object' ? parsed : { block: false };
@@ -98,12 +109,9 @@ function callLatticeHook(
 
 function runLatticeCli(args: string[], cwd: string): { ok: boolean; output: string } {
   try {
-    const res = spawnSync(LATTICE_CMD, [...LATTICE_PREFIX_ARGS, '--cwd', cwd, ...args], {
+    const res = execLattice(['--cwd', cwd, ...args], {
       cwd,
-      encoding: 'utf8',
-      stdio: ['pipe', 'pipe', 'pipe'],
       timeout: 30_000,
-      maxBuffer: 4 * 1024 * 1024,
     });
     const output = (res.stdout || res.stderr || '').trim();
     return { ok: res.status === 0, output };

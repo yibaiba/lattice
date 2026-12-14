@@ -121,7 +121,7 @@ function toRepoRelative(repoRoot: string, rawFile?: string): string | undefined 
     }
   }
   const rel = path.relative(repoRoot, resolved);
-  if (rel.startsWith('..')) return normalizeRelPath(rawFile);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return normalizeRelPath(rawFile);
   return normalizeRelPath(rel);
 }
 
