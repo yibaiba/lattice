@@ -8,17 +8,21 @@ import {
   buildTaskReplay,
   computeExecutionWaves,
   computeNextAction,
+  detectInstalledHeadlessClients,
   ensureSynced,
   forkFromCheckpoint,
   getAllRegisteredRepoStatuses,
+  getGlobalRoutingPath,
   getHeadSha,
   getLatestWaveRun,
+  getLocalRoutingPath,
   getModelTelemetryStats,
   getRepoStats,
   getRepoStatus,
   getTaskById,
   getTaskCostSummary,
   getWorkerLogPath,
+  HarnessModeSchema,
   listAllTasks,
   listCheckpoints,
   listLeases,
@@ -29,19 +33,28 @@ import {
   listVaccineCandidates,
   loadConfig,
   loadLocalIdentity,
+  loadRoutingFile,
   openStateDb,
   proposeRuleGraduations,
   reapStaleClaims,
   recordVerdict,
   releaseTask,
   repairRepoDoctor,
+  resolveActiveTask,
+  resolveEffectiveProfile,
+  resolveEffectiveRoute,
   resolveRepoPaths,
   resolveTaskGitContext,
+  runExecutionWave,
   runGit,
   runRepoDoctor,
+  saveLocalIdentity,
+  saveRoutingFile,
   searchMemoryHybrid,
+  type RelayTarget,
   type Role,
   type VerdictFinding,
+  type WaveRunSummary,
 } from '@lattice/core';
 import { renderWarRoomHtml } from './html.js';
 
@@ -99,6 +112,27 @@ export interface WarRoomServerHandle {
   close: () => Promise<void>;
 }
 
+interface WaveJobState {
+  running: boolean;
+  startedAt?: string;
+  finishedAt?: string;
+  lastResult?: WaveRunSummary;
+  lastError?: string;
+}
+
+function isAllowedLoopbackOrigin(originHeader?: string): boolean {
+  if (!originHeader) return true; // Non-browser clients / same-origin CLI tests
+  try {
+    const u = new URL(originHeader);
+    return (
+      (u.protocol === 'http:' || u.protocol === 'https:') &&
+      (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]')
+    );
+  } catch {
+    return false;
+  }
+}
+
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -133,7 +167,7 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   });
 }
 
-function buildSnapshotForRepo(targetCwd: string) {
+function buildSnapshotForRepo(targetCwd: string, waveJobs: Map<string, WaveJobState>) {
   const paths = resolveRepoPaths(targetCwd);
   const config = loadConfig(paths);
   const db = openStateDb(paths.stateDbPath);
@@ -155,6 +189,15 @@ function buildSnapshotForRepo(targetCwd: string) {
     const activeWaveRun = getLatestWaveRun(db);
     const doctor = runRepoDoctor(db, paths);
     const identity = loadLocalIdentity(paths);
+    const activeTask = resolveActiveTask(db, paths, identity.actor);
+    const profile = resolveEffectiveProfile(db, paths, config, identity, activeTask, {
+      client: identity.client,
+    });
+    const detectedClients = detectInstalledHeadlessClients();
+    const route = resolveEffectiveRoute(paths, config, detectedClients, {
+      localIdentityMode: identity.mode,
+    });
+    const waveJob = waveJobs.get(paths.mainRepoRoot) ?? { running: false };
     const nextAction = computeNextAction(db, paths, config, identity.actor);
 
     const registered = getAllRegisteredRepoStatuses();
@@ -173,6 +216,9 @@ function buildSnapshotForRepo(targetCwd: string) {
         wavePlan,
         staleClaims,
         activeWaveRun,
+        waveJob,
+        profile,
+        route,
         specs,
         worktrees,
         leases,
@@ -203,11 +249,18 @@ export async function startWarRoomServer(opts: {
   const requestedPort = opts.port ?? 4173;
   const html = renderWarRoomHtml();
   const sseCleanups = new Set<() => void>();
+  const waveJobs = new Map<string, WaveJobState>();
 
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', `http://${host}`);
       const repoParam = url.searchParams.get('repo') || defaultCwd;
+
+      // Reject cross-site POST attempts from non-loopback origins
+      if (req.method === 'POST' && !isAllowedLoopbackOrigin(req.headers.origin)) {
+        sendJson(res, 403, { error: 'Forbidden cross-origin mutation request' });
+        return;
+      }
 
       if (req.method === 'GET' && url.pathname === '/') {
         res.writeHead(200, {
@@ -221,7 +274,22 @@ export async function startWarRoomServer(opts: {
       }
 
       if (req.method === 'GET' && url.pathname === '/api/GetSnapshot') {
-        sendJson(res, 200, buildSnapshotForRepo(repoParam));
+        sendJson(res, 200, buildSnapshotForRepo(repoParam, waveJobs));
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/GetWaveStatus') {
+        const paths = resolveRepoPaths(repoParam);
+        const db = openStateDb(paths.stateDbPath);
+        try {
+          sendJson(res, 200, {
+            repoRoot: paths.mainRepoRoot,
+            waveJob: waveJobs.get(paths.mainRepoRoot) ?? { running: false },
+            activeWaveRun: getLatestWaveRun(db),
+          });
+        } finally {
+          db.close();
+        }
         return;
       }
 
@@ -597,6 +665,176 @@ export async function startWarRoomServer(opts: {
         } finally {
           db.close();
         }
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/SetMode') {
+        const body = await readJsonBody(req);
+        const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
+        const parsedMode = HarnessModeSchema.safeParse(String(body.mode ?? '').toLowerCase());
+        if (!parsedMode.success) {
+          sendJson(res, 400, { error: "Invalid mode. Choose one of: 'auto', 'quiet', 'strict'." });
+          return;
+        }
+        const scope = body.scope === 'global' ? 'global' : 'local';
+        const paths = resolveRepoPaths(targetRepo);
+        if (scope === 'global') {
+          const globalPath = getGlobalRoutingPath();
+          const prev = loadRoutingFile(globalPath) ?? {};
+          saveRoutingFile(globalPath, { ...prev, mode: parsedMode.data });
+        } else {
+          const identity = loadLocalIdentity(paths);
+          saveLocalIdentity(paths, { ...identity, mode: parsedMode.data });
+        }
+        const config = loadConfig(paths);
+        const identity = loadLocalIdentity(paths);
+        const db = openStateDb(paths.stateDbPath);
+        try {
+          const task = resolveActiveTask(db, paths, identity.actor);
+          const profile = resolveEffectiveProfile(db, paths, config, identity, task, {
+            client: identity.client,
+          });
+          sendJson(res, 200, { scope, mode: parsedMode.data, profile });
+        } finally {
+          db.close();
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/SetRoute') {
+        const body = await readJsonBody(req);
+        const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
+        const paths = resolveRepoPaths(targetRepo);
+        const scope = body.scope === 'local' ? 'local' : 'global';
+        const targetPath = scope === 'local' ? getLocalRoutingPath(paths) : getGlobalRoutingPath();
+        const prev = loadRoutingFile(targetPath) ?? { version: 1, workerProfiles: {}, drivers: {} };
+
+        const l1Worker =
+          typeof body.l1Worker === 'string' && body.l1Worker.trim()
+            ? body.l1Worker.trim()
+            : prev.l1Worker;
+        const l2Worker =
+          typeof body.l2Worker === 'string' && body.l2Worker.trim()
+            ? body.l2Worker.trim()
+            : prev.l2Worker;
+        const defaultWorker =
+          typeof body.defaultWorker === 'string' && body.defaultWorker.trim()
+            ? body.defaultWorker.trim()
+            : (l1Worker ?? prev.defaultWorker);
+        let reviewer = prev.reviewer;
+        if (body.reviewer === null || body.reviewer === '' || body.reviewer === 'none') {
+          reviewer = 'none';
+        } else if (typeof body.reviewer === 'string' && body.reviewer.trim()) {
+          reviewer = body.reviewer.trim();
+        }
+        const autoMerge = typeof body.autoMerge === 'boolean' ? body.autoMerge : prev.autoMerge;
+        const concurrency =
+          typeof body.concurrency === 'number' &&
+          Number.isInteger(body.concurrency) &&
+          body.concurrency > 0
+            ? body.concurrency
+            : prev.concurrency;
+
+        const saved = saveRoutingFile(targetPath, {
+          ...prev,
+          defaultWorker,
+          l1Worker,
+          l2Worker,
+          reviewer,
+          autoMerge,
+          concurrency,
+        });
+        const config = loadConfig(paths);
+        const identity = loadLocalIdentity(paths);
+        const resolved = resolveEffectiveRoute(paths, config, detectInstalledHeadlessClients(), {
+          localIdentityMode: identity.mode,
+        });
+        sendJson(res, 200, { scope, path: targetPath, saved, resolved });
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/RunWave') {
+        const body = await readJsonBody(req);
+        const targetRepo = typeof body.repo === 'string' ? body.repo : defaultCwd;
+        const paths = resolveRepoPaths(targetRepo);
+        const config = loadConfig(paths);
+        const identity = loadLocalIdentity(paths);
+        const dryRun = Boolean(body.dryRun);
+        const route = resolveEffectiveRoute(paths, config, detectInstalledHeadlessClients(), {
+          target: typeof body.target === 'string' ? body.target : undefined,
+          l1Target: typeof body.l1Target === 'string' ? body.l1Target : undefined,
+          l2Target: typeof body.l2Target === 'string' ? body.l2Target : undefined,
+          reviewTarget: typeof body.reviewTarget === 'string' ? body.reviewTarget : undefined,
+          autoMerge: typeof body.autoMerge === 'boolean' ? body.autoMerge : undefined,
+          concurrency: typeof body.concurrency === 'number' ? body.concurrency : undefined,
+          localIdentityMode: identity.mode,
+        });
+
+        const waveOpts = {
+          target: route.defaultWorker as RelayTarget,
+          l1Target: route.l1Worker as RelayTarget,
+          l2Target: route.l2Worker as RelayTarget,
+          reviewTarget:
+            body.noReview === true ? undefined : (route.reviewer as RelayTarget | undefined),
+          workerProfiles: route.workerProfiles,
+          actor: identity.actor,
+          concurrency: route.concurrency,
+          maxRepairRounds: route.maxRepairRounds,
+          mutate: Boolean(body.mutate),
+          autoMerge: route.autoMerge,
+          commandOverride:
+            typeof body.commandOverride === 'string' ? body.commandOverride : undefined,
+          reviewCommandOverride:
+            typeof body.reviewCommandOverride === 'string' ? body.reviewCommandOverride : undefined,
+          dryRun,
+        };
+
+        if (dryRun) {
+          const db = openStateDb(paths.stateDbPath);
+          try {
+            if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
+            const result = await runExecutionWave(db, paths, config, waveOpts);
+            sendJson(res, 200, { dryRun: true, result, route });
+          } finally {
+            db.close();
+          }
+          return;
+        }
+
+        const repoKey = paths.mainRepoRoot;
+        const existingJob = waveJobs.get(repoKey);
+        if (existingJob?.running) {
+          sendJson(res, 409, { error: 'A wave run is already in progress for this repository.' });
+          return;
+        }
+
+        const startedAt = new Date().toISOString();
+        waveJobs.set(repoKey, { running: true, startedAt });
+
+        void (async () => {
+          const bgDb = openStateDb(paths.stateDbPath);
+          try {
+            if (config.syncMode === 'git') ensureSynced(bgDb, paths.streamPath);
+            const result = await runExecutionWave(bgDb, paths, config, waveOpts);
+            waveJobs.set(repoKey, {
+              running: false,
+              startedAt,
+              finishedAt: new Date().toISOString(),
+              lastResult: result,
+            });
+          } catch (err) {
+            waveJobs.set(repoKey, {
+              running: false,
+              startedAt,
+              finishedAt: new Date().toISOString(),
+              lastError: err instanceof Error ? err.message : String(err),
+            });
+          } finally {
+            bgDb.close();
+          }
+        })();
+
+        sendJson(res, 202, { accepted: true, running: true, startedAt, route });
         return;
       }
 

@@ -1,8 +1,11 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
 import {
   HarnessModeSchema,
+  HarnessProfileSchema,
+  ModelFamilySchema,
   RoutingConfigSchema,
   type HarnessMode,
   type HarnessProfile,
@@ -15,6 +18,123 @@ import type { RepoPaths } from './git.js';
 import { getLatticeHome } from './registry.js';
 
 const HEADLESS_CLIENTS = ['codex', 'claude', 'pi', 'gemini', 'opencode'] as const;
+
+function commandExistsOnPath(bin: string, pathEnv: string = process.env.PATH ?? ''): boolean {
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const exts =
+    process.platform === 'win32'
+      ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
+      : [''];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, `${bin}${ext}`);
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return true;
+      } catch {
+        // ignore unreadable PATH entries
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure-FS (<2ms, zero subprocess) detection of installed headless agent CLIs on PATH
+ * or via home config directories, usable by both `@lattice/cli` and `@lattice/ui`.
+ */
+export function detectInstalledHeadlessClients(opts?: {
+  homeDir?: string;
+  pathEnv?: string;
+}): string[] {
+  const home = opts?.homeDir ?? os.homedir();
+  const pathEnv = opts?.pathEnv ?? process.env.PATH ?? '';
+  const hasDir = (p: string) => {
+    try {
+      return fs.existsSync(p);
+    } catch {
+      return false;
+    }
+  };
+  const found: string[] = [];
+  if (commandExistsOnPath('claude', pathEnv) || hasDir(path.join(home, '.claude'))) {
+    found.push('claude');
+  }
+  if (commandExistsOnPath('codex', pathEnv) || hasDir(path.join(home, '.codex'))) {
+    found.push('codex');
+  }
+  if (commandExistsOnPath('pi', pathEnv) || hasDir(path.join(home, '.pi'))) {
+    found.push('pi');
+  }
+  if (
+    commandExistsOnPath('gemini', pathEnv) ||
+    hasDir(path.join(home, '.gemini', 'settings.json'))
+  ) {
+    found.push('gemini');
+  }
+  if (commandExistsOnPath('opencode', pathEnv) || hasDir(path.join(home, '.config', 'opencode'))) {
+    found.push('opencode');
+  }
+  return found;
+}
+
+export interface BuildDriverPresetOptions {
+  ollamaModel?: string;
+  via?: 'pi' | 'opencode' | 'ollama';
+  command?: string;
+  args?: string[];
+  modelFamily?: ModelFamily;
+  profile?: HarnessProfile;
+}
+
+/**
+ * Builds a validated `RelayDriverConfig` from either a zero-YAML `--ollama <model>` preset
+ * or explicit `--cmd` / `--arg` flags.
+ */
+export function buildPresetDriver(opts: BuildDriverPresetOptions): RelayDriverConfig {
+  if (opts.ollamaModel) {
+    const model = opts.ollamaModel.trim();
+    if (!model)
+      throw new Error('--ollama requires a non-empty model name (e.g. qwen2.5-coder:14b)');
+    const via = opts.via ?? 'pi';
+    const profile: HarnessProfile = opts.profile ?? 'guided';
+    const modelFamily: ModelFamily = opts.modelFamily ?? 'other';
+    if (via === 'ollama') {
+      return {
+        command: 'ollama',
+        args: ['run', model, '{{prompt}}'],
+        modelFamily,
+        profile,
+      };
+    }
+    if (via === 'opencode') {
+      return {
+        command: 'opencode',
+        args: ['run', '-m', `ollama/${model}`, '{{prompt}}'],
+        modelFamily,
+        profile,
+      };
+    }
+    return {
+      command: 'pi',
+      args: ['--model', `ollama/${model}`, '-p', '{{prompt}}'],
+      modelFamily,
+      profile,
+    };
+  }
+
+  const command = opts.command?.trim();
+  if (!command) {
+    throw new Error('Specify either --ollama <model> (e.g. qwen2.5-coder:14b) or --cmd <binary>.');
+  }
+  const modelFamily = ModelFamilySchema.parse(opts.modelFamily ?? 'other');
+  const profile = opts.profile ? HarnessProfileSchema.parse(opts.profile) : undefined;
+  return {
+    command,
+    args: opts.args ?? [],
+    modelFamily,
+    ...(profile ? { profile } : {}),
+  };
+}
 
 const CLIENT_MODEL_FAMILY: Record<string, ModelFamily> = {
   claude: 'claude',

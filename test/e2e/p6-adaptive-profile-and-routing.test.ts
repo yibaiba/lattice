@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { initProject, renderPiExtension } from '@lattice/adapters';
+import { startWarRoomServer } from '@lattice/ui';
 import {
   auditAgentsMdHygiene,
   buildSurgicalBrief,
@@ -730,6 +731,226 @@ process.stdout.write(JSON.stringify({ decision: 'approve', summary: 'Verified di
       expect(report.mutation).toBeDefined();
     } finally {
       db.close();
+    }
+  });
+
+  it('supports `lt route add-driver` / `remove-driver` presets and interactive War Room mode/route/wave APIs', async () => {
+    const repo = makeTempGitRepo();
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-home-'));
+    temps.push(repo, fakeHome);
+    const prevHome = process.env.LATTICE_HOME;
+    process.env.LATTICE_HOME = fakeHome;
+
+    try {
+      initProject({ cwd: repo, targets: ['claude'], actor: 'dev' });
+      const paths = resolveRepoPaths(repo);
+      const cfg = loadConfig(paths);
+      cfg.gates.commands = [];
+      saveConfig(paths, cfg);
+
+      // 1. `lt route add-driver --ollama` zero-YAML preset (pi runner + ollama runner + custom cmd)
+      const addQwen = runCli(
+        repo,
+        [
+          '--json',
+          'route',
+          'add-driver',
+          'local-qwen',
+          '--ollama',
+          'qwen2.5-coder:14b',
+          '--set-l1',
+        ],
+        { LATTICE_HOME: fakeHome },
+      );
+      expect(addQwen.status).toBe(0);
+      const qwenJson = JSON.parse(addQwen.stdout);
+      expect(qwenJson.driver).toEqual({
+        command: 'pi',
+        args: ['--model', 'ollama/qwen2.5-coder:14b', '-p', '{{prompt}}'],
+        modelFamily: 'other',
+        profile: 'guided',
+      });
+      expect(qwenJson.resolved.l1Worker).toBe('local-qwen');
+
+      const addOllamaDirect = runCli(
+        repo,
+        ['--json', 'route', 'add-driver', 'raw-llama', '--ollama', 'llama3.2', '--via', 'ollama'],
+        { LATTICE_HOME: fakeHome },
+      );
+      expect(addOllamaDirect.status).toBe(0);
+      expect(JSON.parse(addOllamaDirect.stdout).driver.command).toBe('ollama');
+
+      const routeShow = runCli(repo, ['route', 'show'], { LATTICE_HOME: fakeHome });
+      expect(routeShow.status).toBe(0);
+      expect(routeShow.stdout).toContain('Custom Drivers:');
+      expect(routeShow.stdout).toContain('local-qwen(pi/guided)');
+
+      const rmRaw = runCli(repo, ['--json', 'route', 'remove-driver', 'raw-llama'], {
+        LATTICE_HOME: fakeHome,
+      });
+      expect(rmRaw.status).toBe(0);
+      expect(JSON.parse(rmRaw.stdout).removed).toBe(true);
+
+      // 2. Create a ready L1 task & commit initial repo state for War Room wave run
+      const db = openStateDb(paths.stateDbPath);
+      try {
+        createTask(db, paths, cfg, {
+          id: 'T-UI-1',
+          title: 'Add multiply helper via War Room',
+          rigor: 'L1',
+          allow: ['src/util/**'],
+          steps: [{ id: 'S1', title: 'Export mul' }],
+          acs: [
+            {
+              id: 'AC-1',
+              text: 'mul(3, 4) equals 12',
+              kind: 'functional',
+              verify:
+                'node -e "import(\'./src/util/mul.mjs\').then(m => { if (m.mul(3, 4) !== 12) process.exit(1); })"',
+            },
+          ],
+          actor: 'dev',
+        });
+      } finally {
+        db.close();
+      }
+      git(repo, ['add', '.']);
+      git(repo, ['commit', '-m', 'chore: init and task for war room']);
+
+      const mockScript = path.join(fakeHome, 'ui-wave-worker.mjs');
+      fs.writeFileSync(
+        mockScript,
+        `import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+fs.writeFileSync(path.join(process.cwd(), 'src/util/mul.mjs'), 'export function mul(a, b) { return a * b; }\\n');
+execFileSync('git', ['add', '.'], { cwd: process.cwd() });
+execFileSync('git', ['commit', '-m', 'feat: mul'], { cwd: process.cwd() });
+`,
+        'utf8',
+      );
+
+      // 3. Boot War Room HTTP server on ephemeral loopback port and test interactive APIs
+      const srv = await startWarRoomServer({ cwd: repo, port: 0 });
+      try {
+        const htmlRes = await fetch(srv.url + '/');
+        expect(htmlRes.status).toBe(200);
+        const htmlText = await htmlRes.text();
+        expect(htmlText).toContain('id="control-bar"');
+        expect(htmlText).toContain('id="route-dialog"');
+        expect(htmlText).toContain('Run Wave');
+
+        // Reject cross-site POST (CSRF origin protection)
+        const evilRes = await fetch(srv.url + '/api/SetMode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+          body: JSON.stringify({ repo, mode: 'quiet' }),
+        });
+        expect(evilRes.status).toBe(403);
+
+        // Switch mode via POST /api/SetMode
+        const setStrict = await fetch(srv.url + '/api/SetMode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repo, mode: 'strict', scope: 'local' }),
+        });
+        expect(setStrict.status).toBe(200);
+        const strictBody = (await setStrict.json()) as {
+          mode: string;
+          profile: { profile: string };
+        };
+        expect(strictBody.mode).toBe('strict');
+        expect(strictBody.profile.profile).toBe('guided');
+
+        // Switch back to auto
+        await fetch(srv.url + '/api/SetMode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repo, mode: 'auto', scope: 'local' }),
+        });
+
+        // Save route via POST /api/SetRoute
+        const setRoute = await fetch(srv.url + '/api/SetRoute', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repo,
+            l1Worker: 'local-qwen',
+            l2Worker: 'codex',
+            reviewer: 'none',
+            autoMerge: true,
+            concurrency: 2,
+            scope: 'global',
+          }),
+        });
+        expect(setRoute.status).toBe(200);
+        const routeBody = (await setRoute.json()) as {
+          resolved: { l1Worker: string; l2Worker: string; reviewer?: string; autoMerge: boolean };
+        };
+        expect(routeBody.resolved.l1Worker).toBe('local-qwen');
+        expect(routeBody.resolved.l2Worker).toBe('codex');
+        expect(routeBody.resolved.reviewer).toBeUndefined();
+        expect(routeBody.resolved.autoMerge).toBe(true);
+
+        // Preview wave via POST /api/RunWave (dryRun: true)
+        const previewRes = await fetch(srv.url + '/api/RunWave', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repo, dryRun: true }),
+        });
+        expect(previewRes.status).toBe(200);
+        const previewBody = (await previewRes.json()) as {
+          dryRun: boolean;
+          result: {
+            wavesExecuted: Array<{ outcomes: Array<{ taskId: string; target?: string }> }>;
+          };
+        };
+        expect(previewBody.dryRun).toBe(true);
+        expect(previewBody.result.wavesExecuted[0]?.outcomes[0]?.taskId).toBe('T-UI-1');
+        expect(previewBody.result.wavesExecuted[0]?.outcomes[0]?.target).toBe('local-qwen');
+
+        // Execute live background wave via POST /api/RunWave (dryRun: false) and poll GetWaveStatus
+        const runRes = await fetch(srv.url + '/api/RunWave', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repo,
+            dryRun: false,
+            commandOverride: `${JSON.stringify(process.execPath)} ${JSON.stringify(mockScript)}`,
+          }),
+        });
+        expect(runRes.status).toBe(202);
+
+        let waveStatus: {
+          waveJob: { running: boolean; lastResult?: { stoppedReason: string }; lastError?: string };
+        } = { waveJob: { running: true } };
+        const deadline = Date.now() + 20_000;
+        while (Date.now() < deadline) {
+          const stRes = await fetch(
+            srv.url + '/api/GetWaveStatus?repo=' + encodeURIComponent(repo),
+          );
+          waveStatus = (await stRes.json()) as typeof waveStatus;
+          if (!waveStatus.waveJob.running) break;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+
+        expect(waveStatus.waveJob.running).toBe(false);
+        expect(waveStatus.waveJob.lastError).toBeUndefined();
+        expect(waveStatus.waveJob.lastResult?.wavesExecuted[0]?.outcomes).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ taskId: 'T-UI-1', status: 'completed' }),
+          ]),
+        );
+        expect(waveStatus.waveJob.lastResult?.stoppedReason).toBe('all_done');
+        expect(fs.readFileSync(path.join(repo, 'src/util/mul.mjs'), 'utf8')).toContain(
+          'export function mul',
+        );
+      } finally {
+        await srv.close();
+      }
+    } finally {
+      if (prevHome === undefined) delete process.env.LATTICE_HOME;
+      else process.env.LATTICE_HOME = prevHome;
     }
   });
 });

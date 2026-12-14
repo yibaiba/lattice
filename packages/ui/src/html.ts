@@ -238,6 +238,67 @@ export function renderWarRoomHtml(): string {
     }
     button.btn-primary { background: var(--accent); color: #fff; border-color: var(--accent); }
     button.btn-danger { color: var(--bad); border-color: var(--bad); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .control-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+    }
+    .control-group {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .mode-group {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      overflow: hidden;
+    }
+    .mode-btn {
+      padding: 5px 10px;
+      border: 0;
+      border-right: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .mode-btn:last-child { border-right: 0; }
+    .mode-btn[aria-pressed="true"] {
+      background: var(--accent);
+      color: #fff;
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .check-row input[type="checkbox"] {
+      width: auto;
+      min-width: 16px;
+      min-height: 16px;
+      accent-color: var(--accent);
+    }
+    .check-row label {
+      margin: 0;
+      color: var(--text);
+      font-size: 13px;
+    }
     pre.box {
       background: var(--bg);
       border: 1px solid var(--border);
@@ -361,6 +422,8 @@ export function renderWarRoomHtml(): string {
 
     <main>
       <div id="toast" class="status-banner hidden" role="status" aria-live="polite"></div>
+      <section id="control-bar" class="control-bar" aria-label="Mode, Route, and Wave Controls"></section>
+      <section id="wave-preview-bar" class="status-banner hidden" role="status" aria-live="polite"></section>
       <section id="next-bar" class="next-bar"></section>
       <section class="kpis" id="kpis"></section>
 
@@ -414,6 +477,34 @@ export function renderWarRoomHtml(): string {
     </main>
   </div>
 
+  <dialog id="route-dialog" aria-labelledby="route-title">
+    <h1 id="route-title">Configure Execution Route</h1>
+    <form method="dialog" id="route-form">
+      <datalist id="worker-options"></datalist>
+      <label for="route-l1">L1 / Default Worker</label>
+      <input id="route-l1" name="l1Worker" type="text" list="worker-options" required autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="e.g. pi, local-qwen, claude" />
+      <label for="route-l2">L2 Core Worker</label>
+      <input id="route-l2" name="l2Worker" type="text" list="worker-options" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="e.g. codex, claude" />
+      <label for="route-reviewer">L2 Cross-Model Reviewer (leave blank or 'none' to disable)</label>
+      <input id="route-reviewer" name="reviewer" type="text" list="worker-options" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="e.g. claude, codex, or none" />
+      <label for="route-concurrency">Max Concurrent Worktrees</label>
+      <input id="route-concurrency" name="concurrency" type="text" inputmode="numeric" pattern="[1-9][0-9]*" value="3" />
+      <div class="check-row">
+        <input id="route-automerge" name="autoMerge" type="checkbox" checked />
+        <label for="route-automerge">Auto-merge passed branches through serial merge-queue</label>
+      </div>
+      <label for="route-scope">Save Scope</label>
+      <select id="route-scope" name="scope">
+        <option value="global">Global (~/.lattice/routing.yaml — all repos)</option>
+        <option value="local">Repo-local (.lattice/.local/routing.yaml)</option>
+      </select>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" formnovalidate class="btn">Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-primary">Save Route</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="reject-dialog" aria-labelledby="reject-title">
     <h1 id="reject-title">Record Rejection Verdict</h1>
     <form method="dialog" id="reject-form">
@@ -432,14 +523,14 @@ export function renderWarRoomHtml(): string {
       <label for="reject-msg">Finding Reason</label>
       <textarea id="reject-msg" rows="3" required placeholder="Describe concrete defect or missing AC..."></textarea>
       <div class="dialog-actions">
-        <button type="submit" value="cancel" class="btn" autofocus>Cancel</button>
+        <button type="submit" value="cancel" formnovalidate class="btn" autofocus>Cancel</button>
         <button type="submit" value="confirm" class="btn btn-danger">Submit Reject</button>
       </div>
     </form>
   </dialog>
 
   <script type="module">
-    const state = { repo: null, tab: 'tasks', selectedTaskId: null, snapshot: null, sse: null, workerSse: null, draftFindings: [] };
+    const state = { repo: null, tab: 'tasks', selectedTaskId: null, snapshot: null, sse: null, workerSse: null, wavePoll: null, draftFindings: [] };
 
     const $ = (id) => document.getElementById(id);
     const el = (tag, attrs = {}, children = []) => {
@@ -595,6 +686,7 @@ export function renderWarRoomHtml(): string {
 
       const nxt = snap.activeRepo.nextAction;
       const staleClaims = snap.activeRepo.staleClaims || [];
+      renderControlBar(snap.activeRepo);
       if (nxt) {
         $('next-bar').replaceChildren(
           el('div', {}, [
@@ -1042,6 +1134,173 @@ export function renderWarRoomHtml(): string {
       } catch (e) {
         showToast('Error: ' + e.message);
       }
+    }
+
+    function renderControlBar(activeRepo) {
+      const bar = $('control-bar');
+      const prof = activeRepo.profile || { mode: 'auto', profile: 'balanced', source: 'default:balanced', aimd: { strikes: 0, escalated: false } };
+      const route = activeRepo.route || { l1Worker: 'claude', l2Worker: 'claude', reviewer: undefined, autoMerge: true, concurrency: 3, detectedHeadlessClients: [], drivers: {} };
+      const job = activeRepo.waveJob || { running: false };
+
+      const modeGroup = el('div', { className: 'mode-group', role: 'group', 'aria-label': 'Harness Mode' },
+        ['auto', 'quiet', 'strict'].map((m) =>
+          el('button', {
+            type: 'button',
+            className: 'mode-btn',
+            'aria-pressed': prof.mode === m ? 'true' : 'false',
+            text: m[0].toUpperCase() + m.slice(1),
+            onClick: async () => {
+              try {
+                const res = await apiPost('/api/SetMode', { repo: state.repo, mode: m, scope: 'local' });
+                showToast('Harness mode set to ' + res.mode + ' -> profile ' + res.profile.profile);
+                await loadSnapshot();
+              } catch (e) { showToast('Mode error: ' + e.message); }
+            },
+          })
+        )
+      );
+
+      const routeDesc =
+        route.l1Worker !== route.l2Worker
+          ? 'L1:' + route.l1Worker + ' · L2:' + route.l2Worker
+          : 'Worker:' + route.l1Worker;
+      const revDesc = route.reviewer ? ' · Rev:' + route.reviewer : ' · Rev:off';
+      const mergeDesc = route.autoMerge ? ' · Merge:auto' : ' · Merge:manual';
+
+      const waveBtn = el('button', {
+        type: 'button',
+        className: 'btn btn-primary',
+        text: job.running ? 'Wave Running…' : 'Run Wave',
+        ...(job.running ? { disabled: 'true' } : {}),
+        onClick: async () => {
+          try {
+            const res = await apiPost('/api/RunWave', { repo: state.repo, dryRun: false });
+            showToast('Wave dispatched (' + res.route.l1Worker + (res.route.l2Worker !== res.route.l1Worker ? '/' + res.route.l2Worker : '') + ')');
+            startWavePolling();
+            await loadSnapshot();
+          } catch (e) { showToast('Wave error: ' + e.message); }
+        },
+      });
+
+      const previewBtn = el('button', {
+        type: 'button',
+        className: 'btn',
+        text: 'Preview Wave',
+        onClick: async () => {
+          try {
+            const res = await apiPost('/api/RunWave', { repo: state.repo, dryRun: true });
+            const w0 = res.result?.wavesExecuted?.[0];
+            const previewEl = $('wave-preview-bar');
+            if (!w0 || !w0.outcomes || w0.outcomes.length === 0) {
+              previewEl.textContent = 'Wave Preview: ' + (res.result?.stoppedReason || 'no runnable tasks');
+            } else {
+              previewEl.textContent =
+                'Wave 1 Preview (' + w0.outcomes.length + ' task(s), merge=' + (res.route.autoMerge ? 'auto' : 'off') + '): ' +
+                w0.outcomes.map((o) => o.taskId + ' [' + o.rigor + ' -> ' + (o.target || '?') + '/' + (o.profile || 'balanced') + ']').join('  |  ');
+            }
+            previewEl.classList.remove('hidden');
+          } catch (e) { showToast('Preview error: ' + e.message); }
+        },
+      });
+
+      const waveStatusBadges = [];
+      if (job.running) {
+        waveStatusBadges.push(el('span', { className: 'pill pill-warn', text: 'RUNNING' }));
+      } else if (job.lastError) {
+        waveStatusBadges.push(el('span', { className: 'pill pill-bad', text: 'LAST ERR: ' + job.lastError.slice(0, 48) }));
+      } else if (job.lastResult) {
+        waveStatusBadges.push(
+          el('span', {
+            className: 'pill pill-ok',
+            text: 'LAST: ' + job.lastResult.stoppedReason + ' (' + (job.lastResult.wavesExecuted?.length || 0) + 'w)',
+          })
+        );
+      }
+
+      bar.replaceChildren(
+        el('div', { className: 'control-group' }, [
+          el('span', { className: 'muted', text: 'Mode:' }),
+          modeGroup,
+          el('span', { className: pillClass(prof.profile === 'guided' ? 'WARN' : 'OK'), text: 'profile: ' + prof.profile }),
+          ...(prof.aimd?.escalated ? [el('span', { className: 'pill pill-bad', text: 'AIMD ' + prof.aimd.strikes + 'x' })] : []),
+        ]),
+        el('div', { className: 'control-group' }, [
+          el('span', { className: 'repo-meta', style: 'margin:0;', text: routeDesc + revDesc + mergeDesc }),
+          el('button', {
+            type: 'button',
+            className: 'btn',
+            text: 'Route…',
+            onClick: () => openRouteDialog(route),
+          }),
+          previewBtn,
+          waveBtn,
+          ...waveStatusBadges,
+        ])
+      );
+
+      if (job.running) startWavePolling();
+    }
+
+    function startWavePolling() {
+      if (state.wavePoll) return;
+      state.wavePoll = setInterval(async () => {
+        try {
+          const q = state.repo ? '?repo=' + encodeURIComponent(state.repo) : '';
+          const st = await apiGet('/api/GetWaveStatus' + q);
+          if (!st.waveJob?.running) {
+            clearInterval(state.wavePoll);
+            state.wavePoll = null;
+            if (st.waveJob?.lastError) {
+              showToast('Wave failed: ' + st.waveJob.lastError);
+            } else if (st.waveJob?.lastResult) {
+              showToast('Wave finished: ' + st.waveJob.lastResult.stoppedReason);
+            }
+            await loadSnapshot();
+          }
+        } catch {
+          // Keep polling quietly until next tick
+        }
+      }, 1500);
+    }
+
+    function openRouteDialog(route) {
+      const dlg = $('route-dialog');
+      const datalist = $('worker-options');
+      const options = [...new Set([...(route.detectedHeadlessClients || []), ...Object.keys(route.drivers || []), 'claude', 'codex', 'pi', 'gemini', 'opencode'])];
+      datalist.replaceChildren(...options.map((o) => el('option', { value: o })));
+      $('route-l1').value = route.l1Worker || 'claude';
+      $('route-l2').value = route.l2Worker || 'claude';
+      $('route-reviewer').value = route.reviewer || '';
+      $('route-concurrency').value = String(route.concurrency || 3);
+      $('route-automerge').checked = route.autoMerge !== false;
+      $('route-scope').value = route.sources?.localExists ? 'local' : 'global';
+      dlg.returnValue = '';
+      dlg.onclose = async () => {
+        const choice = dlg.returnValue;
+        dlg.returnValue = '';
+        if (choice !== 'confirm') return;
+        const l1Worker = $('route-l1').value.trim();
+        const l2Worker = $('route-l2').value.trim();
+        const reviewer = $('route-reviewer').value.trim();
+        const concurrency = Number.parseInt($('route-concurrency').value.trim(), 10) || 3;
+        const autoMerge = Boolean($('route-automerge').checked);
+        const scope = $('route-scope').value === 'local' ? 'local' : 'global';
+        if (!l1Worker || !l2Worker) return;
+        try {
+          await apiPost('/api/SetRoute', {
+            repo: state.repo,
+            l1Worker,
+            l2Worker,
+            reviewer: reviewer || 'none',
+            concurrency,
+            autoMerge,
+            scope,
+          });
+          showToast('Saved ' + scope + ' route (L1=' + l1Worker + ', L2=' + l2Worker + ')');
+          await loadSnapshot();
+        } catch (e) { showToast('Route error: ' + e.message); }
+      };
+      dlg.showModal();
     }
 
     function openRejectDialog(taskId) {

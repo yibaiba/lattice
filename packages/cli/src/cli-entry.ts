@@ -24,6 +24,7 @@ import {
   applyTaskPlan,
   archiveTask,
   buildHandoffPacket,
+  buildPresetDriver,
   buildSurgicalBrief,
   buildTaskExplainBrief,
   buildTaskReplay,
@@ -946,6 +947,13 @@ export async function runMainCli(argv: string[]): Promise<void> {
       `  L2 Reviewer:   ${r.reviewer ?? '(none)'}`,
       `  Wave Defaults: concurrency=${r.concurrency}, autoMerge=${r.autoMerge}, maxRepairRounds=${r.maxRepairRounds}`,
       `  Detected CLIs: ${r.detectedHeadlessClients.length > 0 ? r.detectedHeadlessClients.join(', ') : '(none on PATH)'}`,
+      ...(Object.keys(r.drivers).length > 0
+        ? [
+            `  Custom Drivers: ${Object.entries(r.drivers)
+              .map(([k, d]) => `${k}(${d.command}${d.profile ? `/${d.profile}` : ''})`)
+              .join(', ')}`,
+          ]
+        : []),
       `  Global File:   ${r.sources.globalPath}${r.sources.globalExists ? '' : ' (not created yet)'}`,
       ...(r.sources.localPath && r.sources.localExists
         ? [`  Local Override:${r.sources.localPath}`]
@@ -1106,6 +1114,125 @@ export async function runMainCli(argv: string[]): Promise<void> {
         { path: targetPath, saved, resolved },
         globalJson(),
         `Saved ${targetPath}\n${formatRouteHuman(resolved)}`,
+      );
+    });
+
+  routeCmd
+    .command('add-driver <name>')
+    .description(
+      'Register a reusable local Ollama/vLLM or custom headless driver without editing YAML',
+    )
+    .option('--ollama <model>', 'Preset for a local Ollama model (e.g. qwen2.5-coder:14b)')
+    .option('--via <runner>', 'Runner for --ollama preset: pi | opencode | ollama', 'pi')
+    .option('--cmd <command>', 'Custom executable/binary name or path')
+    .option('--arg <arg...>', 'Arguments passed to --cmd (supports {{prompt}} placeholder)')
+    .option('--family <family>', 'Model family: claude | openai | gemini | other', 'other')
+    .option('--profile <profile>', 'Default profile: frontier | balanced | guided')
+    .option('--set-l1', 'Immediately assign this driver as L1 worker', false)
+    .option('--set-l2', 'Immediately assign this driver as L2 worker', false)
+    .option('--set-worker', 'Immediately assign this driver as default + L1 + L2 worker', false)
+    .option(
+      '--local',
+      'Save driver in this repo (.lattice/.local/routing.yaml) instead of global',
+      false,
+    )
+    .action((name: string, opts) => {
+      const cleanName = name.trim();
+      if (!/^[a-zA-Z0-9._-]+$/.test(cleanName)) {
+        throw new Error(
+          `Invalid driver name '${name}'. Use letters, digits, dots, underscores, or hyphens.`,
+        );
+      }
+      const cwd = globalCwd();
+      const paths = resolveRepoPaths(cwd);
+      if (opts.local && !fs.existsSync(paths.latticeDir)) {
+        throw new Error(
+          "Lattice is not initialized in this repo. Run 'lt init' first, or omit '--local' to save globally.",
+        );
+      }
+      const via = String(opts.via ?? 'pi').toLowerCase();
+      if (via !== 'pi' && via !== 'opencode' && via !== 'ollama') {
+        throw new Error(`Invalid --via '${opts.via}'. Choose one of: pi, opencode, ollama`);
+      }
+      const profile = opts.profile
+        ? HarnessProfileSchema.parse(String(opts.profile).toLowerCase())
+        : undefined;
+      const driver = buildPresetDriver({
+        ollamaModel: opts.ollama as string | undefined,
+        via,
+        command: opts.cmd as string | undefined,
+        args: Array.isArray(opts.arg) ? (opts.arg as string[]) : undefined,
+        modelFamily: opts.family as ModelFamily | undefined,
+        profile,
+      });
+
+      const targetPath = opts.local ? getLocalRoutingPath(paths) : getGlobalRoutingPath();
+      const prev = loadRoutingFile(targetPath) ?? { version: 1, workerProfiles: {}, drivers: {} };
+      const nextDrivers = { ...(prev.drivers ?? {}), [cleanName]: driver };
+      const nextProfiles = {
+        ...(prev.workerProfiles ?? {}),
+        ...(driver.profile ? { [cleanName]: driver.profile } : {}),
+      };
+
+      const saved = saveRoutingFile(targetPath, {
+        ...prev,
+        drivers: nextDrivers,
+        workerProfiles: nextProfiles,
+        defaultWorker: opts.setWorker ? cleanName : prev.defaultWorker,
+        l1Worker: opts.setL1 || opts.setWorker ? cleanName : prev.l1Worker,
+        l2Worker: opts.setL2 || opts.setWorker ? cleanName : prev.l2Worker,
+      });
+
+      const config = loadConfig(paths);
+      const identity = loadLocalIdentity(paths);
+      const detected = detectInstalledClients({ repoRoot: paths.mainRepoRoot });
+      const resolved = resolveEffectiveRoute(paths, config, detected, {
+        localIdentityMode: identity.mode,
+      });
+      printOut(
+        { path: targetPath, driverName: cleanName, driver, saved, resolved },
+        globalJson(),
+        `Added driver '${cleanName}' (${driver.command} ${driver.args.join(' ')}) to ${targetPath}\n${formatRouteHuman(resolved)}`,
+      );
+    });
+
+  routeCmd
+    .command('remove-driver <name>')
+    .description('Remove a custom driver from global (or --local) routing.yaml')
+    .option(
+      '--local',
+      'Remove from repo-local .lattice/.local/routing.yaml instead of global',
+      false,
+    )
+    .action((name: string, opts) => {
+      const paths = resolveRepoPaths(globalCwd());
+      const targetPath = opts.local ? getLocalRoutingPath(paths) : getGlobalRoutingPath();
+      const prev = loadRoutingFile(targetPath);
+      if (!prev || !prev.drivers[name]) {
+        printOut(
+          { path: targetPath, removed: false, driverName: name },
+          globalJson(),
+          `Driver '${name}' not found in ${targetPath}.`,
+        );
+        return;
+      }
+      const nextDrivers = { ...prev.drivers };
+      delete nextDrivers[name];
+      const nextProfiles = { ...prev.workerProfiles };
+      delete nextProfiles[name];
+      saveRoutingFile(targetPath, {
+        ...prev,
+        drivers: nextDrivers,
+        workerProfiles: nextProfiles,
+        defaultWorker: prev.defaultWorker === name ? undefined : prev.defaultWorker,
+        l1Worker: prev.l1Worker === name ? undefined : prev.l1Worker,
+        l2Worker: prev.l2Worker === name ? undefined : prev.l2Worker,
+        reviewer: prev.reviewer === name ? undefined : prev.reviewer,
+      });
+      printOut(
+        { path: targetPath, removed: true, driverName: name },
+        globalJson(),
+        `Removed driver '${name}' from ${targetPath}.`,
       );
     });
 
