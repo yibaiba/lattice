@@ -13,7 +13,7 @@ import {
 import { listAllTasks } from '../store/index.js';
 import type { RepoPaths } from '../util/index.js';
 import { computeExecutionWaves, validateTaskDag, type ExecutionWavePlan } from './dag.js';
-import { createTask } from './machine.js';
+import { checkNewId, createLocked, withCreationLock } from './creation.js';
 
 export const PlanTaskItemSchema = z.object({
   id: z.string().min(1),
@@ -87,6 +87,7 @@ export function previewTaskPlan(
   db: DatabaseSync,
   config: LatticeConfig,
   plan: TaskPlan,
+  paths?: RepoPaths,
 ): PlanPreviewResult {
   const existing = listAllTasks(db);
   const existingIds = new Set(existing.map((t) => t.id));
@@ -99,6 +100,8 @@ export function previewTaskPlan(
       errors.push(`Duplicate task id in plan: '${t.id}'`);
     }
     seenInPlan.add(t.id);
+    const error = paths && checkNewId(paths, t.id);
+    if (error && !existingIds.has(t.id)) errors.push(error);
     if (existingIds.has(t.id)) {
       errors.push(`Task '${t.id}' already exists in this repository`);
     }
@@ -171,53 +174,58 @@ export function applyTaskPlan(
   plan: TaskPlan,
   opts: { actor: string; role?: Role; dryRun?: boolean },
 ): PlanApplyResult {
-  const preview = previewTaskPlan(db, config, plan);
-  if (!preview.valid) {
-    throw new Error(`Invalid task plan:\n- ${preview.errors.join('\n- ')}`);
-  }
-
-  if (opts.dryRun) {
-    return { dryRun: true, preview, created: [] };
-  }
-
-  // Create tasks in topological wave order so dependencies always exist before dependents
-  const byId = new Map(plan.tasks.map((t) => [t.id, t]));
-  const orderedIds: string[] = [];
-  for (const wave of preview.wavePlan.waves) {
-    for (const wt of wave.tasks) {
-      if (byId.has(wt.id)) orderedIds.push(wt.id);
+  return withCreationLock(paths, () => {
+    const preview = previewTaskPlan(db, config, plan, paths);
+    if (!preview.valid) {
+      throw new Error(`Invalid task plan:\n- ${preview.errors.join('\n- ')}`);
     }
-  }
-  for (const t of plan.tasks) {
-    if (!orderedIds.includes(t.id)) orderedIds.push(t.id);
-  }
 
-  const created: TaskRecord[] = [];
-  for (const id of orderedIds) {
-    const item = byId.get(id)!;
-    const rigor = item.rigor ?? plan.defaultRigor ?? config.defaultRigor;
-    const steps = item.steps.map((s) => (typeof s === 'string' ? { title: s } : s));
-    const task = createTask(db, paths, config, {
-      id: item.id,
-      title: item.title,
-      rigor,
-      domain: item.domain,
-      dependsOn: item.dependsOn,
-      allow: item.allow,
-      deny: item.deny,
-      strictBoundary: item.strictBoundary,
-      allowRules: item.allowRules,
-      steps,
-      acs: item.acs,
-      goal: item.goal,
-      nonGoals: item.nonGoals,
-      deltaMarkdown: item.deltaMarkdown,
-      context: item.context,
-      actor: opts.actor,
-      role: opts.role,
-    });
-    created.push(task);
-  }
+    if (opts.dryRun) {
+      return { dryRun: true, preview, created: [] };
+    }
 
-  return { dryRun: false, preview, created };
+    // Create tasks in topological wave order so dependencies always exist before dependents
+    const byId = new Map(plan.tasks.map((t) => [t.id, t]));
+    const orderedIds: string[] = [];
+    for (const wave of preview.wavePlan.waves) {
+      for (const wt of wave.tasks) {
+        if (byId.has(wt.id)) orderedIds.push(wt.id);
+      }
+    }
+    for (const t of plan.tasks) {
+      if (!orderedIds.includes(t.id)) orderedIds.push(t.id);
+    }
+
+    const created: TaskRecord[] = [];
+    for (const id of orderedIds) {
+      const item = byId.get(id)!;
+      const rigor = item.rigor ?? plan.defaultRigor ?? config.defaultRigor;
+      const steps = item.steps.map((s) => (typeof s === 'string' ? { title: s } : s));
+      const task = createLocked(
+        { db, paths, config },
+        {
+          id: item.id,
+          title: item.title,
+          rigor,
+          domain: item.domain,
+          dependsOn: item.dependsOn,
+          allow: item.allow,
+          deny: item.deny,
+          strictBoundary: item.strictBoundary,
+          allowRules: item.allowRules,
+          steps,
+          acs: item.acs,
+          goal: item.goal,
+          nonGoals: item.nonGoals,
+          deltaMarkdown: item.deltaMarkdown,
+          context: item.context,
+          actor: opts.actor,
+          role: opts.role,
+        },
+      );
+      created.push(task);
+    }
+
+    return { dryRun: false, preview, created };
+  });
 }

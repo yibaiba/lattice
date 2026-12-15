@@ -77,7 +77,7 @@ export function writeChangeDocument(paths: RepoPaths, opts: CreateChangeOptions)
   const raw = stringifyFrontmatter(frontmatter as unknown as Record<string, unknown>, body);
   const filePath = getChangeFilePath(paths, opts.id);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, raw, 'utf8');
+  fs.writeFileSync(filePath, raw, { encoding: 'utf8', flag: 'wx' });
 
   return {
     frontmatter,

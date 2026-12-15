@@ -46,10 +46,10 @@ export function registerPlan(program: Command, { globalJson, globalCwd }: CliGlo
     .command('preview <file>')
     .description('Validate a YAML/JSON plan (cycle check + wave preview) without writing anything')
     .action((file: string) => {
-      const { config, db } = openCtx(globalCwd());
+      const { config, db, paths } = openCtx(globalCwd());
       try {
         const plan = parseTaskPlanFile(file);
-        const preview = previewTaskPlan(db, config, plan);
+        const preview = previewTaskPlan(db, config, plan, paths);
         printOut(
           preview,
           globalJson(),
