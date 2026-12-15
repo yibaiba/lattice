@@ -72,6 +72,50 @@ afterEach(() => {
 });
 
 describe('Merge queue consistency', () => {
+  it.each(['tracked', 'staged', 'partial', 'new'])('leaves %s worker input untouched', (kind) => {
+    create('held');
+    const wt = createManagedWorktree(db, paths, config, { taskId: 'held', actor });
+    const file = path.join(wt.path, kind === 'new' ? 'notes.txt' : 'value.txt');
+    fs.writeFileSync(file, 'personal');
+    if (kind === 'partial' || kind === 'staged') git(wt.path, 'add', 'value.txt');
+    if (kind === 'partial') fs.writeFileSync(file, 'later');
+    const index = git(wt.path, 'ls-files', '--stage');
+    const head = git(repo, 'rev-parse', 'HEAD');
+    const result = cli(
+      '--json',
+      'wave',
+      '--target',
+      'claude',
+      '--auto-merge',
+      '--cmd-override',
+      `node -e "require('fs').writeFileSync('worker.txt','ran')"`,
+    );
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain('uncommitted');
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(head);
+    expect(git(wt.path, 'ls-files', '--stage')).toBe(index);
+    expect(fs.existsSync(path.join(wt.path, 'worker.txt'))).toBe(false);
+    expect(fs.readFileSync(file, 'utf8')).toBe(kind === 'partial' ? 'later' : 'personal');
+  });
+
+  it.each(['L0', 'L1'] as const)('keeps uncommitted %s output for recovery', (rigor) => {
+    create('unfinished', [], rigor);
+    const result = cli(
+      '--json',
+      'wave',
+      '--target',
+      'claude',
+      '--auto-merge',
+      '--cmd-override',
+      `node -e "require('fs').writeFileSync('value.txt','pending')"`,
+    );
+    expect(result.status).toBe(1);
+    const task = getTaskById(db, 'unfinished')!;
+    expect(task.status).toBe('in_progress');
+    expect(git(task.worktreePath!, 'diff', '--cached')).toBe('');
+    expect(fs.readFileSync(path.join(task.worktreePath!, 'value.txt'), 'utf8')).toBe('pending');
+    expect(git(repo, 'show', 'HEAD:value.txt')).toBe('initial');
+  });
   it('reports a partial merge failure and only advances children of merged branches', () => {
     create('A');
     create('B');
@@ -82,8 +126,11 @@ describe('Merge queue consistency', () => {
       worker,
       [
         "import fs from 'node:fs';",
+        "import {execFileSync} from 'node:child_process';",
         'const id = process.env.LATTICE_TASK_ID;',
         "fs.writeFileSync(id.startsWith('child-') ? 'child.txt' : 'value.txt', id + '\\n');",
+        "execFileSync('git',['add',id.startsWith('child-')?'child.txt':'value.txt']);",
+        "execFileSync('git',['commit','-m',id]);",
       ].join('\n'),
     );
     const result = cli(

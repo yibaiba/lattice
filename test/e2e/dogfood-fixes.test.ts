@@ -755,7 +755,7 @@ Trailing section terminates Delta cleanly.
     const resolverScript = path.join(os.tmpdir(), `lattice-resolver-${Date.now()}.mjs`);
     fs.writeFileSync(
       resolverScript,
-      `import fs from 'node:fs';\nfs.writeFileSync('src/shared.mjs', "export const ITEMS = ['base', 'alpha', 'beta'];\\n");\n`,
+      `import fs from 'node:fs';\nfs.writeFileSync('src/shared.mjs', "export const ITEMS = ['base', 'alpha', 'beta'];\\n");\nimport {execFileSync} from 'node:child_process';execFileSync('git',['add','src/shared.mjs']);\n`,
     );
     try {
       const mq2 = spawnSync(

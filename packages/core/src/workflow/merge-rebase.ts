@@ -79,18 +79,13 @@ function continueRebase({ worktree, conflictFiles }: RebaseConflict): void {
       throw new Error(`Conflict markers remain in '${file}'.`);
     }
   }
-  const check = runGit(worktree, ['diff', '--check']);
-  if (!check.ok && /conflict/i.test(check.stdout + check.stderr)) {
-    throw new Error('Unresolved conflict markers remain.');
-  }
-  // Include companion tracked edits only inside the isolated task worktree.
-  const tracked = runGit(worktree, ['add', '-u']);
-  if (!tracked.ok) throw new Error(tracked.stderr);
-  const files = conflictFiles.filter((file) => fs.existsSync(path.join(worktree, file)));
-  if (files.length) {
-    const added = runGit(worktree, ['--literal-pathspecs', 'add', '--', ...files]);
-    if (!added.ok) throw new Error(added.stderr);
-  }
+  const unresolved = runGit(worktree, ['ls-files', '-u']);
+  if (!unresolved.ok) throw new Error(unresolved.stderr);
+  if (unresolved.stdout) throw new Error('Resolver must stage resolved files with git add.');
+  const check = runGit(worktree, ['diff', '--cached', '--check']);
+  if (!check.ok) throw new Error(check.stdout || check.stderr);
+  const unstaged = runGit(worktree, ['diff', '--quiet']);
+  if (!unstaged.ok) throw new Error(unstaged.stderr || 'Resolver left unstaged companion edits.');
   const continued = runGit(worktree, ['rebase', '--continue'], { GIT_EDITOR: 'true' });
   if (!continued.ok) throw new Error(continued.stderr || continued.stdout);
 }

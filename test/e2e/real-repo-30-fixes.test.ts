@@ -192,7 +192,7 @@ describe('Real-Repo 30-Run Full-Lifecycle Regression Fixes', () => {
     }
   });
 
-  it('3) wave fails fast on dirty main tree before spawning workers, and auto-commits clean worker edits inside isolated worktrees', async () => {
+  it('3) wave fails fast on dirty main tree before spawning workers, and preserves uncommitted worker edits inside isolated worktrees', async () => {
     const repo = makeTempDir('lt-r30-wave-');
     initGitRepo(repo, {
       'src/app.mjs': 'export const v = 1;\n',
@@ -237,14 +237,14 @@ describe('Real-Repo 30-Run Full-Lifecycle Regression Fixes', () => {
       expect(fs.existsSync(marker)).toBe(false);
       fs.unlinkSync(dirty);
 
-      // 2. Clean main tree: worker edits src/app.mjs WITHOUT calling git commit -> auto-committed & merged!
+      // 2. Clean main tree: worker edits src/app.mjs WITHOUT calling git commit -> retained for recovery
       const summary = await runExecutionWave(db, paths, config, {
         target: 'claude',
         autoMerge: true,
         commandOverride: `node -e "require('fs').writeFileSync('src/app.mjs', 'export const v = 2;\\n')"`,
       });
-      expect(summary.stoppedReason).toBe('all_done');
-      expect(fs.readFileSync(path.join(repo, 'src/app.mjs'), 'utf8')).toContain('v = 2');
+      expect(summary.stoppedReason).toBe('no_progress_in_wave');
+      expect(fs.readFileSync(path.join(repo, 'src/app.mjs'), 'utf8')).toContain('v = 1');
     } finally {
       db.close();
     }
@@ -345,6 +345,8 @@ describe('Real-Repo 30-Run Full-Lifecycle Regression Fixes', () => {
         `import fs from 'node:fs';
 fs.writeFileSync('src/pricing.mjs', 'export const A = 10;\\nexport const B = 20;\\n');
 fs.writeFileSync('test/pricing.test.mjs', 'import test from "node:test"; import assert from "node:assert/strict"; import { A, B } from "../src/pricing.mjs"; test("both", () => assert.equal(A + B, 30));\\n');
+import {execFileSync} from 'node:child_process';
+execFileSync('git',['add','src/pricing.mjs','test/pricing.test.mjs']);
 `,
       );
       const mq2Res = spawnSync(
@@ -380,7 +382,7 @@ fs.writeFileSync('test/pricing.test.mjs', 'import test from "node:test"; import 
           'claude',
           'codex',
           '--cmd-override',
-          `node -e "require('fs').writeFileSync('src/pricing.mjs', 'export const A = 10;\\nexport const B = 20;\\nexport const C = 30;\\n')"`,
+          `node -e "require('fs').writeFileSync('src/pricing.mjs', 'export const A = 10;\\nexport const B = 20;\\nexport const C = 30;\\n')" && git commit -am arena`,
         ],
         { cwd: repo, encoding: 'utf8', timeout: 60_000 },
       );

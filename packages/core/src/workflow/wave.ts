@@ -14,13 +14,14 @@ import type {
 } from '../schema/index.js';
 import { getTaskById, listAllTasks } from '../store/index.js';
 import {
+  getCurrentBranch,
   getHeadSha,
   isWorkingTreeClean,
   nowIso,
   resolveRepoPaths,
   type RepoPaths,
 } from '../util/index.js';
-import { autoCommitIsolatedWorktree, createManagedWorktree } from '../workspace/worktree.js';
+import { pendingWorkerEdits, createManagedWorktree } from '../workspace/worktree.js';
 import { computeExecutionWaves, type ExecutionWavePlan, type WavePlanOptions } from './dag.js';
 import {
   claimTask,
@@ -345,7 +346,7 @@ export async function runExecutionWave(
             ? task.branch
             : defaultFeatBranch;
         if (paths.isGitRepo) {
-          if (!wtPath || wtPath === paths.mainRepoRoot || !fs.existsSync(wtPath)) {
+          if (!wtPath || !fs.existsSync(wtPath) || fs.realpathSync(wtPath) === paths.mainRepoRoot) {
             const wt = createManagedWorktree(db, paths, config, {
               taskId: task.id,
               role: 'implementer',
@@ -359,6 +360,18 @@ export async function runExecutionWave(
           wtPath = paths.worktreeRoot;
         }
 
+        if (paths.isGitRepo) {
+          const actual = resolveRepoPaths(wtPath);
+          if (
+            !actual.isLinkedWorktree ||
+            actual.mainRepoRoot !== paths.mainRepoRoot ||
+            actual.worktreeRoot !== wtPath ||
+            getCurrentBranch(wtPath) !== branch
+          )
+            throw new Error(`Expected a linked worktree for '${branch}' at ${wtPath}.`);
+          const pending = pendingWorkerEdits(wtPath);
+          if (pending) throw new Error(pending);
+        }
         const claimed = claimTask(db, paths, config, {
           taskId: task.id,
           actor,
@@ -525,15 +538,28 @@ export async function runExecutionWave(
       let finalOutcome: WaveTaskRunOutcome | null = null;
 
       while (true) {
-        // 0. If the worker left clean uncommitted edits inside its dedicated isolated worktree,
-        // auto-commit them onto the task branch so deterministic gate checks the actual diff
-        // (skips automatically if unignored build artifacts exist or running on mainRepoRoot).
-        if (paths.isGitRepo) {
-          autoCommitIsolatedWorktree(
-            item.wtPath,
-            paths.mainRepoRoot,
-            `feat(${item.task.id}): wave ${waveNum} ${repairAttempts > 0 ? `repair ${repairAttempts}` : 'implementation'}`,
-          );
+        const pending = paths.isGitRepo ? pendingWorkerEdits(item.wtPath) : null;
+        if (pending) {
+          emitWorker(item.task.id, 'failed', repairAttempts, pending);
+          finalOutcome = {
+            taskId: item.task.id,
+            title: item.task.title,
+            rigor: item.task.rigor,
+            target: item.target,
+            profile: item.profile,
+            worktreePath: item.wtPath,
+            branch: item.branch,
+            status: 'error',
+            relayExitCode: lastExitCode,
+            durationMs: totalDurationMs,
+            repairAttempts,
+            inputTokens: totalInputTokens,
+            outputTokens: totalOutputTokens,
+            costUsd: totalCostUsd,
+            finalTaskStatus: getTaskById(db, item.task.id)?.status ?? item.task.status,
+            detail: pending,
+          };
+          break;
         }
 
         // 1. Deterministic Gate inside the worker worktree

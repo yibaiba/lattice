@@ -5,7 +5,6 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { LatticeConfig, Role } from '../schema/index.js';
 import { appendEvent, getTaskById, listAllTasks } from '../store/index.js';
 import {
-  findUnignoredBuildArtifactPaths,
   getCurrentBranch,
   isWorkingTreeClean,
   matchGlobList,
@@ -219,53 +218,8 @@ export function findFileReservationCollision(
   return null;
 }
 
-/**
- * Safely auto-commits pending worker edits inside a dedicated isolated worktree (never on mainRepoRoot)
- * before deterministic gate evaluation. Skips commit if unignored build artifacts exist so hygiene checks catch them.
- */
-export function autoCommitIsolatedWorktree(
-  wtPath: string,
-  mainRepoRoot: string,
-  message: string,
-): { committed: boolean; skippedReason?: string } {
-  if (path.resolve(wtPath) === path.resolve(mainRepoRoot)) {
-    return { committed: false, skippedReason: 'main_repo_root' };
-  }
-  const clean = isWorkingTreeClean(wtPath);
-  if (clean.clean) {
-    return { committed: false, skippedReason: 'already_clean' };
-  }
-  const unignoredArtifacts = findUnignoredBuildArtifactPaths(clean.dirtyFiles);
-  if (unignoredArtifacts.length > 0) {
-    return {
-      committed: false,
-      skippedReason: `unignored_artifacts:${unignoredArtifacts.join(',')}`,
-    };
-  }
-  const addRes = runGit(wtPath, ['add', '-A']);
-  if (!addRes.ok) {
-    return { committed: false, skippedReason: addRes.stderr || 'git_add_failed' };
-  }
-  // Ensure there is actually something staged after git add -A
-  const diffCached = runGit(wtPath, ['diff', '--cached', '--quiet']);
-  if (diffCached.ok) {
-    return { committed: false, skippedReason: 'nothing_staged' };
-  }
-  const commitRes = runGit(wtPath, ['commit', '-m', message]);
-  if (commitRes.ok) {
-    return { committed: true };
-  }
-  // Fallback identity in minimal CI/container environments without global git user.name/email
-  const fallbackRes = runGit(wtPath, [
-    '-c',
-    'user.name=Lattice Worker',
-    '-c',
-    'user.email=worker@lattice.local',
-    'commit',
-    '-m',
-    message,
-  ]);
-  return fallbackRes.ok
-    ? { committed: true }
-    : { committed: false, skippedReason: fallbackRes.stderr || 'git_commit_failed' };
+export function pendingWorkerEdits(root: string): string | null {
+  const { dirtyFiles } = isWorkingTreeClean(root);
+  if (!dirtyFiles.length) return null;
+  return `Worktree ${root} has uncommitted changes including '${dirtyFiles[0]}'. Commit or stash the edits before continuing.`;
 }

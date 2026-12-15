@@ -29,7 +29,7 @@ import {
 } from '../util/index.js';
 import { listCheckpoints } from '../workspace/checkpoint.js';
 import {
-  autoCommitIsolatedWorktree,
+  pendingWorkerEdits,
   cleanManagedWorktree,
   createManagedWorktree,
 } from '../workspace/worktree.js';
@@ -312,7 +312,7 @@ function buildRelayPrompt(
 
   if (mode === 'resolve_conflict' && opts.conflictContext) {
     parts.push(
-      `[Rebase Conflict Resolution]\nTarget branch: ${opts.conflictContext.targetBranch}\nConflicted files:\n${opts.conflictContext.conflictFiles.map((f) => `- ${f}`).join('\n')}\nResolve all Git conflict markers (<<<<<<<, =======, >>>>>>>) cleanly preserving both upstream target changes and this task's intent. Do NOT run git commit or git rebase --continue yourself; only leave resolved clean files on disk.`,
+      `[Rebase Conflict Resolution]\nTarget branch: ${opts.conflictContext.targetBranch}\nConflicted files:\n${opts.conflictContext.conflictFiles.map((f) => `- ${f}`).join('\n')}\nResolve all Git conflict markers (<<<<<<<, =======, >>>>>>>) cleanly preserving both upstream target changes and this task's intent. Do NOT run git commit or git rebase --continue yourself; stage only the resolved files and intended companion edits with git add.`,
     );
   } else if (mode === 'review' || mode === 'verify') {
     const brief = buildTaskExplainBrief(db, paths, config, taskId);
@@ -859,13 +859,8 @@ function scoreArenaCandidate(
   opts: { mutate?: boolean; testCommand?: string },
 ): ArenaCandidateScore {
   const wtPaths = resolveRepoPaths(wtPath);
-  if (wtPaths.isGitRepo) {
-    autoCommitIsolatedWorktree(
-      wtPath,
-      wtPaths.mainRepoRoot,
-      `feat(${task.id}): arena candidate ${safeName}`,
-    );
-  }
+  const pending = pendingWorkerEdits(wtPath);
+  if (pending) throw new Error(pending);
   const gateReport = runDeterministicGate(db, wtPaths, config, {
     taskId: task.id,
     baseRef,
@@ -1087,7 +1082,15 @@ export function pickArenaWinner(
     );
   }
 
-  const mergeRes = runGit(paths.worktreeRoot, ['merge', '--no-edit', chosen.branch]);
+  if (
+    !chosen.gatePassed ||
+    chosen.exitCode !== 0 ||
+    getHeadSha(chosen.worktreePath) !== chosen.gateReport.headSha
+  )
+    throw new Error(`Candidate ${winnerName} needs a passing gate on its current commit.`);
+  const pending = pendingWorkerEdits(chosen.worktreePath);
+  if (pending) throw new Error(pending);
+  const mergeRes = runGit(paths.worktreeRoot, ['merge', '--no-edit', chosen.gateReport.headSha]);
   if (!mergeRes.ok) {
     throw new Error(
       `Failed to merge winner branch ${chosen.branch}: ${mergeRes.stderr || mergeRes.stdout}`,
@@ -1096,7 +1099,7 @@ export function pickArenaWinner(
 
   let cleaned = 0;
   for (const c of report.candidates) {
-    const res = cleanManagedWorktree(db, paths, `${taskId}-arena-${c.name}`, true);
+    const res = cleanManagedWorktree(db, paths, `${taskId}-arena-${c.name}`);
     cleaned += res.removed.length;
   }
 

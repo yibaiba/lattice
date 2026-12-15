@@ -335,6 +335,7 @@ describe('P5: Hybrid Vector RRF Memory, Worktree Mutation Sandbox, Smart Merge Q
         resolverScript,
         `import fs from 'node:fs';
 fs.writeFileSync('src/math.mjs', 'export function add(a, b) {\\n  // upstream comment\\n  return Number(a) + Number(b);\\n}\\n', 'utf8');
+import {execFileSync} from 'node:child_process';execFileSync('git',['add','src/math.mjs']);
 `,
         'utf8',
       );
