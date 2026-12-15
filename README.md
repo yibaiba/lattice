@@ -69,15 +69,25 @@ PASS gate gate-fe73e714 (2558ms, 0 issue(s), 0 escape(s))
 
 ## Requirements & Installation
 
-Requires **Node.js ≥ 22.13**, **Git**, and **pnpm**.
+Requires **Node.js ≥ 22.13** and **Git** (`pnpm` is only required for source installs).
 
-### macOS / Linux / WSL2
+### npm (Recommended, zero runtime dependencies)
+
+```bash
+npm install -g lattice-ai
+# Or run directly without a global install:
+npx lattice-ai init --auto --dry-run
+```
+
+Registers `lattice`, `lt`, and `lattice-ai` globally.
+
+### macOS / Linux / WSL2 (Source Installer)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yibaiba/lattice/main/install.sh | bash
 ```
 
-### Windows (PowerShell)
+### Windows (PowerShell, Source Installer)
 
 ```powershell
 irm https://raw.githubusercontent.com/yibaiba/lattice/main/install.ps1 | iex
@@ -260,10 +270,10 @@ Enabling Lattice in an existing repository preserves all pre-existing agent and 
 ## Maintenance & Uninstall
 
 ```bash
-lt doctor --fix   # Check and repair config, event sync, orphaned worktrees, and AGENTS.md bloat
-lt self-update    # Update the global CLI installation (--check to inspect first)
-lt upgrade        # Refresh repository-managed hooks and skills
-lt uninstall      # Remove only Lattice-managed entries while preserving existing config
+lt doctor --fix            # Check and repair config, event sync, orphaned worktrees, and AGENTS.md bloat
+npm i -g lattice-ai@latest # Update npm global install (or `lt self-update` for script installs)
+lt upgrade                 # Refresh repository-managed hooks and skills
+lt uninstall               # Remove only Lattice-managed entries while preserving existing config
 ```
 
 ## Appendix

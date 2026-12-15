@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-npm/
 *.tsbuildinfo
 .DS_Store
 .env

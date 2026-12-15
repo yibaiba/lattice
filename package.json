@@ -19,6 +19,8 @@
     "format:check": "prettier --check .",
     "clean": "node scripts/clean.mjs",
     "link:global": "pnpm build && node scripts/link-global.mjs",
+    "npm:prepare": "pnpm build && node scripts/prepare-npm.mjs",
+    "npm:pack": "pnpm run npm:prepare && npm pack ./dist-npm",
     "ci:local": "pnpm format:check && pnpm lint && pnpm build && pnpm test"
   },
   "devDependencies": {

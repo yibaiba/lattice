@@ -155,7 +155,7 @@ export function runSelfUpdate(opts: SelfUpdateOptions = {}): SelfUpdateResult {
   const installDir = resolveLatticeInstallDir(opts.installDir, opts.argv1);
   if (!installDir) {
     throw new Error(
-      'Could not locate a git-managed Lattice installation. Pass --dir <path> or re-run install.sh / install.ps1.',
+      'Could not locate a git-managed Lattice installation. If installed via npm, update with: npm i -g lattice-ai@latest — otherwise pass --dir <path> or re-run install.sh / install.ps1.',
     );
   }
   if (!isLatticeRepoDir(installDir)) {

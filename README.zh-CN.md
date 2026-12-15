@@ -69,15 +69,25 @@ PASS gate gate-fe73e714 (2558ms, 0 issue(s), 0 escape(s))
 
 ## 环境要求与安装
 
-需要 **Node.js ≥ 22.13**、**Git** 与 **pnpm**。
+需要 **Node.js ≥ 22.13** 与 **Git**（源码安装另需 `pnpm`）。
 
-### macOS / Linux / WSL2
+### npm（推荐，零运行时依赖）
+
+```bash
+npm install -g lattice-ai
+# 或免安装直接体验：
+npx lattice-ai init --auto --dry-run
+```
+
+安装后全局可用 `lattice`、`lt` 与 `lattice-ai` 命令。
+
+### macOS / Linux / WSL2（源码安装脚本）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yibaiba/lattice/main/install.sh | bash
 ```
 
-### Windows (PowerShell)
+### Windows (PowerShell，源码安装脚本)
 
 ```powershell
 irm https://raw.githubusercontent.com/yibaiba/lattice/main/install.ps1 | iex
@@ -260,10 +270,10 @@ lt mode strict    # 启用完整门禁与变异检测
 ## 维护与卸载
 
 ```bash
-lt doctor --fix   # 检查并修复配置、事件同步、孤立 worktree 及 AGENTS.md 冗余规则
-lt self-update    # 更新全局 CLI（加 --check 仅检查版本）
-lt upgrade        # 更新当前仓库的托管 Hook 与技能文件
-lt uninstall      # 仅移除 Lattice 写入的配置片段，不改动仓库其他文件
+lt doctor --fix            # 检查并修复配置、事件同步、孤立 worktree 及 AGENTS.md 冗余规则
+npm i -g lattice-ai@latest # 通过 npm 更新全局 CLI（脚本安装请使用 lt self-update）
+lt upgrade                 # 更新当前仓库的托管 Hook 与技能文件
+lt uninstall               # 仅移除 Lattice 写入的配置片段，不改动仓库其他文件
 ```
 
 ## 附录
