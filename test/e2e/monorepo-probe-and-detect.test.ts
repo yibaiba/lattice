@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { detectInstalledClients, initProject } from '@lattice/adapters';
 import {
   computeBlastRadius,
+  LATTICE_VERSION,
   loadConfig,
   openStateDb,
   probeFileImports,
@@ -194,6 +195,6 @@ export const x = [ghost, missingAlias];
     const versionOut = execFileSync(process.execPath, [BIN_PATH, '--version'], {
       encoding: 'utf8',
     }).trim();
-    expect(versionOut).toBe('0.1.0');
+    expect(versionOut).toBe(LATTICE_VERSION);
   });
 });

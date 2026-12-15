@@ -144,10 +144,17 @@ export function detectRepoProfile(repoRoot: string): DetectedRepoProfile {
           requiredFor: ['L1', 'L2'],
         });
       } else {
-        if (scripts.typecheck) {
+        const typecheckScript = scripts.typecheck
+          ? 'typecheck'
+          : scripts['type-check']
+            ? 'type-check'
+            : scripts['check-types']
+              ? 'check-types'
+              : null;
+        if (typecheckScript) {
           suggestedCommands.push({
             name: 'typecheck',
-            cmd: run('typecheck'),
+            cmd: run(typecheckScript),
             timeoutSec: 120,
             requiredFor: ['L1', 'L2'],
           });
