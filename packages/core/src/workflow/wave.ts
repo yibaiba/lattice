@@ -14,7 +14,6 @@ import type {
 } from '../schema/index.js';
 import { getTaskById, listAllTasks } from '../store/index.js';
 import {
-  getCurrentBranch,
   getHeadSha,
   isWorkingTreeClean,
   nowIso,
@@ -22,7 +21,7 @@ import {
   type RepoPaths,
 } from '../util/index.js';
 import { autoCommitIsolatedWorktree, createManagedWorktree } from '../workspace/worktree.js';
-import { computeExecutionWaves, type ExecutionWavePlan } from './dag.js';
+import { computeExecutionWaves, type ExecutionWavePlan, type WavePlanOptions } from './dag.js';
 import {
   claimTask,
   completeStep,
@@ -32,7 +31,8 @@ import {
   submitTask,
   type StaleClaimInfo,
 } from './machine.js';
-import { runMergeQueue, type MergeQueueReport } from './merge-queue.js';
+import { controlPlanePathsForWorktree } from './worktree-paths.js';
+import { getMergeTargetBranch, runMergeQueue, type MergeQueueReport } from './merge-queue.js';
 import {
   resolveRelayDriver,
   runCrossModelRelayAsync,
@@ -154,20 +154,8 @@ export interface WaveRunSummary {
   reapedStaleClaims: StaleClaimInfo[];
   wavesExecuted: WaveExecutionStep[];
   remainingPending: number;
+  awaitingMerge?: string[];
   stoppedReason: string;
-}
-
-function controlPlanePathsForWorktree(mainPaths: RepoPaths, wtPaths: RepoPaths): RepoPaths {
-  return {
-    ...wtPaths,
-    latticeDir: mainPaths.latticeDir,
-    specsDir: mainPaths.specsDir,
-    changesDir: mainPaths.changesDir,
-    streamPath: mainPaths.streamPath,
-    stateDbPath: mainPaths.stateDbPath,
-    localDir: mainPaths.localDir,
-    localIdentityPath: mainPaths.localIdentityPath,
-  };
 }
 
 function saveWaveStatusSnapshot(db: DatabaseSync, snapshot: Record<string, unknown>): void {
@@ -195,7 +183,7 @@ export function getLatestWaveRun(db: DatabaseSync): Record<string, unknown> | nu
 
 export function planExecutionWaves(
   db: DatabaseSync,
-  opts: { includeDraft?: boolean; maxConcurrency?: number } = {},
+  opts: WavePlanOptions = {},
 ): ExecutionWavePlan {
   return computeExecutionWaves(listAllTasks(db), opts);
 }
@@ -268,11 +256,13 @@ export async function runExecutionWave(
     dryRun: opts.dryRun,
   });
 
+  const targetBranch = getMergeTargetBranch(paths);
   const wavesExecuted: WaveExecutionStep[] = [];
   let stoppedReason = 'all_done';
 
   for (let waveNum = 1; waveNum <= maxWaves; waveNum++) {
-    const wavePlan = computeExecutionWaves(listAllTasks(db), {
+    const wavePlan = planExecutionWaves(db, {
+      targetBranch,
       includeDraft: false,
       maxConcurrency: concurrency,
     });
@@ -343,8 +333,6 @@ export async function runExecutionWave(
     }> = [];
     const prepErrors: WaveTaskRunOutcome[] = [];
 
-    const mainCurrentBranch = paths.isGitRepo ? getCurrentBranch(paths.mainRepoRoot) : '';
-
     for (const entry of runnable) {
       const task = getTaskById(db, entry.id);
       if (!task) continue;
@@ -353,7 +341,7 @@ export async function runExecutionWave(
         let wtPath = task.worktreePath;
         const defaultFeatBranch = `feat/${task.id.replace(/[^a-zA-Z0-9._-]/g, '-')}`;
         let branch =
-          task.branch && task.branch !== mainCurrentBranch && task.branch !== 'HEAD'
+          task.branch && task.branch !== targetBranch && task.branch !== 'HEAD'
             ? task.branch
             : defaultFeatBranch;
         if (paths.isGitRepo) {
@@ -886,7 +874,6 @@ export async function runExecutionWave(
         )
         .map((o) => o.taskId);
       if (mergeIds.length > 0) {
-        const targetBranch = getCurrentBranch(paths.mainRepoRoot);
         mergeReport = runMergeQueue(db, paths, config, {
           taskIds: mergeIds,
           targetBranch,
@@ -914,7 +901,16 @@ export async function runExecutionWave(
     }
   }
 
-  const finalPlan = computeExecutionWaves(listAllTasks(db), { includeDraft: true });
+  const finalPlan = planExecutionWaves(db, { includeDraft: true, targetBranch });
+  if (wavesExecuted.some((w) => w.mergeReport?.failedCount)) {
+    stoppedReason = 'merge_failed';
+  } else if (
+    finalPlan.awaitingMerge?.length &&
+    !finalPlan.waves.some((w) => w.tasks.some((t) => t.runnableNow)) &&
+    (stoppedReason === 'all_done' || stoppedReason.startsWith('no_runnable_tasks'))
+  ) {
+    stoppedReason = 'awaiting_merge';
+  }
   if (stoppedReason === 'all_done' && finalPlan.totalPending > 0) {
     stoppedReason =
       wavesExecuted.length >= maxWaves ? 'max_waves_reached' : 'pending_tasks_remaining';
@@ -931,6 +927,7 @@ export async function runExecutionWave(
     reapedStaleClaims: reapRes.reaped,
     wavesExecuted,
     remainingPending: finalPlan.totalPending,
+    awaitingMerge: finalPlan.awaitingMerge,
     stoppedReason,
   };
 

@@ -25,6 +25,7 @@ import {
   ensureSynced,
   finishSessionHandoff,
   forkFromCheckpoint,
+  getMergeTargetBranch,
   getMemoryDetail,
   getMemoryTimeline,
   getReadyTasks,
@@ -218,7 +219,7 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
             case 'list':
               return okJson(listAllTasks(db));
             case 'ready':
-              return okJson(getReadyTasks(db));
+              return okJson(getReadyTasks(db, getMergeTargetBranch(paths)));
             case 'get': {
               const id = args.taskId ?? resolveActiveTask(db, paths, actor)?.id;
               if (!id) throw new Error('taskId is required when no active task exists');
@@ -284,6 +285,7 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
                 computeExecutionWaves(listAllTasks(db), {
                   includeDraft: true,
                   maxConcurrency: args.maxConcurrency,
+                  targetBranch: getMergeTargetBranch(paths),
                 }),
               );
             }
@@ -1001,12 +1003,12 @@ export function createLatticeMcpServer(cwd: string = process.cwd()): McpServer {
   );
 
   server.resource('lattice-ready', 'lattice://ready', async (uri) =>
-    withCtx(({ db }) => ({
+    withCtx(({ db, paths }) => ({
       contents: [
         {
           uri: uri.href,
           mimeType: 'application/json',
-          text: JSON.stringify(getReadyTasks(db), null, 2),
+          text: JSON.stringify(getReadyTasks(db, getMergeTargetBranch(paths)), null, 2),
         },
       ],
     })),

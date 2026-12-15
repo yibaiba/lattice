@@ -12,6 +12,7 @@ import {
   detectInstalledHeadlessClients,
   ensureSynced,
   forkFromCheckpoint,
+  getMergeTargetBranch,
   getAllRegisteredRepoStatuses,
   getGlobalRoutingPath,
   getHeadSha,
@@ -246,7 +247,10 @@ function buildSnapshotForRepo(
     const checkpoints = listCheckpoints(db, undefined, 25);
     const graduationCandidates = proposeRuleGraduations(db, config, { minHits: 3 });
     const vaccineCandidates = listVaccineCandidates(db, 10);
-    const wavePlan = computeExecutionWaves(tasks, { includeDraft: true });
+    const wavePlan = computeExecutionWaves(tasks, {
+      includeDraft: true,
+      targetBranch: getMergeTargetBranch(paths),
+    });
     const staleClaims = listStaleClaims(db);
     const activeWaveRun = getLatestWaveRun(db);
     const doctor = runRepoDoctor(db, paths);
@@ -391,7 +395,10 @@ export async function startWarRoomServer(opts: {
           if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
           const tasks = listAllTasks(db);
           sendJson(res, 200, {
-            wavePlan: computeExecutionWaves(tasks, { includeDraft: true }),
+            wavePlan: computeExecutionWaves(tasks, {
+              includeDraft: true,
+              targetBranch: getMergeTargetBranch(paths),
+            }),
             staleClaims: listStaleClaims(db),
             activeWaveRun: getLatestWaveRun(db),
           });

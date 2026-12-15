@@ -20,12 +20,12 @@ import {
 import { computeExecutionWaves } from './workflow/dag.js';
 import {
   getNextStep,
-  getReadyTasks,
+  filterReadyTasks,
   listStaleClaims,
   reapStaleClaims,
   resolveActiveTask,
 } from './workflow/machine.js';
-import { listMergeableTasks } from './workflow/merge-queue.js';
+import { getMergeTargetBranch, listMergeableTasks } from './workflow/merge-queue.js';
 import { listOrphanCheckpointRefs, pruneCheckpoints } from './workspace/checkpoint.js';
 import { listLeases } from './workspace/lock.js';
 import { cleanManagedWorktree, listManagedWorktrees } from './workspace/worktree.js';
@@ -113,7 +113,7 @@ export function getRepoStatus(db: DatabaseSync, paths: RepoPaths): RepoStatusSum
       t.status === 'verifying',
   ).length;
   const escalatedTasks = tasks.filter((t) => t.status === 'escalated').length;
-  const readyTasks = tasks.filter((t) => t.status === 'open' || t.status === 'ready').length;
+  const readyTasks = filterReadyTasks(tasks, getMergeTargetBranch(paths)).length;
   const activeLeases = listLeases(db).length;
   const managedWorktrees = listManagedWorktrees(db).length;
   const staleSpecs = checkStaleSpecs(db, paths).filter((s) => s.stale).length;
@@ -806,7 +806,7 @@ export function computeNextAction(
   }
 
   // 4. Finished branch tasks ready for serial merge queue or spec archiving
-  const currentBranch = paths.isGitRepo ? getCurrentBranch(paths.mainRepoRoot) : '';
+  const currentBranch = getMergeTargetBranch(paths) ?? '';
   const mergeable = paths.isGitRepo ? listMergeableTasks(db, currentBranch) : [];
   if (mergeable.length > 0) {
     return {
@@ -861,10 +861,13 @@ export function computeNextAction(
   }
 
   // 6. Ready tasks waiting to be claimed (or dispatched as a parallel wave)
-  const readyList = getReadyTasks(db);
+  const readyList = filterReadyTasks(allTasks, currentBranch);
   const ready = readyList[0];
   if (ready) {
-    const wavePlan = computeExecutionWaves(allTasks, { includeDraft: false });
+    const wavePlan = computeExecutionWaves(allTasks, {
+      includeDraft: false,
+      targetBranch: currentBranch,
+    });
     const runnableWave = wavePlan.waves[0]?.tasks.filter((t) => t.runnableNow) ?? [];
     if (runnableWave.length >= 2) {
       const waveLead = runnableWave[0]!;

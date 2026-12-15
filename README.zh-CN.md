@@ -98,30 +98,46 @@ lt blast packages/contracts/src/task.ts#CreateTask
 lt spec init auth --tracks "src/auth/**" --req "REQ-AUTH-01:校验签名令牌"
 
 # 3. 起草变更 Spec、跑反偷懒/防幻觉校验，原子锁定进 ready
-lt task create "新增令牌轮换" --rigor L2 --domain auth \
+lt task create "新增令牌轮换" --id AUTH-ROTATE --rigor L2 --domain auth \
   --goal "实现原子级 refresh token 轮换" \
+  --non-goal "不改动访问令牌有效期" \
+  --delta '### ADDED
+#### REQ-AUTH-02: 轮换刷新令牌
+轮换成功后，旧刷新令牌不能再次使用。' \
   --allow "src/auth/**" --strict \
   --step "实现 rotateToken" --step "补充单测" \
   --ac "AC-1:轮换测试通过::pnpm test" \
   --context-common "src/auth/token.ts#verifyToken"
-lt spec validate <taskId>
-lt spec ready <taskId>
+lt spec validate AUTH-ROTATE
+lt spec ready AUTH-ROTATE
 
 # 4. 认领实现（Hook 全程实时护航），跑 7 合 1 门禁 + 隔离微变异探针抓假测试
-lt task claim <taskId>
-lt task step <taskId> S1
-lt gate <taskId> --mutate
+lt task claim AUTH-ROTATE
+# 实现功能、补齐测试，每完成一步就记录一次。
+lt task step AUTH-ROTATE S1
+lt task step AUTH-ROTATE S2
+# 将实现和测试提交到 Git 后再跑完整门禁。
+lt gate AUTH-ROTATE --mutate
+lt submit AUTH-ROTATE
 
 # 5. 生成意图级 PR 审查简报、跨模型独立 Review、归档合并 Delta 到 Living Spec
-lt explain <taskId>
-lt relay <taskId> --to claude --mode review
-lt archive <taskId>
+lt explain AUTH-ROTATE
+lt relay AUTH-ROTATE --to claude --mode review
+# 每一轮通过后再继续，可用 lt next 查看当前进度。
+lt relay AUTH-ROTATE --to codex --mode verify
+lt archive AUTH-ROTATE
 
 # 6. 零参数一键调度并行 DAG 波次（自动按 L1/L2 分流模型并自动合并），或打开本地交互战情室（http://127.0.0.1:4173）
 lt wave --dry-run
 lt wave
 lt ui
 ```
+
+### 部分分支合并失败时怎么办
+
+如果其中一个分支发生冲突，`lt wave` 会返回退出码 1 并报告 `merge_failed`。依赖该分支的任务会等待，其他独立任务仍可继续。用 `lt wave plan` 查看哪些任务在等待，用 `lt merge-queue --dry-run` 预览合并队列。
+
+在任务工作树中解决冲突后，依次运行 `lt merge-queue` 和 `lt wave`。执行合并前，请确认主工作树已检出目标分支，队列不会自动切换分支。
 
 ---
 

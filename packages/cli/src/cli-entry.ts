@@ -21,7 +21,6 @@ import {
 import {
   acquireLease,
   applyRuleGraduations,
-  applyTaskPlan,
   archiveTask,
   buildHandoffPacket,
   buildPresetDriver,
@@ -53,6 +52,7 @@ import {
   getCurrentBranch,
   getGlobalRoutingPath,
   getLocalRoutingPath,
+  getMergeTargetBranch,
   getMemoryDetail,
   getMemoryTimeline,
   getModelTelemetryStats,
@@ -79,10 +79,7 @@ import {
   loadRoutingFile,
   markSpecVerified,
   openStateDb,
-  parseTaskPlanFile,
   pickArenaWinner,
-  planExecutionWaves,
-  previewTaskPlan,
   promoteChangeSpecToReady,
   promoteLessonToBrain,
   proposeRuleGraduations,
@@ -106,10 +103,8 @@ import {
   runCapturedCommand,
   runCrossModelRelay,
   runDeterministicGate,
-  runExecutionWave,
   runHookFast,
   runLlmAutoDream,
-  runMergeQueueAsync,
   runModelArenaAsync,
   runRepoDoctor,
   saveConfig,
@@ -127,7 +122,6 @@ import {
   transitionTask,
   validateChangeSpec,
   verifyTaskGrounding,
-  type ExecutionWavePlan,
   type HarnessMode,
   type HarnessProfile,
   type HookClient,
@@ -140,29 +134,12 @@ import {
 } from '@lattice/core';
 import { startLatticeMcpStdio } from '@lattice/mcp';
 import { startWarRoomServer } from '@lattice/ui';
+import { openCtx, printOut } from './cli-context.js';
+import { registerPlan } from './commands/plan.js';
+import { registerWave } from './commands/wave.js';
+import { registerMergeQueue } from './commands/merge-queue.js';
 import { renderShellCompletion, type CompletionShell } from './completion.js';
 import { runSelfUpdate, type SelfUpdateResult } from './self-update.js';
-
-function printOut(data: unknown, asJson: boolean, humanText?: string): void {
-  if (asJson) {
-    process.stdout.write(JSON.stringify(data, null, 2) + '\n');
-  } else if (humanText !== undefined) {
-    process.stdout.write(humanText + '\n');
-  } else {
-    process.stdout.write(JSON.stringify(data, null, 2) + '\n');
-  }
-}
-
-function openCtx(cwd?: string) {
-  const paths = resolveRepoPaths(cwd ?? process.cwd());
-  const config = loadConfig(paths);
-  const identity = loadLocalIdentity(paths);
-  const db = openStateDb(paths.stateDbPath);
-  if (config.syncMode === 'git') {
-    ensureSynced(db, paths.streamPath);
-  }
-  return { paths, config, identity, db };
-}
 
 function collectTargets(opts: Record<string, unknown>, repoRoot?: string): AdapterTarget[] {
   if (opts.all) return ['claude', 'gemini', 'codex', 'cursor', 'opencode', 'antigravity', 'pi'];
@@ -595,9 +572,9 @@ export async function runMainCli(argv: string[]): Promise<void> {
   });
 
   taskCmd.command('ready').action(() => {
-    const { db } = openCtx(globalCwd());
+    const { db, paths } = openCtx(globalCwd());
     try {
-      const ready = getReadyTasks(db);
+      const ready = getReadyTasks(db, getMergeTargetBranch(paths));
       printOut(
         ready,
         globalJson(),
@@ -772,242 +749,10 @@ export async function runMainCli(argv: string[]): Promise<void> {
       }
     });
 
-  // --- plan / wave / merge-queue (DAG Orchestration) ---
-  const planCmd = program
-    .command('plan')
-    .description('Validate and apply declarative YAML/JSON multi-task DAG plans');
-
-  const formatWavePlanHuman = (wp: ExecutionWavePlan): string => {
-    if (!wp.valid) {
-      return `Invalid DAG — cycles detected:\n${wp.cycles.map((c) => `  - ${c.join(' -> ')}`).join('\n')}`;
-    }
-    if (wp.waves.length === 0) return 'No pending tasks in DAG.';
-    const lines: string[] = [];
-    for (const w of wp.waves) {
-      lines.push(
-        `Wave ${w.waveIndex} (${w.tasks.length} parallel task(s)${w.conflictDeferrals > 0 ? `, ${w.conflictDeferrals} deferred by file overlap` : ''}):`,
-      );
-      for (const t of w.tasks) {
-        const deps = t.dependsOn.length > 0 ? ` deps=[${t.dependsOn.join(',')}]` : '';
-        const deferred =
-          t.deferredByConflictWith.length > 0
-            ? ` ⚠️ deferred-conflict=[${t.deferredByConflictWith.join(',')}]`
-            : '';
-        lines.push(
-          `  ${t.runnableNow ? '▶' : '·'} ${t.id} [${t.rigor}/${t.status}] ${t.title}${deps}${deferred}`,
-        );
-      }
-    }
-    if (wp.unscheduled.length > 0) {
-      lines.push('Unscheduled:');
-      for (const u of wp.unscheduled) lines.push(`  ! ${u.id}: ${u.reason}`);
-    }
-    return lines.join('\n');
-  };
-
-  planCmd
-    .command('preview <file>')
-    .description('Validate a YAML/JSON plan (cycle check + wave preview) without writing anything')
-    .action((file: string) => {
-      const { config, db } = openCtx(globalCwd());
-      try {
-        const plan = parseTaskPlanFile(file);
-        const preview = previewTaskPlan(db, config, plan);
-        printOut(
-          preview,
-          globalJson(),
-          (preview.valid ? `Plan OK (${preview.taskCount} tasks)\n` : 'Plan INVALID:\n') +
-            (preview.errors.length > 0
-              ? preview.errors.map((e) => `  ERROR ${e}`).join('\n') + '\n'
-              : '') +
-            (preview.warnings.length > 0
-              ? preview.warnings.map((w) => `  WARN  ${w}`).join('\n') + '\n'
-              : '') +
-            formatWavePlanHuman(preview.wavePlan),
-        );
-        if (!preview.valid) process.exitCode = 1;
-      } finally {
-        db.close();
-      }
-    });
-
-  planCmd
-    .command('apply <file>')
-    .description('Atomically validate and create all tasks & specs in a YAML/JSON DAG plan')
-    .option('--dry-run', 'Preview without creating tasks', false)
-    .option('--actor <actor>', 'Creator actor')
-    .action((file: string, opts) => {
-      const { paths, config, identity, db } = openCtx(globalCwd());
-      try {
-        const plan = parseTaskPlanFile(file);
-        const res = applyTaskPlan(db, paths, config, plan, {
-          actor: (opts.actor as string | undefined) ?? identity.actor,
-          dryRun: Boolean(opts.dryRun),
-        });
-        printOut(
-          res,
-          globalJson(),
-          (res.dryRun
-            ? `[DRY RUN] Plan valid (${res.preview.taskCount} tasks)\n`
-            : `Created ${res.created.length} task(s): ${res.created.map((t) => t.id).join(', ')}\n`) +
-            formatWavePlanHuman(res.preview.wavePlan),
-        );
-      } finally {
-        db.close();
-      }
-    });
-
-  const attachWaveRunOptions = (cmd: Command): Command =>
-    cmd
-      .option(
-        '--target <client>',
-        'Default implementer CLI target override (auto-resolved from `lt route` if omitted)',
-      )
-      .option('--l1-target <client>', 'Implementer CLI target override for L1 tasks')
-      .option('--l2-target <client>', 'Implementer CLI target override for L2 tasks')
-      .option('--review-target <client>', 'Cross-model reviewer override for L2 tasks')
-      .option('--no-review', 'Disable automatic cross-model reviewer on L2 tasks')
-      .option('--concurrency <n>', 'Max concurrent worktrees per wave')
-      .option('--max-waves <n>', 'Max waves to advance automatically')
-      .option('--max-repair-rounds <n>', 'Max self-healing repair loops on gate/review failure')
-      .option('--mutate', 'Include isolated diff mutation probe in worker gate', false)
-      .option('--auto-merge', 'Drain passed tasks through serial merge-queue (default: on)')
-      .option('--no-merge', 'Leave passed task branches unmerged instead of running merge-queue')
-      .option('--timeout <sec>', 'Per-worker timeout seconds', '180')
-      .option('--cmd-override <cmd>', 'Custom shell command override for implementer worker')
-      .option('--review-cmd-override <cmd>', 'Custom shell command override for reviewer worker')
-      .option('--dry-run', 'Preview runnable wave without spawning workers', false);
-
-  const mergeWaveRunOpts = (
-    opts: Record<string, unknown>,
-    cmd?: Command,
-  ): Record<string, unknown> => {
-    const parent = cmd?.parent;
-    if (!parent || parent.name() !== 'wave') return opts;
-    const parentOpts = parent.opts() as Record<string, unknown>;
-    const merged: Record<string, unknown> = { ...opts };
-    for (const key of Object.keys(parentOpts)) {
-      if (cmd.getOptionValueSource(key) !== 'cli' && parent.getOptionValueSource(key) === 'cli') {
-        merged[key] = parentOpts[key];
-      }
-    }
-    return merged;
-  };
-
-  const executeWaveRun = async (rawOpts: Record<string, unknown>, cmd?: Command) => {
-    const opts = mergeWaveRunOpts(rawOpts, cmd);
-    const { paths, config, identity, db } = openCtx(globalCwd());
-    try {
-      const detected = detectInstalledClients({ repoRoot: paths.mainRepoRoot });
-      const explicitAutoMerge =
-        opts.merge === false ? false : opts.autoMerge === true ? true : undefined;
-      const route = resolveEffectiveRoute(paths, config, detected, {
-        target: opts.target as string | undefined,
-        l1Target: opts.l1Target as string | undefined,
-        l2Target: opts.l2Target as string | undefined,
-        reviewTarget: opts.reviewTarget as string | undefined,
-        concurrency: opts.concurrency ? Number.parseInt(opts.concurrency as string, 10) : undefined,
-        autoMerge: explicitAutoMerge,
-        maxRepairRounds: opts.maxRepairRounds
-          ? Number.parseInt(opts.maxRepairRounds as string, 10)
-          : undefined,
-        localIdentityMode: identity.mode,
-      });
-
-      const res = await runExecutionWave(db, paths, config, {
-        target: route.defaultWorker as RelayTarget,
-        l1Target: route.l1Worker as RelayTarget,
-        l2Target: route.l2Worker as RelayTarget,
-        reviewTarget:
-          opts.review === false ? undefined : (route.reviewer as RelayTarget | undefined),
-        workerProfiles: route.workerProfiles,
-        actor: identity.actor,
-        concurrency: route.concurrency,
-        maxWaves: opts.maxWaves ? Number.parseInt(opts.maxWaves as string, 10) : undefined,
-        maxRepairRounds: route.maxRepairRounds,
-        mutate: Boolean(opts.mutate),
-        autoMerge: route.autoMerge,
-        timeoutSec: Number.parseInt((opts.timeout as string | undefined) ?? '180', 10),
-        commandOverride: opts.cmdOverride as string | undefined,
-        reviewCommandOverride: opts.reviewCmdOverride as string | undefined,
-        dryRun: Boolean(opts.dryRun),
-      });
-      const routeSummary =
-        route.l1Worker !== route.l2Worker
-          ? `L1=${route.l1Worker}, L2=${route.l2Worker}${route.reviewer && opts.review !== false ? `, review=${route.reviewer}` : ''}`
-          : `worker=${route.defaultWorker}${route.reviewer && opts.review !== false ? `, review=${route.reviewer}` : ''}`;
-      const human = [
-        `Wave Run (${res.dryRun ? 'DRY RUN' : res.stoppedReason}) [${routeSummary}, merge=${route.autoMerge ? 'auto' : 'off'}] — ${res.wavesExecuted.length} wave(s), remaining=${res.remainingPending}`,
-        ...res.wavesExecuted.flatMap((w) => [
-          `  Wave ${w.waveNumber}: ${w.taskIds.join(', ')}`,
-          ...w.outcomes.map(
-            (o) =>
-              `    [${o.status}] ${o.taskId} -> ${o.finalTaskStatus}${o.target ? ` (${o.target}${o.profile ? `/${o.profile}` : ''})` : ''}${o.repairAttempts > 0 ? ` (repairs=${o.repairAttempts})` : ''}${o.costUsd > 0 ? ` ($${o.costUsd.toFixed(4)})` : ''} — ${o.detail}`,
-          ),
-          ...(w.mergeReport
-            ? [
-                `    MergeQueue: merged=${w.mergeReport.mergedCount}/${w.mergeReport.queued}, failed=${w.mergeReport.failedCount}`,
-              ]
-            : []),
-        ]),
-      ].join('\n');
-      printOut({ ...res, route }, globalJson(), human);
-      const anyFailed = res.wavesExecuted.some((w) =>
-        w.outcomes.some(
-          (o) =>
-            o.status === 'error' ||
-            o.status === 'relay_failed' ||
-            o.status === 'gate_failed' ||
-            o.status === 'review_rejected',
-        ),
-      );
-      if (
-        !res.dryRun &&
-        (res.stoppedReason === 'no_progress_in_wave' ||
-          res.stoppedReason.startsWith('dag_cycle:') ||
-          anyFailed)
-      ) {
-        process.exitCode = 1;
-      }
-    } finally {
-      db.close();
-    }
-  };
-
-  const waveCmd = attachWaveRunOptions(
-    program
-      .command('wave')
-      .description(
-        'Zero-flag parallel DAG wave runner (uses `lt route` defaults + auto-merge; subcommands: plan, run)',
-      ),
-  ).action(executeWaveRun);
-
-  waveCmd
-    .command('plan')
-    .description('Preview conflict-free parallel execution waves for all pending tasks')
-    .option('--concurrency <n>', 'Max parallel tasks per wave')
-    .option('--exclude-draft', 'Exclude draft L2 tasks from wave planning', false)
-    .action((opts) => {
-      const { db } = openCtx(globalCwd());
-      try {
-        const wp = planExecutionWaves(db, {
-          includeDraft: !opts.excludeDraft,
-          maxConcurrency: opts.concurrency
-            ? Number.parseInt(opts.concurrency as string, 10)
-            : undefined,
-        });
-        printOut(wp, globalJson(), formatWavePlanHuman(wp));
-        if (!wp.valid) process.exitCode = 1;
-      } finally {
-        db.close();
-      }
-    });
-
-  attachWaveRunOptions(
-    waveCmd
-      .command('run')
-      .description('Dispatch conflict-free ready tasks concurrently across isolated worktrees'),
-  ).action(executeWaveRun);
+  const globals = { globalCwd, globalJson };
+  registerPlan(program, globals);
+  registerWave(program, globals);
+  registerMergeQueue(program, globals);
 
   program
     .command('mode [level]')
@@ -1434,52 +1179,6 @@ export async function runMainCli(argv: string[]): Promise<void> {
           maxBytes: opts?.maxBytes ? Number.parseInt(opts.maxBytes, 10) : 4800,
         });
         printOut(packet, globalJson(), packet.compactText);
-      } finally {
-        db.close();
-      }
-    });
-
-  program
-    .command('merge-queue')
-    .description('Serial anti-regression merge queue: rebase -> re-gate -> merge -> cleanup')
-    .option('--task <id...>', 'Explicit task IDs to merge (defaults to all mergeable branch tasks)')
-    .option('--target-branch <branch>', 'Target branch override (defaults to current main branch)')
-    .option('--no-ff', 'Use --no-ff merge commit instead of fast-forward')
-    .option('--skip-gate', 'Skip post-rebase integration gate (not recommended)', false)
-    .option('--no-cleanup', 'Keep worktree and branch after merge')
-    .option(
-      '--resolve-with <client>',
-      'Optional AI client to resolve rebase conflicts inside isolated worktree before re-gating',
-    )
-    .option('--resolve-cmd <cmd>', 'Custom shell command override for conflict resolver')
-    .option('--dry-run', 'Preview merge queue order without modifying git', false)
-    .action(async (opts) => {
-      const { paths, config, identity, db } = openCtx(globalCwd());
-      try {
-        const rep = await runMergeQueueAsync(db, paths, config, {
-          taskIds: opts.task as string[] | undefined,
-          targetBranch: opts.targetBranch as string | undefined,
-          actor: identity.actor,
-          noFastForward: opts.ff === false,
-          skipGate: Boolean(opts.skipGate),
-          cleanup: opts.cleanup !== false,
-          resolveWith: opts.resolveWith as RelayTarget | undefined,
-          resolveCommandOverride: opts.resolveCmd as string | undefined,
-          dryRun: Boolean(opts.dryRun),
-        });
-        printOut(
-          rep,
-          globalJson(),
-          rep.queued === 0
-            ? `Merge queue empty for target '${rep.targetBranch}'.`
-            : `Merge Queue -> '${rep.targetBranch}' (merged=${rep.mergedCount}/${rep.queued}, failed=${rep.failedCount}):\n` +
-                rep.items
-                  .map(
-                    (i) => `  [${i.status.toUpperCase()}] ${i.taskId} (${i.branch}): ${i.detail}`,
-                  )
-                  .join('\n'),
-        );
-        if (rep.failedCount > 0) process.exitCode = 1;
       } finally {
         db.close();
       }

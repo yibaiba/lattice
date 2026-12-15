@@ -113,30 +113,46 @@ lt blast packages/contracts/src/task.ts#CreateTask
 lt spec init auth --tracks "src/auth/**" --req "REQ-AUTH-01:Verify signed JWT tokens"
 
 # 3. Draft a grounded L2 change spec, validate against laziness/hallucination, and lock it
-lt task create "Add token rotation" --rigor L2 --domain auth \
-  --goal "Rotate expired refresh tokens atomically" \
+lt task create "Add token rotation" --id AUTH-ROTATE --rigor L2 --domain auth \
+  --goal "Rotate refresh tokens atomically" \
+  --non-goal "Keep access token lifetimes unchanged" \
+  --delta '### ADDED
+#### REQ-AUTH-02: Rotate refresh tokens
+After rotation succeeds, reusing the previous refresh token must fail.' \
   --allow "src/auth/**" --strict \
   --step "Add rotateToken helper" --step "Add unit tests" \
   --ac "AC-1:Rotation tests pass::pnpm test" \
   --context-common "src/auth/token.ts#verifyToken"
-lt spec validate <taskId>
-lt spec ready <taskId>
+lt spec validate AUTH-ROTATE
+lt spec ready AUTH-ROTATE
 
 # 4. Implement cleanly (hooks guard every edit), run gate + isolated diff mutation probe
-lt task claim <taskId>
-lt task step <taskId> S1
-lt gate <taskId> --mutate
+lt task claim AUTH-ROTATE
+# Implement the helper and tests, then record each completed step.
+lt task step AUTH-ROTATE S1
+lt task step AUTH-ROTATE S2
+# Commit the implementation and tests before the full gate.
+lt gate AUTH-ROTATE --mutate
+lt submit AUTH-ROTATE
 
 # 5. Generate intent-level PR brief, audit (or cross-model relay), and fold Delta into Living Spec
-lt explain <taskId>
-lt relay <taskId> --to claude --mode review
-lt archive <taskId>
+lt explain AUTH-ROTATE
+lt relay AUTH-ROTATE --to claude --mode review
+# Continue only after approval at each stage. Use lt next to check progress.
+lt relay AUTH-ROTATE --to codex --mode verify
+lt archive AUTH-ROTATE
 
 # 6. Dispatch multi-task DAG waves with zero flags (auto-splits L1/L2 models + auto-merge) or open the War Room UI
 lt wave --dry-run
 lt wave
 lt ui
 ```
+
+### When a wave only partially merges
+
+If one branch conflicts, `lt wave` exits with code 1 and reports `merge_failed`. Workers that depend on the failed branch wait. Independent tasks can still run. Use `lt wave plan` to see which tasks are waiting and `lt merge-queue --dry-run` to inspect the queue.
+
+Resolve the conflict in the task worktree, then run `lt merge-queue` and `lt wave`. The target branch must be checked out in the main worktree. The queue never switches it for you.
 
 ---
 

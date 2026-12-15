@@ -34,6 +34,7 @@ import {
   shortId,
   type RepoPaths,
 } from '../util/index.js';
+import { isAwaitingMerge } from './merge-plan.js';
 import { validateTaskDag } from './dag.js';
 
 const COMPLETED_STATUSES = new Set<TaskStatus>(['done', 'merged', 'archived']);
@@ -162,14 +163,19 @@ export function createTask(
   return task;
 }
 
-export function getReadyTasks(db: DatabaseSync): TaskRecord[] {
-  const all = listAllTasks(db);
+export function getReadyTasks(db: DatabaseSync, targetBranch?: string): TaskRecord[] {
+  return filterReadyTasks(listAllTasks(db), targetBranch);
+}
+
+export function filterReadyTasks(all: TaskRecord[], targetBranch?: string): TaskRecord[] {
   const byId = new Map(all.map((t) => [t.id, t]));
   return all.filter((t) => {
     if (t.status !== 'open' && t.status !== 'ready') return false;
     return t.dependsOn.every((depId) => {
       const dep = byId.get(depId);
-      return dep ? COMPLETED_STATUSES.has(dep.status) : false;
+      return dep
+        ? COMPLETED_STATUSES.has(dep.status) && !isAwaitingMerge(dep, targetBranch)
+        : false;
     });
   });
 }

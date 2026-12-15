@@ -1,5 +1,6 @@
 import type { TaskRecord, TaskStatus } from '../schema/index.js';
 import { globsMightOverlap } from '../util/index.js';
+import { isAwaitingMerge } from './merge-plan.js';
 
 const COMPLETED_STATUSES = new Set<TaskStatus>(['done', 'merged', 'archived']);
 const EXCLUDED_FROM_QUEUE_STATUSES = new Set<TaskStatus>([
@@ -14,6 +15,7 @@ export interface DagNodeLike {
   title: string;
   rigor?: string;
   status?: TaskStatus;
+  branch?: string | null;
   dependsOn: string[];
   allowGlobs: string[];
 }
@@ -113,6 +115,14 @@ export interface ExecutionWavePlan {
   waves: ExecutionWave[];
   unscheduled: Array<{ id: string; reason: string }>;
   totalPending: number;
+  awaitingMerge?: string[];
+}
+
+export interface WavePlanOptions {
+  includeDraft?: boolean;
+  maxConcurrency?: number;
+  /** Workers start from this branch, so completed work on other branches is not available yet. */
+  targetBranch?: string;
 }
 
 function tasksHaveFileConflict(a: DagNodeLike, b: DagNodeLike): boolean {
@@ -130,7 +140,7 @@ function tasksHaveFileConflict(a: DagNodeLike, b: DagNodeLike): boolean {
  */
 export function computeExecutionWaves(
   allTasks: Array<TaskRecord | DagNodeLike>,
-  opts: { includeDraft?: boolean; maxConcurrency?: number } = {},
+  opts: WavePlanOptions = {},
 ): ExecutionWavePlan {
   const includeDraft = opts.includeDraft ?? true;
   const maxConcurrency = opts.maxConcurrency ?? Number.POSITIVE_INFINITY;
@@ -159,15 +169,20 @@ export function computeExecutionWaves(
     };
   }
 
+  const awaitingMerge = new Set(
+    allTasks.filter((t) => isAwaitingMerge(t, opts.targetBranch)).map((t) => t.id),
+  );
   const completed = new Set<string>(
-    normalized.filter((t) => COMPLETED_STATUSES.has(t.status)).map((t) => t.id),
+    normalized
+      .filter((t) => COMPLETED_STATUSES.has(t.status) && !awaitingMerge.has(t.id))
+      .map((t) => t.id),
   );
   const cancelledIds = new Set<string>(
     normalized.filter((t) => t.status === 'cancelled').map((t) => t.id),
   );
 
   const pending = normalized.filter((t) => {
-    if (EXCLUDED_FROM_QUEUE_STATUSES.has(t.status)) return false;
+    if (EXCLUDED_FROM_QUEUE_STATUSES.has(t.status) || awaitingMerge.has(t.id)) return false;
     if (!includeDraft && t.status === 'draft') return false;
     return true;
   });
@@ -218,6 +233,14 @@ export function computeExecutionWaves(
     if (frontier.length === 0) {
       for (const stuck of remaining.values()) {
         const blocking = stuck.dependsOn.filter((d) => !scheduled.has(d));
+        const waiting = blocking.filter((id) => awaitingMerge.has(id));
+        if (waiting.length) {
+          unscheduled.push({
+            id: stuck.id,
+            reason: `Waiting for ${waiting.join(', ')} to merge into '${opts.targetBranch}'.`,
+          });
+          continue;
+        }
         const cancelledBlockers = blocking.filter((d) => cancelledIds.has(d));
         unscheduled.push({
           id: stuck.id,
@@ -292,5 +315,6 @@ export function computeExecutionWaves(
     waves,
     unscheduled,
     totalPending: pending.length,
+    ...(awaitingMerge.size ? { awaitingMerge: [...awaitingMerge] } : {}),
   };
 }
