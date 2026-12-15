@@ -115,7 +115,14 @@ lt init --auto --dry-run
 lt init --auto --git-hooks
 ```
 
-完成初始化后，客户端中的 Hook 会在日常对话写代码时自动生效。常用手动命令如下：
+完成初始化后，**日常使用无需记忆 CLI 命令**。后台 Hook 会在改代码时自动生效，同时安装好的 `AGENTS.md` 与 3 个按需技能（`lattice-spec`、`lattice-dev`、`lattice-audit`）会让 AI 客户端（Antigravity、Codex、Claude Code、Cursor、Pi 等）在对话中自动调用对应流程，例如直接对 AI 说：
+
+- **规划与查影响面**：“用 lattice 规划一下这个需求，先查影响面再建任务”
+- **拆任务并行执行**：“用 lattice 把前后端这两个模块拆成并行任务做完并合并”
+- **验收与出 PR 描述**：“用 lattice 跑完整门禁和变异测试，生成 PR 说明”
+- **沉淀历史教训**：“把这个坑记进 lattice 跨仓记忆里”
+
+文档后文列出的 `lt ...` 命令主要供 AI 自动调用，也支持人工按需手动执行（平时手动最常敲的通常是 `lt ui` 打开控制台或 `lt next` 查看下一步）：
 
 ```bash
 lt next               # 查看当前推荐执行的下一步操作

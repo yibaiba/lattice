@@ -115,7 +115,14 @@ lt init --auto --dry-run
 lt init --auto --git-hooks
 ```
 
-Once initialized, client hooks run automatically during normal coding sessions. Core manual commands:
+Once initialized, **you do not need to memorize CLI commands for daily work**. Client hooks run automatically in the background, and the installed `AGENTS.md` snippet plus 3 on-demand skills (`lattice-spec`, `lattice-dev`, `lattice-audit`) let Antigravity, Codex, Claude Code, Cursor, Pi, and other clients invoke Lattice workflows directly from natural-language prompts:
+
+- **Plan & trace impact**: `"Use Lattice to check blast radius and draft a scoped task for this change"`
+- **Run parallel tasks**: `"Use Lattice to split the frontend and backend work into parallel tasks and merge when done"`
+- **Verify & draft PR**: `"Run Lattice gate with mutation testing and generate a PR summary"`
+- **Save a lesson**: `"Record this pitfall as a global Lattice lesson for future repos"`
+
+The `lt ...` commands documented below are primarily invoked by agents and can also be run directly when needed (manually, most developers only run `lt ui` or `lt next`):
 
 ```bash
 lt next               # Show the single highest-priority next action
