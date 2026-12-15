@@ -16,7 +16,7 @@ Written in pure TypeScript on Node.js's built-in `node:sqlite`, Lattice runs wit
 | **`~180 tokens`** (zero-MCP) | **`1.78 ms`** (P50) | **`7` clients / `11` languages** | **`100 / 100`** claim rounds passed |
 
 ![Lattice War Room local dashboard](./docs/assets/war-room.png)
-_Local War Room (`lt ui`): multi-repo overview, wave DAG queue, adaptive mode & model routing, inline diff review, and intent brief (zero external dependencies, loopback-only)._
+_Local War Room (`lt ui`): multi-repo overview, wave DAG queue, adaptive mode & model routing, inline diff review, and intent brief (built-in EN/ZH toggle, zero external dependencies, loopback-only)._
 
 ---
 

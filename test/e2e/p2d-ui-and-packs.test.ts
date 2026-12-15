@@ -220,6 +220,11 @@ rules:
       const html = await htmlRes.text();
       expect(html).toContain('<meta name="color-scheme" content="light dark" />');
       expect(html).toContain('<dialog id="reject-dialog"');
+      expect(html).toContain('id="lang-switch"');
+      expect(html).toContain('data-lang="zh"');
+      expect(html).toContain('Lattice 控制台');
+      expect(html).toContain('任务与 DAG');
+      expect(html).toContain('运行波次');
 
       // 2. GetSnapshot aggregates repo, tasks, graduation queue, and doctor checks
       const snapRes = await fetch(handle.url + '/api/GetSnapshot');

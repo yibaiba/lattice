@@ -102,9 +102,37 @@ export function renderWarRoomHtml(): string {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
       font-weight: 700;
       font-size: 15px;
       letter-spacing: -0.01em;
+    }
+    .brand-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .lang-group {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .lang-btn {
+      padding: 2px 6px;
+      border: 0;
+      border-right: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      font: inherit;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .lang-btn:last-child { border-right: 0; }
+    .lang-btn[aria-pressed="true"] {
+      background: var(--accent);
+      color: #fff;
     }
     .live-dot {
       display: inline-block;
@@ -412,12 +440,18 @@ export function renderWarRoomHtml(): string {
   <div class="shell">
     <aside>
       <div class="brand">
-        <span>Lattice War Room</span>
-        <span class="live-dot" id="sse-dot" title="Live SSE connected"></span>
+        <span data-i18n="brandTitle">Lattice War Room</span>
+        <div class="brand-right">
+          <div class="lang-group" role="group" aria-label="Language" id="lang-switch">
+            <button type="button" class="lang-btn" data-lang="zh" aria-pressed="false">中文</button>
+            <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
+          </div>
+          <span class="live-dot" id="sse-dot" title="Live SSE connected"></span>
+        </div>
       </div>
-      <div class="muted" style="font-size:12px;">Registered Repositories</div>
+      <div class="muted" style="font-size:12px;" data-i18n="registeredRepos">Registered Repositories</div>
       <div class="repo-list" id="repo-list"></div>
-      <button type="button" class="btn" id="refresh-btn">Refresh Now</button>
+      <button type="button" class="btn" id="refresh-btn" data-i18n="refreshNow">Refresh Now</button>
     </aside>
 
     <main>
@@ -428,49 +462,49 @@ export function renderWarRoomHtml(): string {
       <section class="kpis" id="kpis"></section>
 
       <nav class="tabs" role="tablist" aria-label="War Room views">
-        <button type="button" class="tab-btn" data-tab="tasks" aria-selected="true">Tasks &amp; DAG <span class="kbd">1</span></button>
-        <button type="button" class="tab-btn" data-tab="specs" aria-selected="false">Specs &amp; Worktrees <span class="kbd">2</span></button>
-        <button type="button" class="tab-btn" data-tab="memory" aria-selected="false">Memory &amp; Radar <span class="kbd">3</span></button>
+        <button type="button" class="tab-btn" data-tab="tasks" aria-selected="true"><span data-i18n="tabTasks">Tasks &amp; DAG</span> <span class="kbd">1</span></button>
+        <button type="button" class="tab-btn" data-tab="specs" aria-selected="false"><span data-i18n="tabSpecs">Specs &amp; Worktrees</span> <span class="kbd">2</span></button>
+        <button type="button" class="tab-btn" data-tab="memory" aria-selected="false"><span data-i18n="tabMemory">Memory &amp; Radar</span> <span class="kbd">3</span></button>
       </nav>
 
       <section id="panel-tasks" class="grid-2">
         <div class="card">
-          <h2>Task DAG &amp; Queue</h2>
+          <h2 data-i18n="headingTaskDag">Task DAG &amp; Queue</h2>
           <div id="dag-box" class="dag-wrap"></div>
           <div id="task-list"></div>
         </div>
         <div class="card">
-          <h2>Intent Review &amp; Flight Replay</h2>
-          <div id="task-detail"><p class="muted">Select a task to inspect Explain Brief, Flight Replay, or record an Approve/Reject verdict.</p></div>
+          <h2 data-i18n="headingIntentReview">Intent Review &amp; Flight Replay</h2>
+          <div id="task-detail"><p class="muted" data-i18n="selectTaskPrompt">Select a task to inspect Explain Brief, Flight Replay, or record an Approve/Reject verdict.</p></div>
         </div>
       </section>
 
       <section id="panel-specs" class="grid-2 hidden">
         <div class="card">
-          <h2>Living &amp; Change Specs</h2>
+          <h2 data-i18n="headingSpecs">Living &amp; Change Specs</h2>
           <div id="specs-box"></div>
         </div>
         <div class="card">
-          <h2>Worktrees, Locks &amp; Checkpoints</h2>
+          <h2 data-i18n="headingWorktrees">Worktrees, Locks &amp; Checkpoints</h2>
           <div id="ws-box"></div>
         </div>
       </section>
 
       <section id="panel-memory" class="grid-2 hidden">
         <div class="card">
-          <h2>FTS5 Memory &amp; Spec Search <span class="kbd">/</span></h2>
+          <h2><span data-i18n="headingMemSearch">FTS5 Memory &amp; Spec Search</span> <span class="kbd">/</span></h2>
           <form class="search-row" id="mem-search-form">
             <input id="mem-search-input" class="search-input" type="search" placeholder="Search sessions, vaccines, facts, living specs..." aria-label="Search memory" />
-            <button type="submit" class="btn">Search</button>
+            <button type="submit" class="btn" data-i18n="searchBtn">Search</button>
           </form>
           <div id="mem-search-results"></div>
-          <h2 style="margin-top:14px;">Model Telemetry Radar</h2>
+          <h2 style="margin-top:14px;" data-i18n="headingTelemetry">Model Telemetry Radar</h2>
           <div id="telemetry-box"></div>
-          <h2 style="margin-top:16px;">Vaccine Graduation Queue</h2>
+          <h2 style="margin-top:16px;" data-i18n="headingGraduation">Vaccine Graduation Queue</h2>
           <div id="grad-box"></div>
         </div>
         <div class="card">
-          <h2>Pinned Bi-Temporal Facts &amp; Doctor</h2>
+          <h2 data-i18n="headingFactsDoctor">Pinned Bi-Temporal Facts &amp; Doctor</h2>
           <div id="facts-box"></div>
         </div>
       </section>
@@ -478,59 +512,515 @@ export function renderWarRoomHtml(): string {
   </div>
 
   <dialog id="route-dialog" aria-labelledby="route-title">
-    <h1 id="route-title">Configure Execution Route</h1>
+    <h1 id="route-title" data-i18n="routeDialogTitle">Configure Execution Route</h1>
     <form method="dialog" id="route-form">
       <datalist id="worker-options"></datalist>
-      <label for="route-l1">L1 / Default Worker</label>
+      <label for="route-l1" data-i18n="routeL1Label">L1 / Default Worker</label>
       <input id="route-l1" name="l1Worker" type="text" list="worker-options" required autofocus autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="e.g. pi, local-qwen, claude" />
-      <label for="route-l2">L2 Core Worker</label>
+      <label for="route-l2" data-i18n="routeL2Label">L2 Core Worker</label>
       <input id="route-l2" name="l2Worker" type="text" list="worker-options" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="e.g. codex, claude" />
-      <label for="route-reviewer">L2 Cross-Model Reviewer (leave blank or 'none' to disable)</label>
+      <label for="route-reviewer" data-i18n="routeRevLabel">L2 Cross-Model Reviewer (leave blank or 'none' to disable)</label>
       <input id="route-reviewer" name="reviewer" type="text" list="worker-options" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="e.g. claude, codex, or none" />
-      <label for="route-concurrency">Max Concurrent Worktrees</label>
+      <label for="route-concurrency" data-i18n="routeConcurrencyLabel">Max Concurrent Worktrees</label>
       <input id="route-concurrency" name="concurrency" type="text" inputmode="numeric" pattern="[1-9][0-9]*" value="3" />
       <div class="check-row">
         <input id="route-automerge" name="autoMerge" type="checkbox" checked />
-        <label for="route-automerge">Auto-merge passed branches through serial merge-queue</label>
+        <label for="route-automerge" data-i18n="routeAutoMergeLabel">Auto-merge passed branches through serial merge-queue</label>
       </div>
-      <label for="route-scope">Save Scope</label>
+      <label for="route-scope" data-i18n="routeScopeLabel">Save Scope</label>
       <select id="route-scope" name="scope">
-        <option value="global">Global (~/.lattice/routing.yaml — all repos)</option>
-        <option value="local">Repo-local (.lattice/.local/routing.yaml)</option>
+        <option value="global" data-i18n="routeScopeGlobal">Global (~/.lattice/routing.yaml — all repos)</option>
+        <option value="local" data-i18n="routeScopeLocal">Repo-local (.lattice/.local/routing.yaml)</option>
       </select>
       <div class="dialog-actions">
-        <button type="submit" value="cancel" formnovalidate class="btn">Cancel</button>
-        <button type="submit" value="confirm" class="btn btn-primary">Save Route</button>
+        <button type="submit" value="cancel" formnovalidate class="btn" data-i18n="cancelBtn">Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-primary" data-i18n="saveRouteBtn">Save Route</button>
       </div>
     </form>
   </dialog>
 
   <dialog id="reject-dialog" aria-labelledby="reject-title">
-    <h1 id="reject-title">Record Rejection Verdict</h1>
+    <h1 id="reject-title" data-i18n="rejectDialogTitle">Record Rejection Verdict</h1>
     <form method="dialog" id="reject-form">
-      <label for="reject-kind">Verdict Kind</label>
+      <label for="reject-kind" data-i18n="rejectKindLabel">Verdict Kind</label>
       <select id="reject-kind">
-        <option value="review">review</option>
-        <option value="verify">verify</option>
+        <option value="review" data-i18n="rejectKindReview">review</option>
+        <option value="verify" data-i18n="rejectKindVerify">verify</option>
       </select>
-      <label for="reject-sev">Severity</label>
+      <label for="reject-sev" data-i18n="rejectSevLabel">Severity</label>
       <select id="reject-sev">
-        <option value="major">major</option>
-        <option value="blocker">blocker</option>
-        <option value="minor">minor</option>
-        <option value="nit">nit</option>
+        <option value="major" data-i18n="sevMajor">major</option>
+        <option value="blocker" data-i18n="sevBlocker">blocker</option>
+        <option value="minor" data-i18n="sevMinor">minor</option>
+        <option value="nit" data-i18n="sevNit">nit</option>
       </select>
-      <label for="reject-msg">Finding Reason</label>
+      <label for="reject-msg" data-i18n="rejectMsgLabel">Finding Reason</label>
       <textarea id="reject-msg" rows="3" required placeholder="Describe concrete defect or missing AC..."></textarea>
       <div class="dialog-actions">
-        <button type="submit" value="cancel" formnovalidate class="btn" autofocus>Cancel</button>
-        <button type="submit" value="confirm" class="btn btn-danger">Submit Reject</button>
+        <button type="submit" value="cancel" formnovalidate class="btn" autofocus data-i18n="cancelBtn">Cancel</button>
+        <button type="submit" value="confirm" class="btn btn-danger" data-i18n="submitRejectBtn">Submit Reject</button>
       </div>
     </form>
   </dialog>
 
   <script type="module">
-    const state = { repo: null, tab: 'tasks', selectedTaskId: null, snapshot: null, sse: null, workerSse: null, wavePoll: null, toastTimer: null, draftFindings: [] };
+    const I18N = {
+      en: {
+        pageTitle: 'Lattice War Room',
+        brandTitle: 'Lattice War Room',
+        sseConnected: 'Live SSE connected',
+        registeredRepos: 'Registered Repositories',
+        refreshNow: 'Refresh Now',
+        tabTasks: 'Tasks & DAG',
+        tabSpecs: 'Specs & Worktrees',
+        tabMemory: 'Memory & Radar',
+        headingTaskDag: 'Task DAG & Queue',
+        headingIntentReview: 'Intent Review & Flight Replay',
+        selectTaskPrompt: 'Select a task to inspect Explain Brief, Flight Replay, or record an Approve/Reject verdict.',
+        headingSpecs: 'Living & Change Specs',
+        headingWorktrees: 'Worktrees, Locks & Checkpoints',
+        headingMemSearch: 'FTS5 Memory & Spec Search',
+        searchPlaceholder: 'Search sessions, lessons, facts, living specs...',
+        searchBtn: 'Search',
+        headingTelemetry: 'Model Telemetry Radar',
+        headingGraduation: 'Rule Graduation Queue',
+        headingFactsDoctor: 'Pinned Facts & Doctor',
+        routeDialogTitle: 'Configure Execution Route',
+        routeL1Label: 'L1 / Default Worker',
+        routeL2Label: 'L2 Core Worker',
+        routeRevLabel: "L2 Cross-Model Reviewer (leave blank or 'none' to disable)",
+        routeConcurrencyLabel: 'Max Concurrent Worktrees',
+        routeAutoMergeLabel: 'Auto-merge passed branches through serial merge-queue',
+        routeScopeLabel: 'Save Scope',
+        routeScopeGlobal: 'Global (~/.lattice/routing.yaml — all repos)',
+        routeScopeLocal: 'Repo-local (.lattice/.local/routing.yaml)',
+        cancelBtn: 'Cancel',
+        saveRouteBtn: 'Save Route',
+        rejectDialogTitle: 'Record Rejection Verdict',
+        rejectKindLabel: 'Verdict Kind',
+        rejectKindReview: 'review',
+        rejectKindVerify: 'verify',
+        rejectSevLabel: 'Severity',
+        sevMajor: 'major',
+        sevBlocker: 'blocker',
+        sevMinor: 'minor',
+        sevNit: 'nit',
+        rejectMsgLabel: 'Finding Reason',
+        rejectMsgPlaceholder: 'Describe concrete defect or missing AC...',
+        submitRejectBtn: 'Submit Reject',
+        reqFailed: 'Request failed',
+        actionFailed: 'Action failed',
+        errorPrefix: 'Error: ',
+        dagAria: 'Task dependency wave graph',
+        dagWave: 'WAVE {n}',
+        dagDoneBase: 'DONE / BASE',
+        dagStage: 'STAGE {n}',
+        dagSplit: ' · split',
+        runPrefix: ' — run: ',
+        reapZombie: 'Reap {n} Zombie Claim(s)',
+        reapedClaims: 'Reaped {n} expired claim(s)',
+        inspectTask: 'Inspect {id}',
+        repoMeta: '{branch} · active:{active} esc:{esc} stale:{stale}',
+        kpiActive: 'Active',
+        kpiReady: 'Ready',
+        kpiEscalated: 'Escalated',
+        kpiGatePass: 'Gate Pass',
+        kpiHookAvg: 'Hook Avg',
+        kpiSavedLogs: 'Saved Logs',
+        noTasksYet: 'No tasks yet. Use lt task create or lattice-spec.',
+        stepsProgress: ' · steps {done}/{total}',
+        livingSpecsTitle: 'Living Specs ({n})',
+        activeChangesTitle: 'Active Change Specs ({n})',
+        noneText: 'None',
+        colDomain: 'Domain',
+        colStatus: 'Status',
+        colReqs: 'Reqs',
+        colCommits: 'Commits',
+        colTask: 'Task',
+        colSync: 'Sync',
+        colDelta: 'Delta',
+        staleBadge: 'STALE',
+        freshBadge: 'FRESH',
+        dirtyBadge: 'DIRTY',
+        syncedBadge: 'SYNCED',
+        wsSummary: 'Worktrees: {wt} · Leases: {leases} · Checkpoints: {ckpts}',
+        forkHereBtn: 'Time-Travel Fork Here',
+        forkedToast: 'Forked back to {target} (backup: {backup})',
+        noTelemetry: 'No hook telemetry recorded yet.',
+        colModel: 'Model',
+        colHooks: 'Hooks',
+        colBlocked: 'Blocked',
+        colHalluc: 'Halluc',
+        colLazy: 'Lazy',
+        colTasks: 'Tasks',
+        colTokens: 'Tokens',
+        colCost: 'Cost',
+        noGradReady: 'No recurring lessons ready for graduation (>= 3 hits).',
+        gradAllBtn: 'Graduate All to lattice.yaml Hard Rules',
+        graduatedToast: 'Graduated {n} rule(s) into lattice.yaml',
+        curedLoopsTitle: 'Cured Doom-Loop Candidates ({n})',
+        curedPill: '{n}x cured',
+        recurringError: 'recurring error',
+        noFacts: 'No pinned facts yet.',
+        colKey: 'Key',
+        colValue: 'Value',
+        colActor: 'Actor',
+        doctorTitle: 'Doctor Checks',
+        runDoctorBtn: 'Run Doctor --fix',
+        repairedToast: 'Repaired: {list}',
+        doctorHealthy: 'Doctor: everything healthy.',
+        inlineFindingsTitle: 'Inline Review Findings ({n})',
+        submitRejectFindings: 'Submit Reject ({n} findings)',
+        inlineRejectToast: 'Submitted inline diff rejection on {id}',
+        clearDraftsBtn: 'Clear Drafts',
+        taskMeta: 'Task {id} ({status})',
+        tokensCost: ' · Tokens: {tokens} · Cost: \${cost}',
+        approveReviewBtn: 'Approve Review',
+        approvedToast: 'Approved {id}',
+        rejectBtn: 'Reject...',
+        inspectDiffBtn: 'Inspect Diff & Comment',
+        noDiffFound: 'No code diff found against {base}.',
+        diffClickHint: 'Click any green (+) line to attach an inline review finding:',
+        diffLineTitle: 'Click to comment on {file}:{line}',
+        diffPrompt: 'Inline review finding for {file}:{line}:',
+        diffErrorPrefix: 'Diff error: ',
+        streamLogBtn: 'Stream Worker Log',
+        archiveSpecBtn: 'Archive & Merge Spec',
+        archivedToast: 'Archived {id}',
+        releaseClaimBtn: 'Release Claim',
+        releasedToast: 'Released claim on {id}',
+        cancelTaskBtn: 'Cancel Task',
+        cancelPrompt: 'Reason for cancelling {id} (optional):',
+        cancelledToast: 'Cancelled {id}',
+        copyPrBtn: 'Copy PR Summary',
+        noPrSummary: 'No PR summary available',
+        copiedPrToast: 'Copied PR Markdown for {id}',
+        copyPrPrompt: 'Copy PR Markdown:',
+        explainHeading: 'Intent Review Brief (lt explain)',
+        replayHeading: 'Flight Replay ({n} anomalies)',
+        modeLabel: 'Mode:',
+        modeAuto: 'Auto',
+        modeQuiet: 'Quiet',
+        modeStrict: 'Strict',
+        modeSetToast: 'Harness mode set to {mode} -> profile {profile}',
+        modeErrPrefix: 'Mode error: ',
+        profileLabel: 'profile: {profile}',
+        workerLabel: 'Worker:{worker}',
+        revLabel: ' · Rev:{rev}',
+        revOff: ' · Rev:off',
+        mergeAuto: ' · Merge:auto',
+        mergeManual: ' · Merge:manual',
+        routeBtn: 'Route…',
+        previewWaveBtn: 'Preview Wave',
+        previewingBtn: 'Previewing…',
+        runWaveBtn: 'Run Wave',
+        waveRunningBtn: 'Wave Running…',
+        startingBtn: 'Starting…',
+        waveDispatchedToast: 'Wave dispatched ({route})',
+        waveErrPrefix: 'Wave error: ',
+        previewEmpty: 'Wave Preview: {reason}',
+        noRunnableTasks: 'no runnable tasks',
+        previewSummary: 'Wave 1 Preview ({n} task(s), merge={merge}): {items}',
+        previewErrPrefix: 'Preview error: ',
+        runningPill: 'RUNNING',
+        lastErrPill: 'LAST ERR: {err}',
+        lastPill: 'LAST: {reason} ({w}w)',
+        waveFailedToast: 'Wave failed: {err}',
+        waveFinishedToast: 'Wave finished: {reason}',
+        savedRouteToast: 'Saved {scope} route (L1={l1}, L2={l2})',
+        routeErrPrefix: 'Route error: ',
+        recordedRejectToast: 'Recorded reject verdict on {id}',
+        noMemMatches: 'No memory matches for "{q}".',
+        searchErrPrefix: 'Search error: ',
+        priorityUrgent: 'URGENT',
+        priorityAction: 'ACTION',
+        priorityIdle: 'IDLE',
+        statusMap: {
+          draft: 'draft',
+          ready: 'ready',
+          claimed: 'claimed',
+          in_progress: 'in_progress',
+          gated: 'gated',
+          reviewing: 'reviewing',
+          rework: 'rework',
+          verified: 'verified',
+          merge_ready: 'merge_ready',
+          merged: 'merged',
+          done: 'done',
+          archived: 'archived',
+          cancelled: 'cancelled',
+          escalated: 'escalated',
+        },
+        profileMap: {
+          frontier: 'frontier',
+          balanced: 'balanced',
+          guided: 'guided',
+        },
+      },
+      zh: {
+        pageTitle: 'Lattice 控制台',
+        brandTitle: 'Lattice 控制台',
+        sseConnected: '实时 SSE 已连接',
+        registeredRepos: '已注册仓库',
+        refreshNow: '立即刷新',
+        tabTasks: '任务与 DAG',
+        tabSpecs: '规范与工作树',
+        tabMemory: '记忆与雷达',
+        headingTaskDag: '任务 DAG 与队列',
+        headingIntentReview: '意图审阅与轨迹回放',
+        selectTaskPrompt: '点击左侧任意任务，查看意图简报、执行轨迹或记录审批结论。',
+        headingSpecs: '活体规范与变更规范',
+        headingWorktrees: '工作树、租约与检查点',
+        headingMemSearch: 'FTS5 记忆与规范检索',
+        searchPlaceholder: '搜索会话、经验规则、项目事实、活体规范...',
+        searchBtn: '搜索',
+        headingTelemetry: '模型遥测雷达',
+        headingGraduation: '规则晋升队列',
+        headingFactsDoctor: '项目事实与健康自检',
+        routeDialogTitle: '配置执行路由',
+        routeL1Label: 'L1 / 默认执行模型',
+        routeL2Label: 'L2 核心执行模型',
+        routeRevLabel: 'L2 跨模型审查者（留空或填 none 关闭）',
+        routeConcurrencyLabel: '最大并发 Worktree 数',
+        routeAutoMergeLabel: '门禁与审查通过后自动通过串行队列合并',
+        routeScopeLabel: '保存范围',
+        routeScopeGlobal: '全局（~/.lattice/routing.yaml — 所有仓库生效）',
+        routeScopeLocal: '仅当前仓库（.lattice/.local/routing.yaml）',
+        cancelBtn: '取消',
+        saveRouteBtn: '保存路由',
+        rejectDialogTitle: '记录打回结论',
+        rejectKindLabel: '评审类型',
+        rejectKindReview: '审查 (review)',
+        rejectKindVerify: '验证 (verify)',
+        rejectSevLabel: '严重程度',
+        sevMajor: '严重 (major)',
+        sevBlocker: '阻塞 (blocker)',
+        sevMinor: '一般 (minor)',
+        sevNit: '建议 (nit)',
+        rejectMsgLabel: '打回原因',
+        rejectMsgPlaceholder: '请描述具体缺陷或未满足的验收条件...',
+        submitRejectBtn: '提交打回',
+        reqFailed: '请求失败',
+        actionFailed: '操作失败',
+        errorPrefix: '错误：',
+        dagAria: '任务依赖波次图',
+        dagWave: '波次 {n}',
+        dagDoneBase: '已完成 / 基线',
+        dagStage: '阶段 {n}',
+        dagSplit: ' · 已拆分',
+        runPrefix: ' — 建议命令：',
+        reapZombie: '清理 {n} 条过期认领',
+        reapedClaims: '已清理 {n} 条过期认领',
+        inspectTask: '查看 {id}',
+        repoMeta: '{branch} · 进行:{active} 升级:{esc} 过期:{stale}',
+        kpiActive: '进行中',
+        kpiReady: '就绪',
+        kpiEscalated: '已升级',
+        kpiGatePass: '门禁通过率',
+        kpiHookAvg: 'Hook 均耗时',
+        kpiSavedLogs: '日志节省',
+        noTasksYet: '暂无任务。可通过 lt task create 创建任务。',
+        stepsProgress: ' · 步骤 {done}/{total}',
+        livingSpecsTitle: '活体规范 ({n})',
+        activeChangesTitle: '活跃变更规范 ({n})',
+        noneText: '暂无',
+        colDomain: '模块',
+        colStatus: '状态',
+        colReqs: '需求数',
+        colCommits: '提交数',
+        colTask: '任务',
+        colSync: '同步状态',
+        colDelta: '变更量',
+        staleBadge: '已过期',
+        freshBadge: '最新',
+        dirtyBadge: '待同步',
+        syncedBadge: '已同步',
+        wsSummary: '工作树: {wt} · 文件租约: {leases} · 检查点: {ckpts}',
+        forkHereBtn: '回溯分叉至此',
+        forkedToast: '已回溯到 {target}（备份点：{backup}）',
+        noTelemetry: '暂无 Hook 遥测数据。',
+        colModel: '模型',
+        colHooks: 'Hook 次数',
+        colBlocked: '拦截',
+        colHalluc: '幻觉',
+        colLazy: '防偷懒',
+        colTasks: '任务数',
+        colTokens: 'Tokens',
+        colCost: '成本',
+        noGradReady: '暂无达到晋升阈值（≥ 3 次命中）的经验规则。',
+        gradAllBtn: '全部晋升为 lattice.yaml 硬规则',
+        graduatedToast: '已晋升 {n} 条规则至 lattice.yaml',
+        curedLoopsTitle: '已修复死循环候选 ({n})',
+        curedPill: '修复 {n} 次',
+        recurringError: '重复错误',
+        noFacts: '暂无已记录的项目事实。',
+        colKey: '键',
+        colValue: '值',
+        colActor: '记录人',
+        doctorTitle: '健康检查',
+        runDoctorBtn: '运行 Doctor --fix',
+        repairedToast: '已修复：{list}',
+        doctorHealthy: '健康检查全部通过。',
+        inlineFindingsTitle: '行内审查批注 ({n})',
+        submitRejectFindings: '提交打回（{n} 条意见）',
+        inlineRejectToast: '已提交 {id} 的行内 Diff 打回意见',
+        clearDraftsBtn: '清空草稿',
+        taskMeta: '任务 {id}（{status}）',
+        tokensCost: ' · Tokens: {tokens} · 成本: \${cost}',
+        approveReviewBtn: '通过审查',
+        approvedToast: '已通过 {id}',
+        rejectBtn: '打回…',
+        inspectDiffBtn: '查看 Diff 并批注',
+        noDiffFound: '相对 {base} 暂无代码差异。',
+        diffClickHint: '点击任意绿色（+）新增代码行即可添加行内审查批注：',
+        diffLineTitle: '点击批注 {file}:{line}',
+        diffPrompt: '为 {file}:{line} 添加行内审查意见：',
+        diffErrorPrefix: 'Diff 加载失败：',
+        streamLogBtn: '查看 Worker 实时日志',
+        archiveSpecBtn: '归档并合并规范',
+        archivedToast: '已归档 {id}',
+        releaseClaimBtn: '释放认领',
+        releasedToast: '已释放 {id} 的认领',
+        cancelTaskBtn: '取消任务',
+        cancelPrompt: '取消 {id} 的原因（可选）：',
+        cancelledToast: '已取消 {id}',
+        copyPrBtn: '复制 PR 摘要',
+        noPrSummary: '暂无可用的 PR 摘要',
+        copiedPrToast: '已复制 {id} 的 PR Markdown',
+        copyPrPrompt: '复制 PR Markdown：',
+        explainHeading: '意图审阅简报 (lt explain)',
+        replayHeading: '执行轨迹回放（{n} 项异常）',
+        modeLabel: '模式：',
+        modeAuto: '自动',
+        modeQuiet: '安静',
+        modeStrict: '严格',
+        modeSetToast: '模式已切换为 {mode} → 当前档位 {profile}',
+        modeErrPrefix: '模式切换失败：',
+        profileLabel: '档位：{profile}',
+        workerLabel: '执行:{worker}',
+        revLabel: ' · 审查:{rev}',
+        revOff: ' · 审查:关闭',
+        mergeAuto: ' · 合并:自动',
+        mergeManual: ' · 合并:手动',
+        routeBtn: '路由配置…',
+        previewWaveBtn: '预览波次',
+        previewingBtn: '预览中…',
+        runWaveBtn: '运行波次',
+        waveRunningBtn: '波次运行中…',
+        startingBtn: '启动中…',
+        waveDispatchedToast: '已派发并行波次（{route}）',
+        waveErrPrefix: '波次启动失败：',
+        previewEmpty: '波次预览：{reason}',
+        noRunnableTasks: '暂无可执行任务',
+        previewSummary: '波次 1 预览（{n} 个任务，合并={merge}）：{items}',
+        previewErrPrefix: '预览失败：',
+        runningPill: '运行中',
+        lastErrPill: '上次错误: {err}',
+        lastPill: '上次结果: {reason} ({w}轮)',
+        waveFailedToast: '波次执行失败：{err}',
+        waveFinishedToast: '波次执行完成：{reason}',
+        savedRouteToast: '已保存 {scope} 路由（L1={l1}, L2={l2}）',
+        routeErrPrefix: '路由保存失败：',
+        recordedRejectToast: '已记录 {id} 的打回结论',
+        noMemMatches: '未找到与 "{q}" 匹配的记忆。',
+        searchErrPrefix: '检索失败：',
+        priorityUrgent: '紧急',
+        priorityAction: '建议处理',
+        priorityIdle: '空闲',
+        statusMap: {
+          draft: '草稿',
+          ready: '就绪',
+          claimed: '已认领',
+          in_progress: '进行中',
+          gated: '已过门禁',
+          reviewing: '审查中',
+          rework: '需返工',
+          verified: '已验证',
+          merge_ready: '待合并',
+          merged: '已合并',
+          done: '已完成',
+          archived: '已归档',
+          cancelled: '已取消',
+          escalated: '已升级',
+        },
+        profileMap: {
+          frontier: '精简',
+          balanced: '均衡',
+          guided: '强护航',
+        },
+      },
+    };
+
+    function detectInitialLang() {
+      try {
+        const qp = new URLSearchParams(window.location.search).get('lang');
+        if (qp === 'zh' || qp === 'en') return qp;
+        const saved = window.localStorage.getItem('lattice.ui.lang');
+        if (saved === 'zh' || saved === 'en') return saved;
+      } catch {}
+      return (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+    }
+
+    const state = { lang: detectInitialLang(), repo: null, tab: 'tasks', selectedTaskId: null, snapshot: null, sse: null, workerSse: null, wavePoll: null, toastTimer: null, draftFindings: [] };
+
+    function t(key, vars = {}) {
+      const dict = I18N[state.lang] || I18N.en;
+      let str = dict[key] ?? I18N.en[key] ?? key;
+      for (const [k, v] of Object.entries(vars)) {
+        str = str.replaceAll('{' + k + '}', String(v));
+      }
+      return str;
+    }
+
+    function tStatus(status) {
+      const dict = I18N[state.lang] || I18N.en;
+      return (dict.statusMap && dict.statusMap[status]) || status;
+    }
+
+    function tProfile(profile) {
+      const dict = I18N[state.lang] || I18N.en;
+      return (dict.profileMap && dict.profileMap[profile]) || profile;
+    }
+
+    function tPriority(priority) {
+      if (priority === 'urgent') return t('priorityUrgent');
+      if (priority === 'idle') return t('priorityIdle');
+      return t('priorityAction');
+    }
+
+    function applyStaticI18n() {
+      document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+      document.title = t('pageTitle');
+      for (const node of document.querySelectorAll('[data-i18n]')) {
+        const key = node.getAttribute('data-i18n');
+        if (key) node.textContent = t(key);
+      }
+      const sseDot = $('sse-dot');
+      if (sseDot) sseDot.title = t('sseConnected');
+      const searchInput = $('mem-search-input');
+      if (searchInput) {
+        searchInput.placeholder = t('searchPlaceholder');
+        searchInput.setAttribute('aria-label', t('searchBtn'));
+      }
+      const rejectMsg = $('reject-msg');
+      if (rejectMsg) rejectMsg.placeholder = t('rejectMsgPlaceholder');
+      for (const btn of document.querySelectorAll('#lang-switch .lang-btn')) {
+        btn.setAttribute('aria-pressed', btn.dataset.lang === state.lang ? 'true' : 'false');
+      }
+    }
+
+    function setLang(lang) {
+      if (lang !== 'zh' && lang !== 'en') return;
+      state.lang = lang;
+      try { window.localStorage.setItem('lattice.ui.lang', lang); } catch {}
+      applyStaticI18n();
+      if (state.snapshot) renderSnapshot(state.snapshot);
+      if (state.selectedTaskId) {
+        selectTask(state.selectedTaskId).catch(() => {});
+      } else {
+        $('task-detail').replaceChildren(el('p', { className: 'muted', text: t('selectTaskPrompt') }));
+      }
+    }
 
     const $ = (id) => document.getElementById(id);
     const el = (tag, attrs = {}, children = []) => {
@@ -548,15 +1038,15 @@ export function renderWarRoomHtml(): string {
     };
 
     function showToast(msg) {
-      const t = $('toast');
-      t.textContent = msg;
-      t.classList.remove('hidden');
+      const tEl = $('toast');
+      tEl.textContent = msg;
+      tEl.classList.remove('hidden');
       if (typeof document.ariaNotify === 'function') {
         try { document.ariaNotify(msg); } catch {}
       }
       if (state.toastTimer) clearTimeout(state.toastTimer);
       state.toastTimer = setTimeout(() => {
-        t.classList.add('hidden');
+        tEl.classList.add('hidden');
         state.toastTimer = null;
       }, 4000);
     }
@@ -564,7 +1054,7 @@ export function renderWarRoomHtml(): string {
     async function apiGet(url) {
       const r = await fetch(url);
       const data = await r.json();
-      if (!r.ok) throw new Error(data.error || 'Request failed');
+      if (!r.ok) throw new Error(data.error || t('reqFailed'));
       return data;
     }
 
@@ -575,7 +1065,7 @@ export function renderWarRoomHtml(): string {
         body: JSON.stringify(body),
       });
       const data = await r.json();
-      if (!r.ok) throw new Error(data.error || 'Action failed');
+      if (!r.ok) throw new Error(data.error || t('actionFailed'));
       return data;
     }
 
@@ -597,7 +1087,7 @@ export function renderWarRoomHtml(): string {
         for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
         return n;
       };
-      const byId = new Map(tasks.map((t) => [t.id, t]));
+      const byId = new Map(tasks.map((task) => [task.id, task]));
       const waveMap = new Map();
       const conflictSet = new Set();
       if (wavePlan && Array.isArray(wavePlan.waves)) {
@@ -615,39 +1105,39 @@ export function renderWarRoomHtml(): string {
         if (depthMemo.has(id)) return depthMemo.get(id);
         if (seen.has(id)) return 0;
         seen.add(id);
-        const t = byId.get(id);
-        const deps = (t?.dependsOn || []).filter((d) => byId.has(d));
+        const task = byId.get(id);
+        const deps = (task?.dependsOn || []).filter((d) => byId.has(d));
         const d = deps.length === 0 ? 0 : 1 + Math.max(...deps.map((x) => getDepth(x, seen)));
         depthMemo.set(id, d);
         return d;
       };
       const cols = new Map();
-      for (const t of tasks.slice(0, 14)) {
-        const wIdx = waveMap.get(t.id);
-        const col = typeof wIdx === 'number' ? wIdx : getDepth(t.id);
+      for (const task of tasks.slice(0, 14)) {
+        const wIdx = waveMap.get(task.id);
+        const col = typeof wIdx === 'number' ? wIdx : getDepth(task.id);
         if (!cols.has(col)) cols.set(col, []);
-        cols.get(col).push(t);
+        cols.get(col).push(task);
       }
       const sortedCols = [...cols.keys()].sort((a, b) => a - b);
       const nodeW = 152, nodeH = 44, gapX = 36, gapY = 14, pad = 10, headerH = 18;
       const maxRows = Math.max(...[...cols.values()].map((a) => a.length), 1);
       const width = pad * 2 + sortedCols.length * nodeW + Math.max(0, sortedCols.length - 1) * gapX;
       const height = pad * 2 + headerH + maxRows * nodeH + (maxRows - 1) * gapY;
-      const svg = svgEl('svg', { width, height, viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': 'Task dependency wave graph' });
+      const svg = svgEl('svg', { width, height, viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': t('dagAria') });
       const pos = new Map();
       sortedCols.forEach((colKey, cIdx) => {
         const x = pad + cIdx * (nodeW + gapX);
         const hdr = svgEl('text', { x: x + 4, y: pad + 11, fill: 'var(--muted)', 'font-size': '10', 'font-weight': '700' });
-        hdr.textContent = waveMap.size > 0 && colKey > 0 ? 'WAVE ' + colKey : (colKey === 0 ? 'DONE / BASE' : 'STAGE ' + colKey);
+        hdr.textContent = waveMap.size > 0 && colKey > 0 ? t('dagWave', { n: colKey }) : (colKey === 0 ? t('dagDoneBase') : t('dagStage', { n: colKey }));
         svg.append(hdr);
-        cols.get(colKey).forEach((t, r) => {
-          pos.set(t.id, { x, y: pad + headerH + r * (nodeH + gapY) });
+        cols.get(colKey).forEach((task, r) => {
+          pos.set(task.id, { x, y: pad + headerH + r * (nodeH + gapY) });
         });
       });
-      for (const t of tasks.slice(0, 14)) {
-        const to = pos.get(t.id);
+      for (const task of tasks.slice(0, 14)) {
+        const to = pos.get(task.id);
         if (!to) continue;
-        for (const depId of t.dependsOn || []) {
+        for (const depId of task.dependsOn || []) {
           const from = pos.get(depId);
           if (!from) continue;
           svg.append(svgEl('path', {
@@ -659,11 +1149,11 @@ export function renderWarRoomHtml(): string {
         }
       }
       for (const [id, p] of pos.entries()) {
-        const t = byId.get(id);
+        const task = byId.get(id);
         const isDeferred = conflictSet.has(id);
-        const stroke = ['done', 'merged', 'archived', 'gated', 'merge_ready'].includes(t.status)
+        const stroke = ['done', 'merged', 'archived', 'gated', 'merge_ready'].includes(task.status)
           ? 'var(--ok)'
-          : ['escalated', 'rework'].includes(t.status)
+          : ['escalated', 'rework'].includes(task.status)
             ? 'var(--bad)'
             : isDeferred
               ? 'var(--warn)'
@@ -678,9 +1168,9 @@ export function renderWarRoomHtml(): string {
           ...(isDeferred ? { 'stroke-dasharray': '4 2' } : {}),
         }));
         const lbl = svgEl('text', { x: p.x + 8, y: p.y + 18, fill: 'var(--text)', 'font-size': '11', 'font-weight': '600' });
-        lbl.textContent = (t.title || t.id).slice(0, 18);
+        lbl.textContent = (task.title || task.id).slice(0, 18);
         const sub = svgEl('text', { x: p.x + 8, y: p.y + 34, fill: 'var(--muted)', 'font-size': '10' });
-        sub.textContent = t.rigor + ' · ' + t.status + (isDeferred ? ' · split' : '');
+        sub.textContent = task.rigor + ' · ' + tStatus(task.status) + (isDeferred ? t('dagSplit') : '');
         g.append(lbl, sub);
         svg.append(g);
       }
@@ -697,26 +1187,26 @@ export function renderWarRoomHtml(): string {
       if (nxt) {
         $('next-bar').replaceChildren(
           el('div', {}, [
-            el('span', { className: pillClass(nxt.priority === 'urgent' ? 'FAIL' : nxt.priority === 'idle' ? 'OK' : 'WARN'), text: nxt.priority.toUpperCase() }),
+            el('span', { className: pillClass(nxt.priority === 'urgent' ? 'FAIL' : nxt.priority === 'idle' ? 'OK' : 'WARN'), text: tPriority(nxt.priority) }),
             el('strong', { text: nxt.headline }),
-            el('div', { className: 'repo-meta', text: nxt.reason + ' — run: ' + nxt.command }),
+            el('div', { className: 'repo-meta', text: nxt.reason + t('runPrefix') + nxt.command }),
           ]),
           el('div', { className: 'actions', style: 'margin:0;' }, [
             ...(staleClaims.length > 0
               ? [el('button', {
                   type: 'button',
                   className: 'btn btn-danger',
-                  text: 'Reap ' + staleClaims.length + ' Zombie Claim(s)',
+                  text: t('reapZombie', { n: staleClaims.length }),
                   onClick: async () => {
                     try {
                       const res = await apiPost('/api/ReapClaims', { repo: state.repo });
-                      showToast('Reaped ' + res.reaped.length + ' expired claim(s)');
+                      showToast(t('reapedClaims', { n: res.reaped.length }));
                       await loadSnapshot();
-                    } catch (e) { showToast('Error: ' + e.message); }
+                    } catch (e) { showToast(t('errorPrefix') + e.message); }
                   },
                 })]
               : []),
-            ...(nxt.taskId ? [el('button', { type: 'button', className: 'btn btn-primary', text: 'Inspect ' + nxt.taskId, onClick: () => { switchTab('tasks'); selectTask(nxt.taskId); } })] : []),
+            ...(nxt.taskId ? [el('button', { type: 'button', className: 'btn btn-primary', text: t('inspectTask', { id: nxt.taskId }), onClick: () => { switchTab('tasks'); selectTask(nxt.taskId); } })] : []),
           ])
         );
       }
@@ -746,14 +1236,14 @@ export function renderWarRoomHtml(): string {
               previewEl.classList.add('hidden');
               $('mem-search-results').replaceChildren();
               $('task-detail').replaceChildren(
-                el('p', { className: 'muted', text: 'Select a task to inspect Explain Brief, Flight Replay, or record an Approve/Reject verdict.' })
+                el('p', { className: 'muted', text: t('selectTaskPrompt') })
               );
-              loadSnapshot().catch((e) => showToast('Error: ' + e.message));
+              loadSnapshot().catch((e) => showToast(t('errorPrefix') + e.message));
               connectSse();
             },
           }, [
             el('div', { text: r.repoName }),
-            el('div', { className: 'repo-meta', text: r.branch + ' · active:' + r.activeTasks + ' esc:' + r.escalatedTasks + ' stale:' + r.staleSpecs }),
+            el('div', { className: 'repo-meta', text: t('repoMeta', { branch: r.branch, active: r.activeTasks, esc: r.escalatedTasks, stale: r.staleSpecs }) }),
           ])
         )
       );
@@ -762,12 +1252,12 @@ export function renderWarRoomHtml(): string {
       const stats = snap.activeRepo.stats;
       $('kpis').replaceChildren(
         ...[
-          ['Active', String(st.activeTasks)],
-          ['Ready', String(st.readyTasks)],
-          ['Escalated', String(st.escalatedTasks)],
-          ['Gate Pass', stats.gatePassRate + '%'],
-          ['Hook Avg', stats.avgHookLatencyMs + 'ms'],
-          ['Saved Logs', Math.round(stats.savedLogBytes / 1024) + 'KB'],
+          [t('kpiActive'), String(st.activeTasks)],
+          [t('kpiReady'), String(st.readyTasks)],
+          [t('kpiEscalated'), String(st.escalatedTasks)],
+          [t('kpiGatePass'), stats.gatePassRate + '%'],
+          [t('kpiHookAvg'), stats.avgHookLatencyMs + 'ms'],
+          [t('kpiSavedLogs'), Math.round(stats.savedLogBytes / 1024) + 'KB'],
         ].map(([label, val]) =>
           el('div', { className: 'kpi' }, [
             el('div', { className: 'kpi-label', text: label }),
@@ -780,25 +1270,25 @@ export function renderWarRoomHtml(): string {
       renderTaskDagSvg(tasks, snap.activeRepo.wavePlan);
       const taskList = $('task-list');
       if (tasks.length === 0) {
-        taskList.replaceChildren(el('p', { className: 'muted', text: 'No tasks yet. Use lt task create or lattice-spec.' }));
+        taskList.replaceChildren(el('p', { className: 'muted', text: t('noTasksYet') }));
       } else {
         taskList.replaceChildren(
-          ...tasks.map((t) => {
-            const doneSteps = (t.steps || []).filter((s) => s.done).length;
+          ...tasks.map((task) => {
+            const doneSteps = (task.steps || []).filter((s) => s.done).length;
             return el('button', {
               type: 'button',
               className: 'task-item',
-              'aria-selected': t.id === state.selectedTaskId ? 'true' : 'false',
-              onClick: () => selectTask(t.id),
+              'aria-selected': task.id === state.selectedTaskId ? 'true' : 'false',
+              onClick: () => selectTask(task.id),
             }, [
               el('div', {}, [
-                el('span', { className: 'pill', text: t.rigor }),
-                el('span', { className: pillClass(t.status), text: t.status }),
-                el('strong', { text: t.title }),
+                el('span', { className: 'pill', text: task.rigor }),
+                el('span', { className: pillClass(task.status), text: tStatus(task.status) }),
+                el('strong', { text: task.title }),
               ]),
               el('div', {
                 className: 'repo-meta',
-                text: t.id + (t.assignee ? ' · @' + t.assignee : '') + (t.steps?.length ? ' · steps ' + doneSteps + '/' + t.steps.length : ''),
+                text: task.id + (task.assignee ? ' · @' + task.assignee : '') + (task.steps?.length ? t('stepsProgress', { done: doneSteps, total: task.steps.length }) : ''),
               }),
             ]);
           })
@@ -809,30 +1299,30 @@ export function renderWarRoomHtml(): string {
       const specs = snap.activeRepo.specs;
       const specsBox = $('specs-box');
       specsBox.replaceChildren(
-        el('h3', { text: 'Living Specs (' + specs.living.length + ')', style: 'margin:0 0 6px;font-size:13px;' }),
+        el('h3', { text: t('livingSpecsTitle', { n: specs.living.length }), style: 'margin:0 0 6px;font-size:13px;' }),
         specs.living.length === 0
-          ? el('p', { className: 'muted', text: 'None' })
+          ? el('p', { className: 'muted', text: t('noneText') })
           : el('table', {}, [
-              el('thead', {}, [el('tr', {}, ['Domain', 'Status', 'Reqs', 'Commits'].map((h) => el('th', { text: h })))]),
+              el('thead', {}, [el('tr', {}, [t('colDomain'), t('colStatus'), t('colReqs'), t('colCommits')].map((h) => el('th', { text: h })))]),
               el('tbody', {}, specs.living.map((s) =>
                 el('tr', {}, [
                   el('td', { text: s.domain }),
-                  el('td', {}, [el('span', { className: pillClass(s.stale ? 'STALE' : 'FRESH'), text: s.stale ? 'STALE' : 'FRESH' })]),
+                  el('td', {}, [el('span', { className: pillClass(s.stale ? 'STALE' : 'FRESH'), text: s.stale ? t('staleBadge') : t('freshBadge') })]),
                   el('td', { text: String(s.requirementCount) }),
                   el('td', { text: '+' + s.commitsSinceVerified + '/' + s.threshold }),
                 ])
               )),
             ]),
-        el('h3', { text: 'Active Change Specs (' + specs.changes.length + ')', style: 'margin:14px 0 6px;font-size:13px;' }),
+        el('h3', { text: t('activeChangesTitle', { n: specs.changes.length }), style: 'margin:14px 0 6px;font-size:13px;' }),
         specs.changes.length === 0
-          ? el('p', { className: 'muted', text: 'None' })
+          ? el('p', { className: 'muted', text: t('noneText') })
           : el('table', {}, [
-              el('thead', {}, [el('tr', {}, ['Task', 'Status', 'Sync', 'Delta'].map((h) => el('th', { text: h })))]),
+              el('thead', {}, [el('tr', {}, [t('colTask'), t('colStatus'), t('colSync'), t('colDelta')].map((h) => el('th', { text: h })))]),
               el('tbody', {}, specs.changes.map((c) =>
                 el('tr', {}, [
                   el('td', { text: c.taskId }),
-                  el('td', { text: c.status }),
-                  el('td', { text: c.dirty ? 'DIRTY' : 'SYNCED' }),
+                  el('td', { text: tStatus(c.status) }),
+                  el('td', { text: c.dirty ? t('dirtyBadge') : t('syncedBadge') }),
                   el('td', { text: '+' + c.deltaCounts.added + '/~' + c.deltaCounts.modified + '/-' + c.deltaCounts.removed }),
                 ])
               )),
@@ -841,7 +1331,7 @@ export function renderWarRoomHtml(): string {
 
       const wsBox = $('ws-box');
       wsBox.replaceChildren(
-        el('p', { className: 'muted', text: 'Worktrees: ' + snap.activeRepo.worktrees.length + ' · Leases: ' + snap.activeRepo.leases.length + ' · Checkpoints: ' + snap.activeRepo.checkpoints.length }),
+        el('p', { className: 'muted', text: t('wsSummary', { wt: snap.activeRepo.worktrees.length, leases: snap.activeRepo.leases.length, ckpts: snap.activeRepo.checkpoints.length }) }),
         ...snap.activeRepo.checkpoints.slice(0, 8).map((c) =>
           el('div', { className: 'task-item', style: 'cursor:default;' }, [
             el('div', { text: c.id + ' [' + c.label + '] tree=' + c.treeSha.slice(0, 8) }),
@@ -849,7 +1339,7 @@ export function renderWarRoomHtml(): string {
               el('button', {
                 type: 'button',
                 className: 'btn',
-                text: 'Time-Travel Fork Here',
+                text: t('forkHereBtn'),
                 onClick: async () => {
                   try {
                     const res = await apiPost('/api/ForkCheckpoint', {
@@ -857,10 +1347,10 @@ export function renderWarRoomHtml(): string {
                       checkpointId: c.id,
                       reason: 'Forked via War Room UI',
                     });
-                    showToast('Forked back to ' + res.rollback.target.id + ' (backup: ' + (res.rollback.safetyCheckpoint?.id || 'n/a') + ')');
+                    showToast(t('forkedToast', { target: res.rollback.target.id, backup: res.rollback.safetyCheckpoint?.id || 'n/a' }));
                     await loadSnapshot();
                   } catch (e) {
-                    showToast('Error: ' + e.message);
+                    showToast(t('errorPrefix') + e.message);
                   }
                 },
               }),
@@ -873,9 +1363,9 @@ export function renderWarRoomHtml(): string {
       const tel = snap.activeRepo.modelTelemetry || [];
       $('telemetry-box').replaceChildren(
         tel.length === 0
-          ? el('p', { className: 'muted', text: 'No hook telemetry recorded yet.' })
+          ? el('p', { className: 'muted', text: t('noTelemetry') })
           : el('table', {}, [
-              el('thead', {}, [el('tr', {}, ['Model', 'Hooks', 'Blocked', 'Halluc', 'Lazy', 'Tasks', 'Tokens', 'Cost'].map((h) => el('th', { text: h })))]),
+              el('thead', {}, [el('tr', {}, [t('colModel'), t('colHooks'), t('colBlocked'), t('colHalluc'), t('colLazy'), t('colTasks'), t('colTokens'), t('colCost')].map((h) => el('th', { text: h })))]),
               el('tbody', {}, tel.map((r) =>
                 el('tr', {}, [
                   el('td', { text: r.modelFamily }),
@@ -895,7 +1385,7 @@ export function renderWarRoomHtml(): string {
       const vacCands = snap.activeRepo.vaccineCandidates || [];
       $('grad-box').replaceChildren(
         grads.length === 0
-          ? el('p', { className: 'muted', text: 'No recurring vaccines ready for graduation (>= 3 hits).' })
+          ? el('p', { className: 'muted', text: t('noGradReady') })
           : el('div', {}, [
               ...grads.map((g) => el('div', { className: 'task-item', style: 'cursor:default;' }, [
                 el('strong', { text: g.proposedRule.id + ' (' + g.proposedRule.action + ')' }),
@@ -904,26 +1394,26 @@ export function renderWarRoomHtml(): string {
               el('button', {
                 type: 'button',
                 className: 'btn btn-primary',
-                text: 'Graduate All to lattice.yaml Hard Rules',
+                text: t('gradAllBtn'),
                 onClick: async () => {
                   try {
                     const res = await apiPost('/api/GraduateVaccines', { repo: state.repo, minHits: 3 });
-                    showToast('Graduated ' + res.graduated.length + ' rule(s) into lattice.yaml');
+                    showToast(t('graduatedToast', { n: res.graduated.length }));
                     await loadSnapshot();
                   } catch (e) {
-                    showToast('Error: ' + e.message);
+                    showToast(t('errorPrefix') + e.message);
                   }
                 },
               }),
             ]),
         ...(vacCands.length > 0
           ? [
-              el('h3', { text: 'Cured Doom-Loop Vaccine Candidates (' + vacCands.length + ')', style: 'margin:14px 0 6px;font-size:13px;' }),
+              el('h3', { text: t('curedLoopsTitle', { n: vacCands.length }), style: 'margin:14px 0 6px;font-size:13px;' }),
               ...vacCands.map((vc) =>
                 el('div', { className: 'task-item', style: 'cursor:default;' }, [
-                  el('span', { className: 'pill pill-warn', text: vc.failCount + 'x cured' }),
+                  el('span', { className: 'pill pill-warn', text: t('curedPill', { n: vc.failCount }) }),
                   el('strong', { text: vc.errorFingerprint }),
-                  el('div', { className: 'repo-meta', text: (vc.command || 'recurring error') + (vc.taskId ? ' · task ' + vc.taskId : '') }),
+                  el('div', { className: 'repo-meta', text: (vc.command || t('recurringError')) + (vc.taskId ? ' · ' + vc.taskId : '') }),
                 ])
               ),
             ]
@@ -934,23 +1424,23 @@ export function renderWarRoomHtml(): string {
       const doc = snap.activeRepo.doctor || [];
       $('facts-box').replaceChildren(
         facts.length === 0
-          ? el('p', { className: 'muted', text: 'No pinned bi-temporal facts yet.' })
+          ? el('p', { className: 'muted', text: t('noFacts') })
           : el('table', {}, [
-              el('thead', {}, [el('tr', {}, ['Key', 'Value', 'Actor'].map((h) => el('th', { text: h })))]),
+              el('thead', {}, [el('tr', {}, [t('colKey'), t('colValue'), t('colActor')].map((h) => el('th', { text: h })))]),
               el('tbody', {}, facts.map((f) => el('tr', {}, [el('td', { text: f.topicKey }), el('td', { text: f.value }), el('td', { text: '@' + f.actor })]))),
             ]),
-        el('h3', { text: 'Doctor Checks', style: 'margin:14px 0 6px;font-size:13px;' }),
+        el('h3', { text: t('doctorTitle'), style: 'margin:14px 0 6px;font-size:13px;' }),
         el('div', { className: 'actions' }, [
           el('button', {
             type: 'button',
             className: 'btn',
-            text: 'Run Doctor --fix',
+            text: t('runDoctorBtn'),
             onClick: async () => {
               try {
                 const res = await apiPost('/api/DoctorFix', { repo: state.repo });
-                showToast(res.repairs.length > 0 ? 'Repaired: ' + res.repairs.join('; ') : 'Doctor: everything healthy.');
+                showToast(res.repairs.length > 0 ? t('repairedToast', { list: res.repairs.join('; ') }) : t('doctorHealthy'));
                 await loadSnapshot();
-              } catch (e) { showToast('Error: ' + e.message); }
+              } catch (e) { showToast(t('errorPrefix') + e.message); }
             },
           }),
         ]),
@@ -985,7 +1475,7 @@ export function renderWarRoomHtml(): string {
           }
           draftBar.replaceChildren(
             el('div', { className: 'status-banner', style: 'margin:8px 0;' }, [
-              el('strong', { text: 'Inline Review Findings (' + state.draftFindings.length + ')' }),
+              el('strong', { text: t('inlineFindingsTitle', { n: state.draftFindings.length }) }),
               ...state.draftFindings.map((f, idx) =>
                 el('div', { className: 'repo-meta', text: (idx + 1) + '. [' + f.severity + '] ' + f.file + ':' + f.line + ' — ' + f.message })
               ),
@@ -993,7 +1483,7 @@ export function renderWarRoomHtml(): string {
                 el('button', {
                   type: 'button',
                   className: 'btn btn-danger',
-                  text: 'Submit Reject (' + state.draftFindings.length + ' findings)',
+                  text: t('submitRejectFindings', { n: state.draftFindings.length }),
                   onClick: async () => {
                     try {
                       await apiPost('/api/RecordVerdict', {
@@ -1007,16 +1497,16 @@ export function renderWarRoomHtml(): string {
                         findings: state.draftFindings,
                       });
                       state.draftFindings = [];
-                      showToast('Submitted inline diff rejection on ' + taskId);
+                      showToast(t('inlineRejectToast', { id: taskId }));
                       await loadSnapshot();
                       await selectTask(taskId);
-                    } catch (e) { showToast('Error: ' + e.message); }
+                    } catch (e) { showToast(t('errorPrefix') + e.message); }
                   },
                 }),
                 el('button', {
                   type: 'button',
                   className: 'btn',
-                  text: 'Clear Drafts',
+                  text: t('clearDraftsBtn'),
                   onClick: () => { state.draftFindings = []; renderDraftBar(); },
                 }),
               ]),
@@ -1025,16 +1515,16 @@ export function renderWarRoomHtml(): string {
         };
 
         const costInfo = detail.cost && (detail.cost.runs > 0 || detail.cost.totalCostUsd > 0)
-          ? ' · Tokens: ' + (detail.cost.inputTokens + detail.cost.outputTokens) + ' · Cost: $' + Number(detail.cost.totalCostUsd || 0).toFixed(4)
+          ? t('tokensCost', { tokens: detail.cost.inputTokens + detail.cost.outputTokens, cost: Number(detail.cost.totalCostUsd || 0).toFixed(4) })
           : '';
 
         box.replaceChildren(
-          el('div', { className: 'repo-meta', text: 'Task ' + taskId + ' (' + detail.task.status + ')' + costInfo }),
+          el('div', { className: 'repo-meta', text: t('taskMeta', { id: taskId, status: tStatus(detail.task.status) }) + costInfo }),
           el('div', { className: 'actions' }, [
             el('button', {
               type: 'button',
               className: 'btn btn-primary',
-              text: 'Approve Review',
+              text: t('approveReviewBtn'),
               onClick: async () => {
                 try {
                   await apiPost('/api/RecordVerdict', {
@@ -1046,31 +1536,31 @@ export function renderWarRoomHtml(): string {
                     role: 'admin',
                     summary: 'Approved via Lattice War Room',
                   });
-                  showToast('Approved ' + taskId);
+                  showToast(t('approvedToast', { id: taskId }));
                   await loadSnapshot();
                   await selectTask(taskId);
-                } catch (e) { showToast('Error: ' + e.message); }
+                } catch (e) { showToast(t('errorPrefix') + e.message); }
               },
             }),
             el('button', {
               type: 'button',
               className: 'btn btn-danger',
-              text: 'Reject...',
+              text: t('rejectBtn'),
               onClick: () => openRejectDialog(taskId),
             }),
             el('button', {
               type: 'button',
               className: 'btn',
-              text: 'Inspect Diff & Comment',
+              text: t('inspectDiffBtn'),
               onClick: async () => {
                 try {
                   const diffData = await apiGet('/api/GetTaskDiff?repo=' + encodeURIComponent(state.repo) + '&taskId=' + encodeURIComponent(taskId));
                   if (!diffData.files || diffData.files.length === 0) {
-                    diffContainer.replaceChildren(el('p', { className: 'muted', text: 'No code diff found against ' + diffData.baseRef + '.' }));
+                    diffContainer.replaceChildren(el('p', { className: 'muted', text: t('noDiffFound', { base: diffData.baseRef }) }));
                     return;
                   }
                   diffContainer.replaceChildren(
-                    el('p', { className: 'muted', text: 'Click any green (+) line to attach an inline review finding:' }),
+                    el('p', { className: 'muted', text: t('diffClickHint') }),
                     ...diffData.files.map((df) =>
                       el('div', { className: 'diff-file' }, [
                         el('div', { className: 'diff-file-hdr', text: df.file }),
@@ -1079,9 +1569,9 @@ export function renderWarRoomHtml(): string {
                           return el('div', {
                             className: cls,
                             ...(ln.kind === 'add' && ln.newLine ? {
-                              title: 'Click to comment on ' + df.file + ':' + ln.newLine,
+                              title: t('diffLineTitle', { file: df.file, line: ln.newLine }),
                               onClick: () => {
-                                const msg = window.prompt('Inline review finding for ' + df.file + ':' + ln.newLine + ':');
+                                const msg = window.prompt(t('diffPrompt', { file: df.file, line: ln.newLine }));
                                 if (msg && msg.trim()) {
                                   state.draftFindings.push({ severity: 'major', file: df.file, line: ln.newLine, message: msg.trim() });
                                   renderDraftBar();
@@ -1096,14 +1586,14 @@ export function renderWarRoomHtml(): string {
                       ])
                     )
                   );
-                } catch (e) { showToast('Diff error: ' + e.message); }
+                } catch (e) { showToast(t('diffErrorPrefix') + e.message); }
               },
             }),
             ...(detail.hasWorkerLog
               ? [el('button', {
                   type: 'button',
                   className: 'btn',
-                  text: 'Stream Worker Log',
+                  text: t('streamLogBtn'),
                   onClick: () => {
                     workerLogPre.classList.remove('hidden');
                     workerLogPre.textContent = '';
@@ -1122,27 +1612,27 @@ export function renderWarRoomHtml(): string {
             el('button', {
               type: 'button',
               className: 'btn',
-              text: 'Archive & Merge Spec',
+              text: t('archiveSpecBtn'),
               onClick: async () => {
                 try {
                   await apiPost('/api/ArchiveTask', { repo: state.repo, taskId, force: false });
-                  showToast('Archived ' + taskId);
+                  showToast(t('archivedToast', { id: taskId }));
                   await loadSnapshot();
-                } catch (e) { showToast('Error: ' + e.message); }
+                } catch (e) { showToast(t('errorPrefix') + e.message); }
               },
             }),
             ...(['claimed', 'in_progress', 'rework', 'gated'].includes(detail.task.status)
               ? [el('button', {
                   type: 'button',
                   className: 'btn',
-                  text: 'Release Claim',
+                  text: t('releaseClaimBtn'),
                   onClick: async () => {
                     try {
                       await apiPost('/api/ReleaseTask', { repo: state.repo, taskId });
-                      showToast('Released claim on ' + taskId);
+                      showToast(t('releasedToast', { id: taskId }));
                       await loadSnapshot();
                       await selectTask(taskId);
-                    } catch (e) { showToast('Error: ' + e.message); }
+                    } catch (e) { showToast(t('errorPrefix') + e.message); }
                   },
                 })]
               : []),
@@ -1150,9 +1640,9 @@ export function renderWarRoomHtml(): string {
               ? [el('button', {
                   type: 'button',
                   className: 'btn bad',
-                  text: 'Cancel Task',
+                  text: t('cancelTaskBtn'),
                   onClick: async () => {
-                    const reason = window.prompt('Reason for cancelling ' + taskId + ' (optional):', '');
+                    const reason = window.prompt(t('cancelPrompt', { id: taskId }), '');
                     if (reason === null) return;
                     try {
                       await apiPost('/api/CancelTask', {
@@ -1161,29 +1651,29 @@ export function renderWarRoomHtml(): string {
                         reason: reason.trim() || 'Cancelled via War Room',
                         force: true,
                       });
-                      showToast('Cancelled ' + taskId);
+                      showToast(t('cancelledToast', { id: taskId }));
                       await loadSnapshot();
                       await selectTask(taskId);
-                    } catch (e) { showToast('Error: ' + e.message); }
+                    } catch (e) { showToast(t('errorPrefix') + e.message); }
                   },
                 })]
               : []),
             el('button', {
               type: 'button',
               className: 'btn',
-              text: 'Copy PR Summary',
+              text: t('copyPrBtn'),
               onClick: async () => {
                 const md = (detail.explain && (detail.explain.prMarkdown || detail.explain.markdown)) || '';
-                if (!md) { showToast('No PR summary available'); return; }
+                if (!md) { showToast(t('noPrSummary')); return; }
                 try {
                   if (navigator.clipboard && navigator.clipboard.writeText) {
                     await navigator.clipboard.writeText(md);
-                    showToast('Copied PR Markdown for ' + taskId);
+                    showToast(t('copiedPrToast', { id: taskId }));
                   } else {
-                    window.prompt('Copy PR Markdown:', md);
+                    window.prompt(t('copyPrPrompt'), md);
                   }
                 } catch {
-                  window.prompt('Copy PR Markdown:', md);
+                  window.prompt(t('copyPrPrompt'), md);
                 }
               },
             }),
@@ -1191,13 +1681,13 @@ export function renderWarRoomHtml(): string {
           draftBar,
           workerLogPre,
           diffContainer,
-          el('h3', { text: 'Intent Review Brief (lt explain)', style: 'margin:8px 0 4px;font-size:13px;' }),
+          el('h3', { text: t('explainHeading'), style: 'margin:8px 0 4px;font-size:13px;' }),
           el('pre', { className: 'box', text: detail.explain.markdown }),
-          el('h3', { text: 'Flight Replay (' + detail.replay.anomalies.length + ' anomalies)', style: 'margin:10px 0 4px;font-size:13px;' }),
+          el('h3', { text: t('replayHeading', { n: detail.replay.anomalies.length }), style: 'margin:10px 0 4px;font-size:13px;' }),
           el('pre', { className: 'box', text: detail.replay.summaryText })
         );
       } catch (e) {
-        showToast('Error: ' + e.message);
+        showToast(t('errorPrefix') + e.message);
       }
     }
 
@@ -1207,23 +1697,24 @@ export function renderWarRoomHtml(): string {
       const route = activeRepo.route || { l1Worker: 'claude', l2Worker: 'claude', reviewer: undefined, autoMerge: true, concurrency: 3, detectedHeadlessClients: [], drivers: {} };
       const job = activeRepo.waveJob || { running: false };
 
-      const modeGroup = el('div', { className: 'mode-group', role: 'group', 'aria-label': 'Harness Mode' },
+      const modeLabels = { auto: t('modeAuto'), quiet: t('modeQuiet'), strict: t('modeStrict') };
+      const modeGroup = el('div', { className: 'mode-group', role: 'group', 'aria-label': t('modeLabel') },
         ['auto', 'quiet', 'strict'].map((m) =>
           el('button', {
             type: 'button',
             className: 'mode-btn',
             'aria-pressed': prof.mode === m ? 'true' : 'false',
-            text: m[0].toUpperCase() + m.slice(1),
+            text: modeLabels[m],
             onClick: async () => {
               const btns = [...modeGroup.querySelectorAll('button')];
               btns.forEach((b) => { b.disabled = true; });
               try {
                 const res = await apiPost('/api/SetMode', { repo: state.repo, mode: m, scope: 'local' });
-                showToast('Harness mode set to ' + res.mode + ' -> profile ' + res.profile.profile);
+                showToast(t('modeSetToast', { mode: modeLabels[res.mode] || res.mode, profile: tProfile(res.profile.profile) }));
                 await loadSnapshot();
               } catch (e) {
                 btns.forEach((b) => { b.disabled = false; });
-                showToast('Mode error: ' + e.message);
+                showToast(t('modeErrPrefix') + e.message);
               }
             },
           })
@@ -1233,27 +1724,27 @@ export function renderWarRoomHtml(): string {
       const routeDesc =
         route.l1Worker !== route.l2Worker
           ? 'L1:' + route.l1Worker + ' · L2:' + route.l2Worker
-          : 'Worker:' + route.l1Worker;
-      const revDesc = route.reviewer ? ' · Rev:' + route.reviewer : ' · Rev:off';
-      const mergeDesc = route.autoMerge ? ' · Merge:auto' : ' · Merge:manual';
+          : t('workerLabel', { worker: route.l1Worker });
+      const revDesc = route.reviewer ? t('revLabel', { rev: route.reviewer }) : t('revOff');
+      const mergeDesc = route.autoMerge ? t('mergeAuto') : t('mergeManual');
 
       const waveBtn = el('button', {
         type: 'button',
         className: 'btn btn-primary',
-        text: job.running ? 'Wave Running…' : 'Run Wave',
+        text: job.running ? t('waveRunningBtn') : t('runWaveBtn'),
         ...(job.running ? { disabled: 'true' } : {}),
         onClick: async () => {
           waveBtn.disabled = true;
-          waveBtn.textContent = 'Starting…';
+          waveBtn.textContent = t('startingBtn');
           try {
             const res = await apiPost('/api/RunWave', { repo: state.repo, dryRun: false });
-            showToast('Wave dispatched (' + res.route.l1Worker + (res.route.l2Worker !== res.route.l1Worker ? '/' + res.route.l2Worker : '') + ')');
+            showToast(t('waveDispatchedToast', { route: res.route.l1Worker + (res.route.l2Worker !== res.route.l1Worker ? '/' + res.route.l2Worker : '') }));
             startWavePolling();
             await loadSnapshot();
           } catch (e) {
             waveBtn.disabled = false;
-            waveBtn.textContent = 'Run Wave';
-            showToast('Wave error: ' + e.message);
+            waveBtn.textContent = t('runWaveBtn');
+            showToast(t('waveErrPrefix') + e.message);
           }
         },
       });
@@ -1261,50 +1752,52 @@ export function renderWarRoomHtml(): string {
       const previewBtn = el('button', {
         type: 'button',
         className: 'btn',
-        text: 'Preview Wave',
+        text: t('previewWaveBtn'),
         onClick: async () => {
           previewBtn.disabled = true;
-          previewBtn.textContent = 'Previewing…';
+          previewBtn.textContent = t('previewingBtn');
           try {
             const res = await apiPost('/api/RunWave', { repo: state.repo, dryRun: true });
             const w0 = res.result?.wavesExecuted?.[0];
             const previewEl = $('wave-preview-bar');
             if (!w0 || !w0.outcomes || w0.outcomes.length === 0) {
-              previewEl.textContent = 'Wave Preview: ' + (res.result?.stoppedReason || 'no runnable tasks');
+              previewEl.textContent = t('previewEmpty', { reason: res.result?.stoppedReason || t('noRunnableTasks') });
             } else {
-              previewEl.textContent =
-                'Wave 1 Preview (' + w0.outcomes.length + ' task(s), merge=' + (res.route.autoMerge ? 'auto' : 'off') + '): ' +
-                w0.outcomes.map((o) => o.taskId + ' [' + o.rigor + ' -> ' + (o.target || '?') + '/' + (o.profile || 'balanced') + ']').join('  |  ');
+              previewEl.textContent = t('previewSummary', {
+                n: w0.outcomes.length,
+                merge: res.route.autoMerge ? 'auto' : 'off',
+                items: w0.outcomes.map((o) => o.taskId + ' [' + o.rigor + ' -> ' + (o.target || '?') + '/' + (o.profile || 'balanced') + ']').join('  |  '),
+              });
             }
             previewEl.classList.remove('hidden');
           } catch (e) {
-            showToast('Preview error: ' + e.message);
+            showToast(t('previewErrPrefix') + e.message);
           } finally {
             previewBtn.disabled = false;
-            previewBtn.textContent = 'Preview Wave';
+            previewBtn.textContent = t('previewWaveBtn');
           }
         },
       });
 
       const waveStatusBadges = [];
       if (job.running) {
-        waveStatusBadges.push(el('span', { className: 'pill pill-warn', text: 'RUNNING' }));
+        waveStatusBadges.push(el('span', { className: 'pill pill-warn', text: t('runningPill') }));
       } else if (job.lastError) {
-        waveStatusBadges.push(el('span', { className: 'pill pill-bad', text: 'LAST ERR: ' + job.lastError.slice(0, 48) }));
+        waveStatusBadges.push(el('span', { className: 'pill pill-bad', text: t('lastErrPill', { err: job.lastError.slice(0, 48) }) }));
       } else if (job.lastResult) {
         waveStatusBadges.push(
           el('span', {
             className: 'pill pill-ok',
-            text: 'LAST: ' + job.lastResult.stoppedReason + ' (' + (job.lastResult.wavesExecuted?.length || 0) + 'w)',
+            text: t('lastPill', { reason: job.lastResult.stoppedReason, w: job.lastResult.wavesExecuted?.length || 0 }),
           })
         );
       }
 
       bar.replaceChildren(
         el('div', { className: 'control-group' }, [
-          el('span', { className: 'muted', text: 'Mode:' }),
+          el('span', { className: 'muted', text: t('modeLabel') }),
           modeGroup,
-          el('span', { className: pillClass(prof.profile === 'guided' ? 'WARN' : 'OK'), text: 'profile: ' + prof.profile }),
+          el('span', { className: pillClass(prof.profile === 'guided' ? 'WARN' : 'OK'), text: t('profileLabel', { profile: tProfile(prof.profile) }) }),
           ...(prof.aimd?.escalated ? [el('span', { className: 'pill pill-bad', text: 'AIMD ' + prof.aimd.strikes + 'x' })] : []),
         ]),
         el('div', { className: 'control-group' }, [
@@ -1312,7 +1805,7 @@ export function renderWarRoomHtml(): string {
           el('button', {
             type: 'button',
             className: 'btn',
-            text: 'Route…',
+            text: t('routeBtn'),
             onClick: () => openRouteDialog(route),
           }),
           previewBtn,
@@ -1334,9 +1827,9 @@ export function renderWarRoomHtml(): string {
             clearInterval(state.wavePoll);
             state.wavePoll = null;
             if (st.waveJob?.lastError) {
-              showToast('Wave failed: ' + st.waveJob.lastError);
+              showToast(t('waveFailedToast', { err: st.waveJob.lastError }));
             } else if (st.waveJob?.lastResult) {
-              showToast('Wave finished: ' + st.waveJob.lastResult.stoppedReason);
+              showToast(t('waveFinishedToast', { reason: st.waveJob.lastResult.stoppedReason }));
             }
             await loadSnapshot();
           }
@@ -1379,9 +1872,9 @@ export function renderWarRoomHtml(): string {
             autoMerge,
             scope,
           });
-          showToast('Saved ' + scope + ' route (L1=' + l1Worker + ', L2=' + l2Worker + ')');
+          showToast(t('savedRouteToast', { scope, l1: l1Worker, l2: l2Worker }));
           await loadSnapshot();
-        } catch (e) { showToast('Route error: ' + e.message); }
+        } catch (e) { showToast(t('routeErrPrefix') + e.message); }
       };
       dlg.showModal();
     }
@@ -1407,10 +1900,10 @@ export function renderWarRoomHtml(): string {
             summary: msg,
             findings: [{ severity: $('reject-sev').value, message: msg }],
           });
-          showToast('Recorded reject verdict on ' + taskId);
+          showToast(t('recordedRejectToast', { id: taskId }));
           await loadSnapshot();
           await selectTask(taskId);
-        } catch (e) { showToast('Error: ' + e.message); }
+        } catch (e) { showToast(t('errorPrefix') + e.message); }
       };
       dlg.showModal();
     }
@@ -1444,6 +1937,9 @@ export function renderWarRoomHtml(): string {
     for (const btn of document.querySelectorAll('.tab-btn')) {
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
     }
+    for (const btn of document.querySelectorAll('#lang-switch .lang-btn')) {
+      btn.addEventListener('click', () => setLang(btn.dataset.lang));
+    }
 
     $('mem-search-form').addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -1453,7 +1949,7 @@ export function renderWarRoomHtml(): string {
         const res = await apiGet('/api/SearchMemory?repo=' + encodeURIComponent(state.repo) + '&q=' + encodeURIComponent(q));
         const box = $('mem-search-results');
         if (!res.hits || res.hits.length === 0) {
-          box.replaceChildren(el('p', { className: 'muted', text: 'No memory matches for "' + q + '".' }));
+          box.replaceChildren(el('p', { className: 'muted', text: t('noMemMatches', { q }) }));
           return;
         }
         box.replaceChildren(
@@ -1466,7 +1962,7 @@ export function renderWarRoomHtml(): string {
             ])
           )
         );
-      } catch (e) { showToast('Search error: ' + e.message); }
+      } catch (e) { showToast(t('searchErrPrefix') + e.message); }
     });
 
     document.addEventListener('keydown', (e) => {
@@ -1484,6 +1980,7 @@ export function renderWarRoomHtml(): string {
 
     $('refresh-btn').addEventListener('click', () => loadSnapshot().catch((e) => showToast(e.message)));
 
+    applyStaticI18n();
     loadSnapshot().then(() => connectSse()).catch((e) => showToast(e.message));
   </script>
 </body>
