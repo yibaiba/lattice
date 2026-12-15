@@ -74,12 +74,12 @@ Requires **Node.js ≥ 22.13** and **Git** (`pnpm` is only required for source i
 ### npm (Recommended, zero runtime dependencies)
 
 ```bash
-npm install -g lattice-ai
+npm install -g @yibaiba/lattice
 # Or run directly without a global install:
-npx lattice-ai init --auto --dry-run
+npx @yibaiba/lattice init --auto --dry-run
 ```
 
-Registers `lattice`, `lt`, and `lattice-ai` globally.
+Registers `lattice` and `lt` globally.
 
 ### macOS / Linux / WSL2 (Source Installer)
 
@@ -270,10 +270,10 @@ Enabling Lattice in an existing repository preserves all pre-existing agent and 
 ## Maintenance & Uninstall
 
 ```bash
-lt doctor --fix            # Check and repair config, event sync, orphaned worktrees, and AGENTS.md bloat
-npm i -g lattice-ai@latest # Update npm global install (or `lt self-update` for script installs)
-lt upgrade                 # Refresh repository-managed hooks and skills
-lt uninstall               # Remove only Lattice-managed entries while preserving existing config
+lt doctor --fix                  # Check and repair config, event sync, orphaned worktrees, and AGENTS.md bloat
+npm i -g @yibaiba/lattice@latest # Update npm global install (or `lt self-update` for script installs)
+lt upgrade                       # Refresh repository-managed hooks and skills
+lt uninstall                     # Remove only Lattice-managed entries while preserving existing config
 ```
 
 ## Appendix

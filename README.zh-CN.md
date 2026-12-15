@@ -74,12 +74,12 @@ PASS gate gate-fe73e714 (2558ms, 0 issue(s), 0 escape(s))
 ### npm（推荐，零运行时依赖）
 
 ```bash
-npm install -g lattice-ai
+npm install -g @yibaiba/lattice
 # 或免安装直接体验：
-npx lattice-ai init --auto --dry-run
+npx @yibaiba/lattice init --auto --dry-run
 ```
 
-安装后全局可用 `lattice`、`lt` 与 `lattice-ai` 命令。
+安装后全局可用 `lattice` 与 `lt` 命令。
 
 ### macOS / Linux / WSL2（源码安装脚本）
 
@@ -270,10 +270,10 @@ lt mode strict    # 启用完整门禁与变异检测
 ## 维护与卸载
 
 ```bash
-lt doctor --fix            # 检查并修复配置、事件同步、孤立 worktree 及 AGENTS.md 冗余规则
-npm i -g lattice-ai@latest # 通过 npm 更新全局 CLI（脚本安装请使用 lt self-update）
-lt upgrade                 # 更新当前仓库的托管 Hook 与技能文件
-lt uninstall               # 仅移除 Lattice 写入的配置片段，不改动仓库其他文件
+lt doctor --fix                  # 检查并修复配置、事件同步、孤立 worktree 及 AGENTS.md 冗余规则
+npm i -g @yibaiba/lattice@latest # 通过 npm 更新全局 CLI（脚本安装请使用 lt self-update）
+lt upgrade                       # 更新当前仓库的托管 Hook 与技能文件
+lt uninstall                     # 仅移除 Lattice 写入的配置片段，不改动仓库其他文件
 ```
 
 ## 附录

@@ -1,4 +1,4 @@
-name: Publish npm (lattice-ai)
+name: Publish npm (@yibaiba/lattice)
 
 on:
   push:
@@ -43,7 +43,7 @@ jobs:
           pnpm run npm:prepare
           node ./dist-npm/bin/bin.js --version
 
-      - name: Publish lattice-ai to npm
+      - name: Publish @yibaiba/lattice to npm
         working-directory: ./dist-npm
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

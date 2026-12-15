@@ -57,7 +57,7 @@ fs.writeFileSync(
 fs.copyFileSync(path.join(root, 'LICENSE'), path.join(outDir, 'LICENSE'));
 
 const publishPkg = {
-  name: 'lattice-ai',
+  name: '@yibaiba/lattice',
   version,
   description:
     'Local-first guardrail, shared memory, and parallel workflow layer for AI coding agents (Claude Code, Codex, Cursor, Pi, Gemini, Antigravity, OpenCode).',
@@ -69,7 +69,6 @@ const publishPkg = {
   bin: {
     lattice: 'bin/bin.js',
     lt: 'bin/bin.js',
-    'lattice-ai': 'bin/bin.js',
   },
   files: ['bin/', 'README.md', 'README.zh-CN.md', 'LICENSE'],
   keywords: [
@@ -107,4 +106,4 @@ fs.writeFileSync(
   'utf8',
 );
 
-console.log(`Prepared standalone npm package in ${outDir} (lattice-ai@${version})`);
+console.log(`Prepared standalone npm package in ${outDir} (@yibaiba/lattice@${version})`);
