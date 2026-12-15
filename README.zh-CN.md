@@ -1,276 +1,255 @@
 # Lattice
 
-> **给你的 AI 编程工具装上「安全护栏 + 跨端记忆 + 任务编排」** —— 适配 Claude Code、Codex、Cursor、Pi、Gemini CLI、Antigravity 与 OpenCode；不堆提示词、不污染 Git、默认零 MCP。
-
 [English](./README.md) | **简体中文**
 
----
+Lattice 是一个面向 AI 编程工具的本地工程护栏、共享记忆与任务编排 CLI。它使用纯 TypeScript 编写，基于 Node.js 内置的 `node:sqlite` 运行，无需后台常驻服务，也无需 Python 或原生编译依赖。
 
-## Lattice 解决什么问题？
+Lattice 为 Claude Code、Codex CLI、Gemini CLI、Cursor、Pi、Antigravity 和 OpenCode 提供统一的本地状态层与生命周期 Hook，默认不注入 MCP 工具定义，仅在需要时按需启用。
 
-用 AI 写代码久了，基本都会遇到这 4 个头疼事：
+## 主要特性
 
-1. **AI 偷懒、乱改文件、写假测试**
-   比如顺手留下 `// ... existing code`、把报错的断言删掉、给测试加 `.skip()`、或者编造不存在的 `import`。
-   → **Lattice 的做法**：每次改文件实时拦阻，再配合一条 `lt gate` 跑完类型、测试、密钥、偷懒、导入检查；加上 `--mutate` 还能自动故意改坏一行代码，专门抓“怎么改都能过”的水单测。
+- **实时编辑校验与确定性门禁**：在文件修改前后执行规则拦截；`lt gate` 统一执行类型检查、测试、密钥扫描、占位符/跳过测试检测与符号导入校验，支持 `--mutate` 隔离变异测试以验证测试有效性。
+- **跨客户端共享记忆与规则沉淀**：7 个客户端共用同一份本地 SQLite 数据库。支持记录项目事实（`lt mem set`）与历史错误经验（`lt mem lesson`），在匹配报错或文件路径时自动提示，高频经验可转为 `.lattice/lattice.yaml` 里的确定性规则（`lt mem graduate`）。
+- **代码影响面分析与作用域任务**：内置多语言代码索引与依赖追踪（`lt map` / `lt blast`），支持 `tsconfig` 路径别名与 Monorepo，可基于影响面自动生成任务范围（`--from-blast`）。
+- **多任务并行调度与模型路由**：通过 `lt route` 配置不同难度任务使用的模型（支持云端 CLI 与本地 Ollama），使用 `lt wave` 在独立 Git Worktree 中并行执行任务、跨模型审查并按依赖顺序通过 `lt merge-queue` 串行合并。
+- **自适应严格度**：`lt mode` 支持 `auto`、`quiet`、`strict` 三种模式。默认 `auto` 模式下，高能力模型保持最小干扰，本地小模型或连续失败时自动提升校验强度，高危路径保持基础检查。
+- **本地 Web 控制台**：内置零依赖本地界面（`lt ui`），提供任务状态、Diff 审阅、审批、模型路由配置与实时日志查看。
 
-2. **换个工具或新开对话就彻底失忆**
-   昨天刚踩过的坑今天又踩；在 Claude Code 干到一半切去 Codex 或 Cursor，背景全丢。
-   → **Lattice 的做法**：7 个 AI 客户端共用同一个本地数据库。踩过的坑记成「避坑疫苗」，下次遇到同类报错或改到同一批文件时自动弹出提醒；反复踩中 3 次，一键升格成硬规则。
+## 环境要求与安装
 
-3. **强模型被唠叨降智，小模型不盯紧就放飞**
-   一份死板的 `AGENTS.md` 往往两头不讨好：顶级模型嫌烦反而变笨，本地小模型又不看文字叮嘱。
-   → **Lattice 的做法**：自动识别当前模型强弱与历史表现。强模型默认安静不打扰；本地小模型或连续出错时自动收紧护栏，并提前把相关代码切片打包好（`lt brief`）喂给它。
+需要 **Node.js ≥ 22.13**、**Git** 与 **pnpm**。
 
-4. **需求一多就乱，想并行开干怕撞车**
-   → **Lattice 的做法**：把任务拆分好范围和验收标准后，一条 `lt wave` 自动开多个隔离 Git Worktree 并行干活，做完自动交由另一个模型 Review、失败自动打回修复，最后按依赖顺序安全合并。
-
----
-
-## 30 秒上手
-
-### 1. 安装（需要 Node ≥ 22.13、Git、pnpm，纯 TypeScript 零 Python 依赖）
-
-**macOS / Linux / WSL2：**
+### macOS / Linux / WSL2
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yibaiba/lattice/main/install.sh | bash
 ```
 
-**Windows（PowerShell，无需管理员权限）：**
+### Windows (PowerShell)
 
 ```powershell
 irm https://raw.githubusercontent.com/yibaiba/lattice/main/install.ps1 | iex
 ```
 
-<details>
-<summary>其他安装方式：从源码克隆 & 开启终端命令补全</summary>
+安装脚本会在 `%LOCALAPPDATA%\lattice\bin` 生成命令垫片并写入当前用户的 `Path`，无需管理员权限。
+
+### 从源码安装
 
 ```bash
-# 从源码安装并全局注册 `lattice` / `lt`
 git clone https://github.com/yibaiba/lattice.git
 cd lattice
 pnpm install
 pnpm build
 pnpm link:global
-
-# 可选：开启命令行 Tab 自动补全（zsh / bash / pwsh）
-lt completion zsh   # 按提示加入 ~/.zshrc
 ```
 
-</details>
-
-### 2. 在你的项目里启用（无损、可预览、可随时彻底卸载）
+可选开启终端自动补全（支持 `zsh`、`bash`、`pwsh`）：
 
 ```bash
-cd /path/to/your-project
+lt completion zsh
+```
 
-# 先看一眼会改动什么，不写任何文件
+## 快速开始
+
+在任意 Git 仓库中初始化：
+
+```bash
+cd /path/to/your-repo
+
+# 预览将要创建和修改的文件
 lt init --auto --dry-run
 
-# 一键初始化：自动识别本机 AI 工具、项目语言/脚本、扫描规则包
+# 自动探测已安装的 AI 客户端、技术栈、测试脚本与基础规则
 lt init --auto --git-hooks
 ```
 
-> **它不会把你的仓库搞乱**：真正进 Git 的只有 `.lattice/` 下的 3 个核心文件/目录（`lattice.yaml` 配置、`specs/` 需求文档、`stream.jsonl` 合并零冲突的事件流）。本地数据库、日志和缓存全部自动进 `.gitignore`。
-
----
-
-## 平时 90% 的场景，只用这 4 条命令
-
-平时你在 Claude Code / Codex / Cursor / Pi 里正常对话写代码时，**Hook 已经在后台自动护航了**。需要自己动手时，记住这 4 条就够用：
-
-| 命令      | 什么时候用                                                                       |
-| :-------- | :------------------------------------------------------------------------------- |
-| `lt next` | **不知道下一步干嘛时** —— 自动告诉你当前最优先要跑的一条命令                     |
-| `lt gate` | **改完代码提交前** —— 一键跑完整校验（加 `--mutate` 可抓假测试）                 |
-| `lt pr`   | **准备提 PR 时** —— 自动生成带需求变更、门禁结果与审查记录的 PR 描述             |
-| `lt ui`   | **想看全局进度时** —— 打开本地网页看板（`http://127.0.0.1:4173`），看 Diff、日志 |
-
----
-
-## 4 个最常用的真实工作流
-
-### 场景 1：改老代码前先看影响面，防止改坏别处
+完成初始化后，客户端中的 Hook 会在日常对话写代码时自动生效。常用手动命令如下：
 
 ```bash
-# 1. 看看和 auth 相关的核心文件与符号
-lt map auth
-
-# 2. 查改 verifyToken 会波及哪些文件（支持 TS/JS 路径别名、Monorepo 与 10+ 种语言）
-lt blast src/auth/token.ts#verifyToken
-
-# 3. 直接按影响面建任务（自动填好允许修改的文件范围和上下文）
-lt task create "新增刷新令牌轮换" --from-blast src/auth/token.ts#verifyToken
-
-# 4. 认领开干 → 跑门禁抓假测试 → 导出 PR 描述
-lt task claim <taskId>
-lt gate <taskId> --mutate
-lt pr <taskId> --out pr.md
+lt next               # 查看当前推荐执行的下一步操作
+lt gate               # 运行完整门禁检查（加 --mutate 附带变异测试）
+lt pr --out pr.md     # 导出包含规格变更、门禁与审查记录的 PR 描述
+lt ui                 # 启动本地控制台（默认 http://127.0.0.1:4173）
 ```
 
-### 场景 2：让 AI 记住项目约定，同一个坑绝不踩第二次
+## 常用工作流
+
+### 1. 代码影响面分析与任务创建
 
 ```bash
-# 钉住一条项目事实（以后更新会自动替换旧结论，同时保留历史）
-lt mem set auth.token "刷新令牌必须放 HttpOnly Cookie，禁止存 localStorage"
+# 查看模块关键文件与符号
+lt map auth
 
-# 记录一条「避坑疫苗」：以后遇到同类报错或改到对应目录时自动提醒 AI
-lt mem lesson "单测里禁止执行真实数据库迁移" --trigger "migration" --paths "test/**"
+# 追踪符号引用与跨包影响范围
+lt blast src/auth/token.ts#verifyToken
 
-# 随时搜记忆（支持中英文混合检索）
-lt mem search "刷新令牌"
+# 基于影响面自动填充允许修改路径与上下文切片
+lt task create "Add refresh token rotation" --from-blast src/auth/token.ts#verifyToken
+lt task claim <taskId>
+lt gate <taskId> --mutate
+```
 
-# 某个坑反复命中 3 次后，一键升格为硬拦截规则
+### 2. 项目记忆与错误经验管理
+
+```bash
+# 记录项目事实（更新同一 key 时保留历史版本）
+lt mem set auth.token "Refresh tokens must be stored in HttpOnly cookies"
+
+# 记录错误经验（遇到对应报错或路径时自动注入提示）
+lt mem lesson "Do not run real DB migrations in unit tests" --trigger "migration" --paths "test/**"
+
+# 搜索记忆（支持中英文混合检索）
+lt mem search "refresh token"
+
+# 将命中 3 次以上的经验升格为确定性规则
 lt mem graduate --apply
 ```
 
-> 加上 `--global` 还能存进你的个人跨仓记忆库（`~/.lattice/brain.sqlite`），以后在新项目跑 `lt init --auto` 时自动按技术栈接种。
+添加 `--global` 可将经验同步写入 `~/.lattice/brain.sqlite`，在新仓库执行 `lt init --auto` 时按技术栈自动导入。
 
-### 场景 3：多任务并行跑（支持混用云端模型 + 本地 Ollama）
-
-只要全局配一次你习惯用的模型分工，以后在任何仓库都只需要敲 `lt wave`：
+### 3. 模型路由与多任务并行
 
 ```bash
-# 1. 首次配路由（交互向导，不配也会自动探测本机已安装的 AI CLI）
+# 配置全局 Worker 与 Reviewer 路由（也可跳过，直接由系统自动探测本机 CLI）
 lt route
 
-# 可选：把本地 Ollama 模型挂进来跑简单任务（L1），复杂任务留给强模型（L2）
+# 注册本地 Ollama 模型处理 L1 任务
 lt route add-driver local-qwen --ollama qwen2.5-coder:14b --set-l1
 
-# 2. 预览哪些任务可以无冲突并行，确认后一键开跑
+# 预览无冲突并行计划并执行
 lt wave --dry-run
 lt wave
 ```
 
-跑的过程中可以随时查看或接管：
+运行中或中断后的状态管理：
 
 ```bash
-lt wave status      # 查看各并行任务的当前阶段与 worktree
-lt wave resume      # 中断或断电后，从上次检查点接着跑
-lt wave cancel <id> # 停止调度并保留现场供排查
+lt wave status [runId]   # 查看各任务阶段与对应 worktree
+lt wave resume [runId]   # 从上次检查点恢复执行
+lt wave cancel <runId>   # 停止调度并保留 worktree 现场
 ```
 
-### 场景 4：大胆试错，改崩了一秒时光倒流
+### 4. 快照与回滚
 
-Lattice 会在后台静默打 Git 影子快照（不污染你的提交历史，也不会被 `git gc` 清掉）：
+Lattice 使用独立的 Git 影子引用（`refs/lattice/checkpoints/*`）记录检查点，不污染提交历史且不受 `git gc` 清理影响：
 
 ```bash
-lt ckpt list                                       # 查看快照点
-lt diff                                            # 对比当前改动
-lt fork <ckptId> --reason "换一种实现思路"          # 留存失败记录并切回重来
-lt rollback <ckptId> --apply                       # 一键回滚到指定快照
+lt ckpt list
+lt diff
+lt fork <ckptId> --reason "switch implementation approach"
+lt rollback <ckptId> --apply
 ```
 
----
-
-## 支持哪些 AI 工具和语言？
-
-**7 大 AI 客户端开箱即用，共用同一份任务和记忆：**
-
-| 客户端              | 接入方式                                                  | 默认占用            |
-| :------------------ | :-------------------------------------------------------- | :------------------ |
-| **Claude Code**     | 全周期 Hook（含上下文压缩前快照）+ 3 个按需技能           | ~180 tokens，零 MCP |
-| **Codex CLI**       | `.codex/config.toml` + `.codex/hooks.json` + 3 个技能     | ~180 tokens，零 MCP |
-| **Gemini CLI**      | 全周期 Hook（含 `PreCompress`）+ 3 个技能                 | ~180 tokens，零 MCP |
-| **Cursor**          | 编辑/命令 Hook + 3 个技能                                 | ~180 tokens，零 MCP |
-| **Pi Coding Agent** | 原生 `.pi/extensions/lattice.ts` 扩展 + `/lattice-*` 命令 | ~180 tokens，零 MCP |
-| **Antigravity**     | 原生工作区插件 `.agents/plugins/lattice/`                 | ~180 tokens，零 MCP |
-| **OpenCode**        | Git 预提交门禁 + 3 个技能                                 | ~180 tokens，零 MCP |
-
-> **为什么默认不装 MCP？** 很多工具一上来塞几十个 MCP schema，白白吃掉上下文并破坏 Prompt Cache。Lattice 默认只用极轻量的 Hook + CLI + 3 个按需技能；只有在无终端的受限客户端里，再加 `--with-mcp` 按需开启 11 个 MCP 工具。
-
-**代码分析与规则包覆盖 10+ 种主流技术栈**：TypeScript / JavaScript（含 React、Vue、Svelte 与 `tsconfig` 路径别名/Monorepo）、Python、Go、Rust、Java、Kotlin、C#、Ruby、PHP、Dart、Swift。运行 `lt pack scan` 可自动为当前仓库生成配套规则，也支持用 `lt skill add <路径或URL>` 插拔外部技能。
-
----
-
-## 为什么它不会把强模型搞蠢？
-
-不同模型脾气不一样，Lattice 提供自适应模式切换（默认 `auto`）：
+### 5. 严格度切换
 
 ```bash
-lt mode           # 查看当前严格度
-lt mode auto      # 默认：强模型安静放手，弱模型或连错 2 次自动收紧护栏
-lt mode quiet     # 强制安静模式（高危路径仍保留底线保护）
-lt mode strict    # 强制严格模式（全量护栏 + 变异检测）
+lt mode           # 查看当前模式
+lt mode auto      # 默认：按模型能力与近期失败率动态调整
+lt mode quiet     # 最小干预（敏感路径保留基础检查）
+lt mode strict    # 启用完整门禁与变异检测
 ```
 
-同时运行 `lt doctor` 还会帮你体检项目里的 `AGENTS.md` / `CLAUDE.md`，标出过长、重复或容易让强模型降智的冗余提示。
+## 支持的客户端与语言
 
----
+### 客户端集成
 
-## 日常维护、升级与无痕卸载
+| 客户端              | 集成方式                                                  |
+| :------------------ | :-------------------------------------------------------- |
+| **Claude Code**     | 生命周期 Hook（含 `PreCompact`）与 3 个按需技能           |
+| **Codex CLI**       | `.codex/config.toml`、`.codex/hooks.json` 与 3 个按需技能 |
+| **Gemini CLI**      | 生命周期 Hook（含 `PreCompress`）与 3 个按需技能          |
+| **Cursor**          | Shell 与文件编辑 Hook、3 个按需技能                       |
+| **Pi Coding Agent** | 原生扩展 `.pi/extensions/lattice.ts` 与 `/lattice-*` 命令 |
+| **Antigravity**     | 原生工作区插件 `.agents/plugins/lattice/`                 |
+| **OpenCode**        | Git `pre-commit` 门禁与 3 个按需技能                      |
+
+默认模式仅加载轻量 Hook 与技能说明（约 180 tokens），不开启 MCP Server。如在无终端的受限客户端中使用，可通过 `lt init --auto --with-mcp` 启用 11 个标准 MCP 工具。
+
+### 语言支持
+
+代码索引、影响面追踪与规则包扫描（`lt pack scan`）支持 TypeScript / JavaScript（含 React、Vue、Svelte、`tsconfig` 路径别名与 Monorepo）、Python、Go、Rust、Java、Kotlin、C#、Ruby、PHP、Dart 与 Swift。外部技能可通过 `lt skill add <path|url>` 安装与管理。
+
+## 目录结构
+
+仓库内目录（仅标注项进入 Git）：
+
+```text
+.lattice/
+├── lattice.yaml        # 仓库配置：门禁命令、规则、模型模式（纳入 Git）
+├── specs/              # 模块规范与任务变更文档（纳入 Git）
+├── stream.jsonl        # 追加式事件日志，配置 merge=union（纳入 Git）
+└── .local/             # 本地 SQLite 投影库、日志与运行状态（已加入 .gitignore）
+```
+
+用户级目录（跨仓库共享）：
+
+```text
+~/.lattice/
+├── routing.yaml        # 全局模型路由与默认模式
+└── brain.sqlite        # 跨仓库经验库
+```
+
+## 维护与卸载
 
 ```bash
-lt doctor --fix   # 体检并自动修复配置、事件同步、孤立 worktree、冗余 AGENTS.md
-lt self-update    # 更新本机全局 Lattice（加 --check 先检查新版本）
-lt upgrade        # 刷新当前仓库里的托管 hooks 与 skills
-lt uninstall      # 精准清除 Lattice 片段，不破坏你原有的配置和代码
+lt doctor --fix   # 检查并修复配置、事件同步、孤立 worktree 及 AGENTS.md 冗余规则
+lt self-update    # 更新全局 CLI（加 --check 仅检查版本）
+lt upgrade        # 更新当前仓库的托管 Hook 与技能文件
+lt uninstall      # 仅移除 Lattice 写入的配置片段，不改动仓库其他文件
 ```
 
----
-
-## 进阶参考（按需展开）
+## 附录
 
 <details>
-<summary>完整命令速查表</summary>
+<summary>命令速查</summary>
 
-| 分组           | 常用命令                                                                                                              | 说明                                       |
-| :------------- | :-------------------------------------------------------------------------------------------------------------------- | :----------------------------------------- |
-| **日常高频**   | `lt init`, `lt next`, `lt status [--all]`, `lt gate`, `lt explain [--pr]`, `lt pr`, `lt ui`                           | 覆盖 90% 日常操作                          |
-| **需求与规划** | `lt spec init\|list\|show\|sync\|validate\|ready\|blast\|stale`                                                       | 活体需求文档与变更校验                     |
-| **任务与编排** | `lt task create\|list\|ready\|show\|claim\|step\|release\|cancel\|reap`, `lt plan apply`, `lt wave`, `lt merge-queue` | 单任务、YAML 批量 DAG、并行波次与串行合并  |
-| **审查与交接** | `lt submit`, `lt review`, `lt verify`, `lt relay --to <client>`, `lt arena run\|pick`, `lt archive`                   | 独立 Review、跨模型交接、多模型同题竞速    |
-| **代码与日志** | `lt map`, `lt slice`, `lt blast`, `lt run <cmd>`, `lt log search\|read`                                               | 符号地图、切片、影响面、脱敏日志全文检索   |
-| **记忆系统**   | `lt mem set\|facts\|search\|timeline\|get\|export\|lesson\|graduate\|inoculate\|compact`                              | 事实记忆、避坑疫苗、跨仓接种与自动整理     |
-| **护栏与模型** | `lt mode`, `lt route`, `lt brief`, `lt gate list\|add\|rm`, `lt pack`, `lt skill`                                     | 严格度、模型路由、开卷包、规则包、外置技能 |
-| **工作树回溯** | `lt wt create\|list\|clean`, `lt lock`, `lt ckpt`, `lt diff`, `lt replay`, `lt fork`, `lt rollback`                   | 隔离目录、文件租约、影子快照与时间旅行     |
-| **运维与调试** | `lt doctor`, `lt stats [--by-model]`, `lt sync`, `lt hook test`, `lt mcp`, `lt completion`                            | 健康体检、模型成本统计、Hook 演练          |
+| 分类         | 命令                                                                                                                  | 说明                                       |
+| :----------- | :-------------------------------------------------------------------------------------------------------------------- | :----------------------------------------- |
+| **基础**     | `lt init`, `lt next`, `lt status [--all]`, `lt gate`, `lt explain [--pr]`, `lt pr`, `lt ui`                           | 初始化、状态引导、门禁校验、PR 导出与看板  |
+| **规范**     | `lt spec init\|list\|show\|sync\|validate\|ready\|blast\|stale`                                                       | 模块基线规范与变更校验                     |
+| **任务编排** | `lt task create\|list\|ready\|show\|claim\|step\|release\|cancel\|reap`, `lt plan apply`, `lt wave`, `lt merge-queue` | 任务生命周期、YAML DAG、并行波次与串行合并 |
+| **审查交付** | `lt submit`, `lt review`, `lt verify`, `lt relay --to <client>`, `lt arena run\|pick`, `lt archive`                   | 审查、验证、跨模型交接、多模型对照与归档   |
+| **代码日志** | `lt map`, `lt slice`, `lt blast`, `lt run <cmd>`, `lt log search\|read`                                               | 代码地图、切片、影响面与 FTS5 日志检索     |
+| **记忆**     | `lt mem set\|facts\|search\|timeline\|get\|export\|lesson\|graduate\|inoculate\|compact`                              | 事实记录、经验规则、跨仓同步与定期压缩     |
+| **配置扩展** | `lt mode`, `lt route`, `lt brief`, `lt gate list\|add\|rm`, `lt pack`, `lt skill`                                     | 严格度、路由、上下文简报、规则包与技能管理 |
+| **工作区**   | `lt wt create\|list\|clean`, `lt lock`, `lt ckpt`, `lt diff`, `lt replay`, `lt fork`, `lt rollback`                   | Worktree、文件租约、检查点与回放           |
+| **诊断运维** | `lt doctor`, `lt stats [--by-model]`, `lt sync`, `lt hook test`, `lt mcp`, `lt completion`                            | 自检、按模型统计、事件同步与 Hook 调试     |
 
-运行 `lt <命令> --help` 可查看每个命令的全部参数。
+完整参数可通过 `lt <command> --help` 查看。
 
 </details>
 
 <details>
-<summary>并行合并、崩溃恢复与安全边界（遇到异常看这里）</summary>
+<summary>运行约束、冲突处理与异常恢复</summary>
 
-- **Wave 中途断了怎么办？**
-  用 `lt wave status` 查看每个任务停在哪一步，直接运行 `lt wave resume` 即可从检查点续跑。如果某个外部模型调用结果不明，先核对对应 worktree 的 `git status`、日志与 `lt replay <taskId>` 再手动推进。
-- **合并冲突怎么办？**
-  某个任务分支冲突时，`lt wave` 会返回退出码 1 并报告 `merge_failed`：依赖它的后续任务会暂停等待，互不相关的任务照常跑。用 `lt wave plan` 查看等待状态、`lt merge-queue --dry-run` 预览队列；去对应 worktree 解完冲突后，依次运行 `lt merge-queue` 和 `lt wave`。
-- **不会偷偷替你乱 commit，也不会切你的主分支**
-  Wave 启动前如果发现 worktree 里有你没提交的手工改动，会立刻停下来报路径并保留现场；`merge-queue` 要求主工作树已经切好目标分支，绝不会擅自替你 `git checkout`。
-- **审批严格绑定版本**
-  L2 任务的 Review/Verify 审批绑定到当时提交的代码版本。无冲突的纯 Rebase 如果改动内容完全一致会自动沿用审批；一旦解冲突或改了代码，按 `lt next` 提示重跑门禁和审查即可。
-- **支持非代码交付任务**
-  纯调研报告用 `--delivery research`（提交报告文件），纯验收任务用 `--delivery verification`（配好可执行的 `--ac` 校验命令）。
-- **紧急放行（可审计）**
-  特殊情况下可用 `LATTICE_BYPASS=1` 或 `LATTICE_HOOK_MODE=warn` 临时放行 Hook，放行记录会写入事件流并在 `lt explain` / `lt pr` 里明确标出。
-- **数据同步与自愈**
-  用 `lt sync --check` 核对本地 SQLite 投影与 `.lattice/stream.jsonl` 事件流是否一致；用 `lt sync` 补齐未发布事件；仅在排查并备份完事件历史重写后，再执行 `lt sync --rebuild`。
+- **中断恢复**：`lt wave` 中断后可执行 `lt wave status [runId]` 查看状态，并用 `lt wave resume [runId]` 从最近检查点继续。若外部模型调用结果未知，应先检查对应 worktree 的 `git status`、日志与 `lt replay <taskId>`，再决定继续或手动完成。
+- **合并冲突**：当某个任务分支发生冲突时，`lt wave` 以退出码 `1` 返回并标记 `merge_failed`。依赖该分支的任务会暂停等待，独立任务不受影响。可通过 `lt wave plan` 与 `lt merge-queue --dry-run` 查看队列状态；在对应 worktree 解决冲突后，依次执行 `lt merge-queue` 与 `lt wave`。
+- **工作区边界**：Worker 需自行提交改动；若复用 worktree 时存在未提交变更，`lt wave` 会中止启动并输出路径，不会自动提交或覆盖用户改动。`lt merge-queue` 要求主工作树已检出目标分支，不会隐式切换分支。
+- **版本绑定审批**：L2 任务的 Review/Verify 审批绑定于提交时的代码版本。无冲突的纯 Rebase 仅在变更路径、文件权限及前后 Git 对象完全一致时沿用审批；发生冲突解决或代码修改后需按 `lt next` 提示重新门禁、提交与审查。
+- **非代码任务**：调研类任务可使用 `--delivery research`（要求提交报告文件）；纯验收任务可使用 `--delivery verification` 并配置可执行的 `--ac` 命令。
+- **临时放行**：需要绕过 Hook 时可设置 `LATTICE_BYPASS=1` 或 `LATTICE_HOOK_MODE=warn`。所有放行均会记入事件流并在 `lt explain` / `lt pr` 中展示。
+- **事件同步与重建**：`lt sync --check` 用于核对本地 SQLite 与 `.lattice/stream.jsonl` 一致性，`lt sync` 用于发布待同步事件并回放增量。仅在核对并备份历史重写记录后执行 `lt sync --rebuild`。
 
 </details>
 
 <details>
-<summary>性能与可靠性实测数据（可本地一键复现）</summary>
+<summary>性能与可靠性基准</summary>
 
-在 10,000 个 Git 文件、10,000 条任务、10,000 条会话、100,000 条日志行与 100,000 条状态事件的压测环境下（Node v24）：
+以下数据在临时仓库（10,000 Git 文件、10,000 任务、10,000 会话、100,000 日志行、100,000 状态事件，Node v24）下实测得到：
 
-| 实测项                                | 结果                                   | 复现命令                     |
-| :------------------------------------ | :------------------------------------- | :--------------------------- |
-| 单条任务/状态查询（1 万条规模）       | P50 **0.08 ms**                        | `pnpm run bench:reliability` |
-| FTS5 全文检索（1 万任务 / 10 万日志） | P50 **0.03 ms**                        | `pnpm run bench:reliability` |
-| Hook 引擎热路径耗时                   | P50 **1.78 ms**（零丢失、零脏状态）    | `pnpm run bench:reliability` |
-| 10 万条事件从零全量重建 SQLite        | **~7 秒**（6 张核心表校验摘要全一致）  | `pnpm run bench:reliability` |
-| 多进程并发抢占认领压力测试            | **100 / 100 轮零双认领**               | `pnpm run test:claims`       |
-| 本地完整 CI 套件                      | **48 个测试文件 / 258 条用例全部通过** | `pnpm run ci:local`          |
+| 测试项                            | 实测结果                       | 复现命令                     |
+| :-------------------------------- | :----------------------------- | :--------------------------- |
+| 单条任务/状态查询（1 万条）       | P50 `0.08 ms`                  | `pnpm run bench:reliability` |
+| FTS5 检索（1 万任务 / 10 万日志） | P50 `0.03 ms`                  | `pnpm run bench:reliability` |
+| Hook 引擎热路径                   | P50 `1.78 ms`（0 失败）        | `pnpm run bench:reliability` |
+| 10 万事件全量重建 SQLite          | 约 `7 s`（6 表摘要校验通过）   | `pnpm run bench:reliability` |
+| 多进程并发认领压力测试            | `100 / 100` 轮通过（无双认领） | `pnpm run test:claims`       |
+| 本地完整 CI 测试                  | `48` 文件 / `258` 用例全部通过 | `pnpm run ci:local`          |
 
-> 完整冷启动指标（含空 Node 进程与 Hook bundle 导入对照）可通过 `pnpm build && pnpm --silent bench:reliability` 输出 JSON 查看；加 `--active` 可改测 10,000 任务含 1,000 个活跃认领的场景。
+执行 `pnpm build && pnpm --silent bench:reliability` 可输出完整 JSON 指标（含空 Node 与 Hook bundle 冷启动对照）；追加 `--active` 可测试 10,000 任务含 1,000 个活跃认领的场景。
 
 </details>
 
----
-
-## 开源协议
+## 许可证
 
 MIT

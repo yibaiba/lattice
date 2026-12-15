@@ -1,268 +1,254 @@
 # Lattice
 
-> **A lightweight safety guardrail, shared memory, and task runner for AI coding agents** — works with Claude Code, Codex, Cursor, Pi, Gemini CLI, Antigravity, and OpenCode. Zero prompt bloat, clean Git, zero MCP by default.
-
 **English** | [简体中文](./README.zh-CN.md)
 
----
+Lattice is a local-first engineering harness, shared memory layer, and task orchestrator for AI coding agents. Written in pure TypeScript on Node.js's built-in `node:sqlite`, it requires no background daemon, Python runtime, or native SQLite build step.
 
-## What Problem Does Lattice Solve?
+It provides a shared local state store and lifecycle hooks across Claude Code, Codex CLI, Gemini CLI, Cursor, Pi, Antigravity, and OpenCode. By default, Lattice operates through hooks, CLI commands, and minimal skills without injecting MCP tool schemas; MCP remains opt-in.
 
-If you code with AI agents every day, you have probably run into these four frustrations:
+## Features
 
-1. **Agents get lazy, touch the wrong files, or write fake tests**
-   Think `// ... existing code`, deleted assertions, `.skip()`, or hallucinated imports.
-   → **How Lattice helps**: Real-time hooks block bad edits as they happen, and one command (`lt gate`) runs typecheck, lint, tests, secret scan, anti-laziness, and import checks. Add `--mutate` to inject a deliberate bug into your diff and expose tests that pass no matter what.
+- **Real-time hooks and deterministic gates**: Enforces edit-time guardrails and runs typecheck, tests, secret scans, placeholder/skipped-test detection, and symbol import checks via `lt gate`. Supports isolated diff mutation testing (`--mutate`) to catch weak tests.
+- **Cross-client memory and rule graduation**: All 7 clients share one local SQLite store. Record durable project facts (`lt mem set`) and error-triggered lessons (`lt mem lesson`) that surface automatically on matching errors or file paths, and promote recurring lessons into deterministic `.lattice/lattice.yaml` rules (`lt mem graduate`).
+- **Code intelligence and scoped tasks**: Polyglot symbol indexing and impact tracing (`lt map`, `lt blast`) with `tsconfig` path-alias and monorepo support, plus `--from-blast` task creation to auto-populate allowed paths and context slices.
+- **Model routing and parallel execution**: Configure L1/L2 worker and reviewer models once via `lt route` (including local Ollama models), then run `lt wave` to execute independent tasks in isolated Git worktrees, run cross-model review, and merge sequentially through `lt merge-queue`.
+- **Adaptive strictness**: `lt mode` supports `auto`, `quiet`, and `strict`. In `auto` mode, capable frontier models receive minimal intervention while smaller/local models or repeated failures automatically increase verification strictness, with a baseline safety floor on high-risk paths.
+- **Local Web UI**: Zero-dependency loopback dashboard (`lt ui`) for inspecting tasks, diffs, verdicts, model routing, and live worker logs.
 
-2. **Switching tools or starting a new chat wipes out all context**
-   The bug you fixed yesterday happens again today; moving from Claude Code to Codex or Cursor starts from zero.
-   → **How Lattice helps**: All 7 AI clients share one local SQLite brain. Mistakes become **Pitfall Vaccines** that automatically warn the agent the next time a matching error or file path shows up—and after 3 hits, you can graduate them into deterministic hard rules.
+## Requirements & Installation
 
-3. **Strict prompts dumb down frontier models, while loose rules let smaller models go off the rails**
-   A bloated `AGENTS.md` hurts both sides.
-   → **How Lattice helps**: Adaptive guardrails automatically stay quiet for strong frontier models, and tighten automatically (with pre-sliced context packs via `lt brief`) for local/smaller models or after repeated failures.
+Requires **Node.js ≥ 22.13**, **Git**, and **pnpm**.
 
-4. **Running multiple tasks in parallel usually ends in merge chaos**
-   → **How Lattice helps**: Define clear task boundaries, then run `lt wave`. Lattice spins up isolated Git worktrees in parallel, routes simple vs. complex tasks to the right models, runs cross-model review with automatic repair loops, and merges finished branches safely in dependency order.
-
----
-
-## 30-Second Quickstart
-
-### 1. Install (Requires Node ≥ 22.13, Git, pnpm — pure TypeScript, no Python or native SQLite build)
-
-**macOS / Linux / WSL2:**
+### macOS / Linux / WSL2
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yibaiba/lattice/main/install.sh | bash
 ```
 
-**Windows (PowerShell, no admin rights needed):**
+### Windows (PowerShell)
 
 ```powershell
 irm https://raw.githubusercontent.com/yibaiba/lattice/main/install.ps1 | iex
 ```
 
-<details>
-<summary>Alternative: Clone from source & enable shell tab-completion</summary>
+The installer creates command shims under `%LOCALAPPDATA%\lattice\bin` and adds the directory to the current user's `Path` (no administrator privileges required).
+
+### From Source
 
 ```bash
-# Install from source and register `lattice` + `lt` globally
 git clone https://github.com/yibaiba/lattice.git
 cd lattice
 pnpm install
 pnpm build
 pnpm link:global
+```
 
-# Optional: shell tab-completion (zsh | bash | pwsh)
+Optional shell tab-completion (`zsh`, `bash`, `pwsh`):
+
+```bash
 lt completion zsh
 ```
 
-</details>
+## Quick Start
 
-### 2. Enable in Any Repo (Non-Destructive & Cleanly Removable)
+Initialize Lattice in any Git repository:
 
 ```bash
-cd /path/to/your-project
+cd /path/to/your-repo
 
-# Preview every planned change without writing anything
+# Preview planned file changes without writing
 lt init --auto --dry-run
 
-# Auto-detect installed AI clients, tech stack, test commands, and project rules
+# Auto-detect installed clients, stack, test scripts, and baseline rules
 lt init --auto --git-hooks
 ```
 
-> **Minimal Git footprint**: Only 3 things under `.lattice/` are tracked in Git (`lattice.yaml`, `specs/`, and a merge-conflict-free `stream.jsonl`). The local SQLite database, logs, and caches stay gitignored.
-
----
-
-## 90% of Daily Use = Just 4 Commands
-
-When you chat normally in Claude Code, Codex, Cursor, or Pi, **Lattice hooks protect you automatically in the background**. When you want to steer things directly, you only need four commands:
-
-| Command   | When to run it                                                                                    |
-| :-------- | :------------------------------------------------------------------------------------------------ |
-| `lt next` | **Not sure what to do next?** Shows the single highest-priority next command                      |
-| `lt gate` | **Before committing** — runs all checks in one shot (add `--mutate` to catch weak tests)          |
-| `lt pr`   | **Ready to open a PR** — exports a clean PR body with spec diff, gate proof, and verdicts         |
-| `lt ui`   | **Want a visual view** — opens the local web dashboard (`http://127.0.0.1:4173`) for diffs & logs |
-
----
-
-## 4 Everyday Workflows
-
-### 1. Check Blast Radius Before Touching Legacy Code
+Once initialized, client hooks run automatically during normal coding sessions. Core manual commands:
 
 ```bash
-# 1. Find the key files and symbols around a module
-lt map auth
-
-# 2. Trace what actually depends on a symbol (supports TS/JS aliases, monorepos & 10+ languages)
-lt blast src/auth/token.ts#verifyToken
-
-# 3. Create a scoped task directly from the blast radius (auto-fills allowed files & context)
-lt task create "Add refresh token rotation" --from-blast src/auth/token.ts#verifyToken
-
-# 4. Claim & implement -> verify with mutation probe -> export PR description
-lt task claim <taskId>
-lt gate <taskId> --mutate
-lt pr <taskId> --out pr.md
+lt next               # Show the single highest-priority next action
+lt gate               # Run deterministic gate checks (add --mutate for mutation testing)
+lt pr --out pr.md     # Export a PR description with spec delta, gate, and review trail
+lt ui                 # Open the local dashboard (default http://127.0.0.1:4173)
 ```
 
-### 2. Stop Your AI From Repeating the Same Mistake
+## Core Workflows
+
+### 1. Impact Analysis & Scoped Tasks
 
 ```bash
-# Pin a durable project fact (updating it supersedes the old value while keeping history)
-lt mem set auth.token "Store refresh tokens in HttpOnly cookies, never localStorage"
+# Inspect key files and symbols in a module
+lt map auth
 
-# Save a Pitfall Vaccine that auto-injects when matching errors or files appear
-lt mem lesson "Never run real DB migrations inside unit tests" --trigger "migration" --paths "test/**"
+# Trace references and cross-package impact for a symbol
+lt blast src/auth/token.ts#verifyToken
 
-# Search across sessions, facts, and lessons (English + CJK supported)
+# Create a task with allowed paths and context slices populated from blast radius
+lt task create "Add refresh token rotation" --from-blast src/auth/token.ts#verifyToken
+lt task claim <taskId>
+lt gate <taskId> --mutate
+```
+
+### 2. Shared Memory & Lessons
+
+```bash
+# Pin a project fact (updating the same key preserves history)
+lt mem set auth.token "Refresh tokens must be stored in HttpOnly cookies"
+
+# Record a lesson that triggers on matching error patterns or file paths
+lt mem lesson "Do not run real DB migrations in unit tests" --trigger "migration" --paths "test/**"
+
+# Search sessions, facts, and lessons (English + CJK)
 lt mem search "refresh token"
 
-# After a lesson triggers 3 times, promote it into a deterministic hard rule
+# Promote lessons triggered 3+ times into deterministic rules
 lt mem graduate --apply
 ```
 
-> Add `--global` to save a lesson to your personal cross-repo brain (`~/.lattice/brain.sqlite`). Future repos running `lt init --auto` automatically inherit matching lessons for their tech stack.
+Pass `--global` to store a lesson in `~/.lattice/brain.sqlite`; future repositories initialized with `lt init --auto` automatically inherit lessons matching their detected stack.
 
-### 3. Run Multiple Tasks in Parallel (Mix Frontier & Local Ollama Models)
-
-Configure your preferred model split once, then run `lt wave` with zero flags in any repo:
+### 3. Model Routing & Parallel Waves
 
 ```bash
-# 1. One-time routing setup (interactive wizard; or skip it for zero-config auto-detection)
+# Configure global worker/reviewer routing (optional; auto-detects installed CLIs if omitted)
 lt route
 
-# Optional: route routine L1 tasks to a local Ollama model while keeping L2 on frontier models
+# Register a local Ollama model for routine L1 tasks
 lt route add-driver local-qwen --ollama qwen2.5-coder:14b --set-l1
 
-# 2. Preview conflict-free parallel waves, then run
+# Preview conflict-free parallel waves and execute
 lt wave --dry-run
 lt wave
 ```
 
-Monitor or recover anytime:
+Inspect or recover an active or interrupted run:
 
 ```bash
-lt wave status      # inspect current stage & worktrees
-lt wave resume      # resume from the last checkpoint after an interruption
-lt wave cancel <id> # stop dispatch while keeping worktrees intact for inspection
+lt wave status [runId]   # Show task stages and worktree paths
+lt wave resume [runId]   # Resume from the last saved checkpoint
+lt wave cancel <runId>   # Stop dispatch and keep worktrees for inspection
 ```
 
-### 4. Experiment Safely & Roll Back in One Command
+### 4. Checkpoints & Rollback
 
-Lattice records invisible Git shadow checkpoints (no commit-history clutter, protected from `git gc`):
+Lattice stores shadow checkpoints under `refs/lattice/checkpoints/*`, keeping normal commit history clean and preventing `git gc` pruning:
 
 ```bash
-lt ckpt list                                          # list checkpoints
-lt diff                                               # inspect current diff
-lt fork <ckptId> --reason "try a simpler design"      # record dead-end and branch back
-lt rollback <ckptId> --apply                          # restore a clean checkpoint
+lt ckpt list
+lt diff
+lt fork <ckptId> --reason "switch implementation approach"
+lt rollback <ckptId> --apply
 ```
 
----
-
-## Supported AI Clients & Languages
-
-**7 AI coding clients work out of the box and share one brain:**
-
-| Client              | Native Integration                                         | Default Footprint     |
-| :------------------ | :--------------------------------------------------------- | :-------------------- |
-| **Claude Code**     | Full lifecycle hooks (incl. `PreCompact`) + 3 skills       | ~180 tokens, zero MCP |
-| **Codex CLI**       | `.codex/config.toml` + `.codex/hooks.json` + 3 skills      | ~180 tokens, zero MCP |
-| **Gemini CLI**      | Full lifecycle hooks (incl. `PreCompress`) + 3 skills      | ~180 tokens, zero MCP |
-| **Cursor**          | Shell/file hooks + 3 skills                                | ~180 tokens, zero MCP |
-| **Pi Coding Agent** | Native `.pi/extensions/lattice.ts` + `/lattice-*` commands | ~180 tokens, zero MCP |
-| **Antigravity**     | Native `.agents/plugins/lattice/` workspace plugin         | ~180 tokens, zero MCP |
-| **OpenCode**        | Git `pre-commit` safety net + 3 skills                     | ~180 tokens, zero MCP |
-
-> **Why zero MCP by default?** Dumping dozens of MCP tool schemas into every prompt wastes context and hurts prompt caching. Lattice defaults to fast Hooks + CLI + 3 on-demand skills. If you use a restricted client without shell access, opt in with `lt init --auto --with-mcp` (11 tools).
-
-**Polyglot code intelligence & rule packs (`lt pack scan`)**: TypeScript / JavaScript (including React, Vue, Svelte, `tsconfig` path aliases & monorepos), Python, Go, Rust, Java, Kotlin, C#, Ruby, PHP, Dart, and Swift. Install or share pluggable external skills with `lt skill add <path|url>`.
-
----
-
-## Staying Out of Frontier Models' Way
-
-Not every model needs the same level of hand-holding. Lattice adapts automatically (default: `auto`):
+### 5. Adaptive Mode
 
 ```bash
-lt mode           # inspect current harness mode
-lt mode auto      # default: quiet for frontier models, tighter for local/small models or after 2 failures
-lt mode quiet     # minimal intervention (still keeps a safety floor on sensitive paths)
-lt mode strict    # full guardrails + mutation proofing
+lt mode           # Show current mode
+lt mode auto      # Default: adjusts by model capability and recent failures
+lt mode quiet     # Minimal intervention (keeps baseline floor on sensitive paths)
+lt mode strict    # Full guardrails and mutation checks
 ```
 
-`lt doctor` also audits your `AGENTS.md` / `CLAUDE.md` for bloated or contradictory prompt rules that can degrade strong models.
+## Supported Clients & Languages
 
----
+### Client Integrations
 
-## Maintenance, Upgrades & Clean Uninstall
+| Client              | Integration                                                      |
+| :------------------ | :--------------------------------------------------------------- |
+| **Claude Code**     | Lifecycle hooks (including `PreCompact`) + 3 on-demand skills    |
+| **Codex CLI**       | `.codex/config.toml`, `.codex/hooks.json` + 3 on-demand skills   |
+| **Gemini CLI**      | Lifecycle hooks (including `PreCompress`) + 3 on-demand skills   |
+| **Cursor**          | Shell and file-edit hooks + 3 on-demand skills                   |
+| **Pi Coding Agent** | Native `.pi/extensions/lattice.ts` extension + `/lattice-*` cmds |
+| **Antigravity**     | Native workspace plugin under `.agents/plugins/lattice/`         |
+| **OpenCode**        | Git `pre-commit` gate + 3 on-demand skills                       |
+
+The default installation uses lightweight hooks and skills (~180 tokens) with no MCP server. For clients without shell access, enable the 11-tool MCP server with `lt init --auto --with-mcp`.
+
+### Languages
+
+Code indexing, blast-radius analysis, and rule-pack scanning (`lt pack scan`) support TypeScript / JavaScript (including React, Vue, Svelte, `tsconfig` path aliases, and monorepos), Python, Go, Rust, Java, Kotlin, C#, Ruby, PHP, Dart, and Swift. External skills can be installed with `lt skill add <path|url>`.
+
+## Repository Layout
+
+Repository-level directory:
+
+```text
+.lattice/
+├── lattice.yaml        # Repo config: gate commands, rules, mode (tracked in Git)
+├── specs/              # Living specs and task change specs (tracked in Git)
+├── stream.jsonl        # Append-only event stream with merge=union (tracked in Git)
+└── .local/             # Local SQLite database, logs, runtime state (gitignored)
+```
+
+User-level directory (shared across repositories):
+
+```text
+~/.lattice/
+├── routing.yaml        # Global model routing and default mode
+└── brain.sqlite        # Cross-repository lessons store
+```
+
+## Maintenance & Uninstall
 
 ```bash
-lt doctor --fix   # diagnose & auto-fix configs, event sync, orphaned worktrees & bloated AGENTS.md
-lt self-update    # update global Lattice CLI + shims (--check to inspect first)
-lt upgrade        # refresh repo-managed hooks & skills
-lt uninstall      # cleanly remove only Lattice entries without touching your own configs
+lt doctor --fix   # Check and repair config, event sync, orphaned worktrees, and AGENTS.md bloat
+lt self-update    # Update the global CLI installation (--check to inspect first)
+lt upgrade        # Refresh repository-managed hooks and skills
+lt uninstall      # Remove only Lattice-managed entries while preserving existing config
 ```
 
----
-
-## Deep-Dive Reference (Expand as Needed)
+## Appendix
 
 <details>
-<summary>Full Command Cheatsheet</summary>
+<summary>CLI Reference</summary>
 
-| Group               | Commands                                                                                                              | Purpose                                              |
-| :------------------ | :-------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------- |
-| **Daily**           | `lt init`, `lt next`, `lt status [--all]`, `lt gate`, `lt explain [--pr]`, `lt pr`, `lt ui`                           | 90% of day-to-day usage                              |
-| **Specs**           | `lt spec init\|list\|show\|sync\|validate\|ready\|blast\|stale`                                                       | Living specs & delta validation                      |
-| **Tasks & Waves**   | `lt task create\|list\|ready\|show\|claim\|step\|release\|cancel\|reap`, `lt plan apply`, `lt wave`, `lt merge-queue` | Tasks, YAML DAG plans, parallel waves & serial merge |
-| **Review & Ship**   | `lt submit`, `lt review`, `lt verify`, `lt relay --to <client>`, `lt arena run\|pick`, `lt archive`                   | Cross-model review, handoffs & multi-model races     |
-| **Code & Logs**     | `lt map`, `lt slice`, `lt blast`, `lt run <cmd>`, `lt log search\|read`                                               | Repo map, symbol slicing, blast radius & log search  |
-| **Memory**          | `lt mem set\|facts\|search\|timeline\|get\|export\|lesson\|graduate\|inoculate\|compact`                              | Facts, pitfall vaccines, global brain & compaction   |
-| **Routing & Rules** | `lt mode`, `lt route`, `lt brief`, `lt gate list\|add\|rm`, `lt pack`, `lt skill`                                     | Adaptive mode, model routing, rule packs & skills    |
-| **Time-Travel**     | `lt wt create\|list\|clean`, `lt lock`, `lt ckpt`, `lt diff`, `lt replay`, `lt fork`, `lt rollback`                   | Isolated worktrees, TTL locks & shadow checkpoints   |
-| **Ops & Debug**     | `lt doctor`, `lt stats [--by-model]`, `lt sync`, `lt hook test`, `lt mcp`, `lt completion`                            | Diagnostics, model ROI stats, hook dry-runs          |
+| Group           | Commands                                                                                                              | Description                                            |
+| :-------------- | :-------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------- |
+| **Core**        | `lt init`, `lt next`, `lt status [--all]`, `lt gate`, `lt explain [--pr]`, `lt pr`, `lt ui`                           | Setup, guidance, gate checks, PR export, local UI      |
+| **Specs**       | `lt spec init\|list\|show\|sync\|validate\|ready\|blast\|stale`                                                       | Living specs and change validation                     |
+| **Tasks**       | `lt task create\|list\|ready\|show\|claim\|step\|release\|cancel\|reap`, `lt plan apply`, `lt wave`, `lt merge-queue` | Task lifecycle, YAML DAGs, parallel waves, merge queue |
+| **Review**      | `lt submit`, `lt review`, `lt verify`, `lt relay --to <client>`, `lt arena run\|pick`, `lt archive`                   | Review, verification, handoff, multi-model race        |
+| **Code & Logs** | `lt map`, `lt slice`, `lt blast`, `lt run <cmd>`, `lt log search\|read`                                               | Repo map, slicing, impact tracing, FTS5 log search     |
+| **Memory**      | `lt mem set\|facts\|search\|timeline\|get\|export\|lesson\|graduate\|inoculate\|compact`                              | Facts, lessons, cross-repo sync, compaction            |
+| **Config**      | `lt mode`, `lt route`, `lt brief`, `lt gate list\|add\|rm`, `lt pack`, `lt skill`                                     | Strictness, routing, briefings, rule packs, skills     |
+| **Workspace**   | `lt wt create\|list\|clean`, `lt lock`, `lt ckpt`, `lt diff`, `lt replay`, `lt fork`, `lt rollback`                   | Worktrees, leases, checkpoints, replay                 |
+| **Diagnostics** | `lt doctor`, `lt stats [--by-model]`, `lt sync`, `lt hook test`, `lt mcp`, `lt completion`                            | Diagnostics, per-model stats, sync, hook dry-runs      |
 
-Run `lt <command> --help` for full flags on any command.
+Run `lt <command> --help` for full options on any command.
 
 </details>
 
 <details>
-<summary>Recovery, Merge Conflicts & Safety Guarantees</summary>
+<summary>Operational Notes, Conflicts & Recovery</summary>
 
-- **Interrupted wave runs**: Run `lt wave status [runId]` to inspect every task stage and worktree, then `lt wave resume [runId]` to continue from the saved checkpoint. If an external model call ended with an unknown outcome, inspect the worktree (`git status`), logs, and `lt replay <taskId>` before completing it manually.
-- **Partial merge conflicts**: If one branch conflicts, `lt wave` exits with code 1 and reports `merge_failed`. Dependent tasks pause while unrelated tasks keep running. Inspect waiting tasks with `lt wave plan` and `lt merge-queue --dry-run`, resolve the conflict inside that task's worktree, then run `lt merge-queue` and `lt wave`.
-- **No silent commits or branch switches**: Workers must commit their own changes; if a reused worktree already has uncommitted edits, `lt wave` stops and reports the exact path instead of overwriting or auto-committing your work. `lt merge-queue` requires the target branch to be checked out in the main worktree and never switches branches for you.
-- **Revision-bound approvals**: L2 Review/Verify approvals bind to the exact submitted revision. A clean rebase keeps approvals only when changed paths, file modes, and before/after Git objects still match; after conflict resolution or code edits, follow `lt next` to re-run gate, submit, review, and verify.
-- **Non-code deliverables**: Use `--delivery research` for committed report tasks or `--delivery verification` for executable acceptance checks (`--ac`) with captured logs.
-- **Auditable emergency bypass**: Set `LATTICE_BYPASS=1` or `LATTICE_HOOK_MODE=warn` to bypass hooks temporarily—every bypass is recorded in the event stream and surfaced in `lt explain` / `lt pr`.
-- **State sync & rebuild**: Run `lt sync --check` to compare local SQLite state against `.lattice/stream.jsonl`, `lt sync` to publish queued events and replay additions, and `lt sync --rebuild` only after inspecting and backing up a rewritten history.
+- **Interrupted runs**: Run `lt wave status [runId]` to inspect task stages and worktrees, and `lt wave resume [runId]` to continue from the last checkpoint. If an external model call terminated with an unknown outcome, inspect the worktree (`git status`), logs, and `lt replay <taskId>` before proceeding manually.
+- **Merge conflicts**: When a branch conflicts, `lt wave` exits with code `1` and reports `merge_failed`. Dependent tasks wait while independent tasks continue. Inspect state with `lt wave plan` and `lt merge-queue --dry-run`, resolve conflicts in the task worktree, then run `lt merge-queue` and `lt wave`.
+- **Workspace boundaries**: Workers must commit their own changes. If a reused worktree contains uncommitted edits, `lt wave` stops and reports the path without committing or overwriting user changes. `lt merge-queue` requires the target branch to be checked out in the main worktree and never switches branches automatically.
+- **Revision-bound approvals**: L2 Review/Verify approvals bind to the submitted revision. A clean rebase preserves approvals only when changed paths, file modes, and before/after Git objects match. After conflict resolution or code changes, follow `lt next` to re-run gate, submit, review, and verify.
+- **Non-code deliverables**: Use `--delivery research` for committed report tasks or `--delivery verification` for executable acceptance checks (`--ac`).
+- **Emergency bypass**: Set `LATTICE_BYPASS=1` or `LATTICE_HOOK_MODE=warn` to bypass hooks temporarily. All bypasses are recorded in the event stream and surfaced in `lt explain` and `lt pr`.
+- **State sync and rebuild**: Run `lt sync --check` to verify local SQLite projections against `.lattice/stream.jsonl`, `lt sync` to publish queued events and replay additions, and `lt sync --rebuild` only after inspecting and backing up a rewritten history.
 
 </details>
 
 <details>
-<summary>Verified Performance & Reliability Benchmarks</summary>
+<summary>Benchmarks</summary>
 
-Measured on a temporary repository with 10,000 Git files, 10,000 tasks, 10,000 sessions, 100,000 log lines, and 100,000 state events (Node v24):
+Measured in a temporary repository with 10,000 Git files, 10,000 tasks, 10,000 sessions, 100,000 log lines, and 100,000 state events (Node v24):
 
-| Check                                 | Verified Result                                 | Reproduce with               |
-| :------------------------------------ | :---------------------------------------------- | :--------------------------- |
-| Point lookup (10k tasks)              | P50 **0.08 ms**                                 | `pnpm run bench:reliability` |
-| FTS5 search (10k tasks / 100k logs)   | P50 **0.03 ms**                                 | `pnpm run bench:reliability` |
-| Warm hook fast-path                   | P50 **1.78 ms** (0 failed calls, clean state)   | `pnpm run bench:reliability` |
-| Full SQLite rebuild from 100k events  | **~7 s** (6-table digest verified every pass)   | `pnpm run bench:reliability` |
-| Concurrent multi-process claim stress | **100 / 100 rounds passed** (zero double-claim) | `pnpm run test:claims`       |
-| Local CI suite                        | **48 test files / 258 tests passed**            | `pnpm run ci:local`          |
+| Benchmark                             | Result                               | Command                      |
+| :------------------------------------ | :----------------------------------- | :--------------------------- |
+| Point lookup (10k tasks)              | P50 `0.08 ms`                        | `pnpm run bench:reliability` |
+| FTS5 search (10k tasks / 100k logs)   | P50 `0.03 ms`                        | `pnpm run bench:reliability` |
+| Warm hook fast-path                   | P50 `1.78 ms` (0 failures)           | `pnpm run bench:reliability` |
+| Full SQLite rebuild from 100k events  | ~`7 s` (6-table digest verified)     | `pnpm run bench:reliability` |
+| Concurrent multi-process claim stress | `100 / 100` rounds passed            | `pnpm run test:claims`       |
+| Local CI suite                        | `48` test files / `258` tests passed | `pnpm run ci:local`          |
 
-> Run `pnpm build && pnpm --silent bench:reliability` for full JSON metrics (including empty-Node vs. hook-bundle cold-start controls), or add `--active` to benchmark 10,000 tasks with 1,000 active claims.
+Run `pnpm build && pnpm --silent bench:reliability` for full JSON metrics (including empty-Node vs. hook-bundle cold-start controls), or pass `--active` to benchmark 10,000 tasks with 1,000 active claims.
 
 </details>
-
----
 
 ## License
 
