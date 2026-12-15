@@ -152,14 +152,15 @@ export function registerWave(program: Command, { globalJson, globalCwd }: CliGlo
     .description('Preview conflict-free parallel execution waves for all pending tasks')
     .option('--concurrency <n>', 'Max parallel tasks per wave')
     .option('--exclude-draft', 'Exclude draft L2 tasks from wave planning', false)
-    .action((opts) => {
+    .action((rawOpts, cmd) => {
+      const opts = mergeWaveRunOpts(rawOpts, cmd);
       const { db, paths } = openCtx(globalCwd());
       try {
         const wp = planExecutionWaves(db, {
           includeDraft: !opts.excludeDraft,
           targetBranch: getMergeTargetBranch(paths),
           maxConcurrency: opts.concurrency
-            ? Number.parseInt(opts.concurrency as string, 10)
+            ? Number.parseInt(String(opts.concurrency), 10)
             : undefined,
         });
         printOut(wp, globalJson(), formatWavePlanHuman(wp));

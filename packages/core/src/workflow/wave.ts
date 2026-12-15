@@ -182,6 +182,19 @@ export function getLatestWaveRun(db: DatabaseSync): Record<string, unknown> | nu
   }
 }
 
+function idleReason(plan: ExecutionWavePlan): string {
+  if (plan.awaitingMerge?.length) return 'awaiting_merge';
+  if (plan.totalPending === 0) return 'all_done';
+  if (
+    plan.waves.some((w) =>
+      w.tasks.some((t) => ['reviewing', 'verifying', 'audit_pending'].includes(t.status)),
+    )
+  )
+    return 'awaiting_review';
+  if (plan.unscheduled.length) return 'blocked_dependencies';
+  return 'no_runnable_tasks (active or reserved)';
+}
+
 export function planExecutionWaves(
   db: DatabaseSync,
   opts: WavePlanOptions = {},
@@ -277,10 +290,7 @@ export async function runExecutionWave(
     const runnable = firstWave ? firstWave.tasks.filter((t) => t.runnableNow) : [];
 
     if (runnable.length === 0) {
-      stoppedReason =
-        wavePlan.totalPending === 0
-          ? 'all_done'
-          : 'no_runnable_tasks (waiting on active/draft/blocked)';
+      stoppedReason = idleReason(wavePlan);
       break;
     }
 
@@ -918,7 +928,9 @@ export async function runExecutionWave(
 
     const anySucceeded = outcomes.some((o) => o.status === 'completed');
     if (!autoMerge) {
-      stoppedReason = 'wave_completed_awaiting_merge';
+      stoppedReason = outcomes.some((o) => ['reviewing', 'verifying'].includes(o.finalTaskStatus))
+        ? 'awaiting_review'
+        : 'wave_completed_awaiting_merge';
       break;
     }
     if (!anySucceeded || (mergeReport && mergeReport.mergedCount === 0)) {
@@ -938,8 +950,7 @@ export async function runExecutionWave(
     stoppedReason = 'awaiting_merge';
   }
   if (stoppedReason === 'all_done' && finalPlan.totalPending > 0) {
-    stoppedReason =
-      wavesExecuted.length >= maxWaves ? 'max_waves_reached' : 'pending_tasks_remaining';
+    stoppedReason = wavesExecuted.length >= maxWaves ? 'max_waves_reached' : 'awaiting_spec_ready';
   }
   const finishedAt = nowIso();
   const summary: WaveRunSummary = {

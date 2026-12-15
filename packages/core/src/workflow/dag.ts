@@ -185,6 +185,19 @@ export function computeExecutionWaves(
     return true;
   });
 
+  const reservations = pending.filter((t) =>
+    ['claimed', 'in_progress', 'rework', 'gated'].includes(t.status),
+  );
+  const runnableIds = new Set(
+    pending
+      .filter(
+        (t) =>
+          (t.status === 'open' || t.status === 'ready') &&
+          t.dependsOn.every((id) => completed.has(id)) &&
+          !reservations.some((active) => tasksHaveFileConflict(t, active)),
+      )
+      .map((t) => t.id),
+  );
   const remaining = new Map(pending.map((t) => [t.id, t]));
   const scheduled = new Set<string>(completed);
   const waves: ExecutionWave[] = [];
@@ -221,6 +234,11 @@ export function computeExecutionWaves(
     const frontier = [...remaining.values()]
       .filter((t) => t.dependsOn.every((depId) => scheduled.has(depId)))
       .sort((a, b) => {
+        // Keep the forecast for later waves, but never displace runnable work in the first.
+        if (waveIndex === 1) {
+          const priority = Number(runnableIds.has(b.id)) - Number(runnableIds.has(a.id));
+          if (priority) return priority;
+        }
         const depthDiff = getCriticalDepth(b.id) - getCriticalDepth(a.id);
         if (depthDiff !== 0) return depthDiff;
         const fanDiff = (dependents.get(b.id)?.length ?? 0) - (dependents.get(a.id)?.length ?? 0);
@@ -287,10 +305,7 @@ export function computeExecutionWaves(
       status: t.status,
       dependsOn: t.dependsOn,
       allowGlobs: t.allowGlobs,
-      runnableNow:
-        waveIndex === 1 &&
-        (t.status === 'open' || t.status === 'ready') &&
-        t.dependsOn.every((depId) => completed.has(depId)),
+      runnableNow: waveIndex === 1 && runnableIds.has(t.id),
       deferredByConflictWith: [...(deferredReasons.get(t.id) ?? [])],
     }));
 
