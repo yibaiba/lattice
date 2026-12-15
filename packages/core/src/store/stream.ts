@@ -1,8 +1,11 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
-  StreamEventSchema,
+  TaskStatusSchema,
+  DeliverySchema,
+  GateReportSchema,
+  VerdictRecordSchema,
+  SessionMemorySchema,
+  LessonRecordSchema,
   type AcceptanceCriterion,
   type GateReport,
   type LessonRecord,
@@ -13,18 +16,13 @@ import {
   type SessionMemory,
   type StreamEvent,
   type StreamEventType,
-  type SyncMode,
   type TaskRecord,
   type TaskStatus,
   type TaskStep,
   type VerdictRecord,
 } from '../schema/index.js';
-import { withFileLock } from '../util/file-lock.js';
-import { sha256 } from '../util/hash.js';
-import { eventId, nowIso } from '../util/id.js';
-import { getMeta, setMeta, withTransaction } from './db.js';
-
 export interface AppendEventInput {
+  leaseId?: string | null;
   type: StreamEventType;
   taskId?: string;
   actor: string;
@@ -38,8 +36,8 @@ export interface AppendEventInput {
 export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
   const inserted = db
     .prepare(
-      `INSERT OR IGNORE INTO events(event_id, ts, type, task_id, actor, role, payload_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO events(event_id, ts, type, task_id, actor, role, payload_json,origin_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       evt.eventId,
@@ -49,6 +47,7 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
       evt.actor,
       evt.role,
       JSON.stringify(evt.payload),
+      evt.origin ? JSON.stringify(evt.origin) : null,
     );
 
   if (inserted.changes === 0) {
@@ -56,6 +55,35 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
   }
 
   const p = evt.payload;
+  if (evt.type.startsWith('task.') && evt.type !== 'task.gated' && !evt.taskId)
+    throw new Error('Missing task ID');
+  if (evt.type === 'task.created' && p.id !== undefined && p.id !== evt.taskId)
+    throw new Error('Task ID mismatch');
+  if (evt.type === 'task.transitioned') TaskStatusSchema.parse(p.status);
+  if (evt.type === 'task.gated' && GateReportSchema.parse(p.report).taskId !== evt.taskId)
+    throw new Error('Gate ID mismatch');
+  if (evt.type === 'task.verdict' && VerdictRecordSchema.parse(p.verdict).taskId !== evt.taskId)
+    throw new Error('Verdict task mismatch');
+  if (evt.type === 'memory.state' && (!p.topicKey || typeof p.value !== 'string'))
+    throw new Error('Invalid state event');
+  if (evt.type === 'memory.session') SessionMemorySchema.parse(p.session);
+  if (evt.type === 'memory.lesson') LessonRecordSchema.parse(p.lesson);
+  if (p.nextStatus !== undefined) TaskStatusSchema.parse(p.nextStatus);
+  if (p.delivery !== undefined) DeliverySchema.parse(p.delivery);
+
+  if (evt.taskId && evt.type.startsWith('task.')) {
+    const prior = db
+      .prepare(
+        "SELECT event_id FROM events WHERE task_id=? AND type LIKE 'task.%' AND rowid<? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(evt.taskId, inserted.lastInsertRowid);
+    if (evt.origin && evt.origin.parent !== (prior?.event_id ?? null))
+      throw new Error('Conflicting history for ' + evt.taskId);
+    if (evt.type === 'task.created' ? !!prior : !prior)
+      throw new Error('Invalid task history for ' + evt.taskId);
+  }
+  if (p.status !== undefined && evt.type.startsWith('task.')) TaskStatusSchema.parse(p.status);
+
   switch (evt.type) {
     case 'task.created': {
       const id = String(p.id ?? evt.taskId ?? '');
@@ -99,6 +127,8 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
         evt.ts,
         evt.ts,
       );
+      if (p.delivery)
+        db.prepare('UPDATE tasks SET delivery=? WHERE id=?').run(String(p.delivery), id);
       break;
     }
 
@@ -108,7 +138,7 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
       db.prepare(
         `UPDATE tasks SET
            status = ?,
-           assignee = ?,
+           lease_id = ?, last_gate_passed=0, assignee = ?,
            assignee_model = ?,
            claim_expires_at = ?,
            last_heartbeat_at = ?,
@@ -122,6 +152,7 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
          WHERE id = ?`,
       ).run(
         String(p.status ?? 'in_progress'),
+        evt.eventId,
         evt.actor,
         typeof p.modelFamily === 'string' ? p.modelFamily : 'other',
         typeof p.claimExpiresAt === 'string' ? p.claimExpiresAt : null,
@@ -163,7 +194,7 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
       db.prepare(
         `UPDATE tasks SET
            status = ?,
-           assignee = NULL,
+           lease_id=NULL, assignee = NULL,
            assignee_model = NULL,
            claim_expires_at = NULL,
            last_heartbeat_at = NULL,
@@ -179,7 +210,7 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
       db.prepare(
         `UPDATE tasks SET
            status = 'cancelled',
-           assignee = NULL,
+           lease_id=NULL, assignee = NULL,
            assignee_model = NULL,
            claim_expires_at = NULL,
            last_heartbeat_at = NULL,
@@ -343,6 +374,11 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
         JSON.stringify(v.findings),
         v.createdAt,
       );
+      if (v.verificationSource)
+        db.prepare('UPDATE verdicts SET verification_source=? WHERE id=?').run(
+          v.verificationSource,
+          v.id,
+        );
       const nextStatus = typeof p.nextStatus === 'string' ? p.nextStatus : undefined;
       const rejectInc = v.decision === 'reject' ? 1 : 0;
       db.prepare(
@@ -501,169 +537,7 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
   }
 }
 
-const STREAM_HEAD_BYTES = 512;
-
-export function getStreamLockPath(streamPath: string): string {
-  return `${streamPath}.lock`;
-}
-
-export function computeStreamHeadSha(
-  streamPath: string,
-  maxBytes = STREAM_HEAD_BYTES,
-): { sha: string; bytes: number } {
-  if (!fs.existsSync(streamPath) || maxBytes <= 0) return { sha: '', bytes: 0 };
-  const fd = fs.openSync(streamPath, 'r');
-  try {
-    const buf = Buffer.alloc(maxBytes);
-    const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
-    return { sha: sha256(buf.subarray(0, bytesRead)), bytes: bytesRead };
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-export function recordStreamSyncMeta(db: DatabaseSync, streamPath: string): void {
-  try {
-    const st = fs.statSync(streamPath);
-    const head = computeStreamHeadSha(streamPath, STREAM_HEAD_BYTES);
-    setMeta(db, 'stream_size', String(st.size));
-    setMeta(db, 'stream_offset', String(st.size));
-    setMeta(db, 'stream_mtime', String(st.mtimeMs));
-    setMeta(db, 'stream_head_sha', head.sha);
-    setMeta(db, 'stream_head_len', String(head.bytes));
-  } catch {
-    // Non-fatal
-  }
-}
-
-export function appendEvent(
-  db: DatabaseSync,
-  streamPath: string,
-  syncMode: SyncMode,
-  input: AppendEventInput,
-): StreamEvent {
-  const evt: StreamEvent = {
-    eventId: eventId(),
-    ts: nowIso(),
-    type: input.type,
-    taskId: input.taskId,
-    actor: input.actor,
-    role: input.role ?? 'implementer',
-    payload: input.payload,
-  };
-
-  withTransaction(db, () => {
-    applyEventToDb(db, evt);
-  });
-
-  if (syncMode === 'git') {
-    fs.mkdirSync(path.dirname(streamPath), { recursive: true });
-    withFileLock(getStreamLockPath(streamPath), () => {
-      const prevSize = fs.existsSync(streamPath) ? fs.statSync(streamPath).size : 0;
-      const recordedOffset = Number.parseInt(getMeta(db, 'stream_offset') ?? '-1', 10);
-      fs.appendFileSync(streamPath, JSON.stringify(evt) + '\n', 'utf8');
-      // Only advance stream_offset directly if no concurrent writer appended bytes before us
-      if (recordedOffset === prevSize || prevSize === 0) {
-        recordStreamSyncMeta(db, streamPath);
-      }
-    });
-  }
-
-  return evt;
-}
-
-/**
- * Ultra-fast (<0.2ms when unchanged) incremental replay of stream.jsonl into SQLite.
- * Uses byte-offset tail reads for append-only growth and automatically falls back to full replay
- * after compaction, git pull rewrites, or `--force`.
- */
-export function ensureSynced(
-  db: DatabaseSync,
-  streamPath: string,
-  force = false,
-): { replayed: number; skipped: boolean; mode?: 'skipped' | 'incremental' | 'full' } {
-  if (!fs.existsSync(streamPath)) {
-    return { replayed: 0, skipped: true, mode: 'skipped' };
-  }
-  const st = fs.statSync(streamPath);
-  const prevOffset = Number.parseInt(
-    getMeta(db, 'stream_offset') ?? getMeta(db, 'stream_size') ?? '-1',
-    10,
-  );
-  const prevMtime = getMeta(db, 'stream_mtime');
-  const prevHeadSha = getMeta(db, 'stream_head_sha') ?? '';
-  const prevHeadLen = Number.parseInt(getMeta(db, 'stream_head_len') ?? '0', 10);
-
-  if (!force && prevOffset === st.size && prevMtime === String(st.mtimeMs)) {
-    return { replayed: 0, skipped: true, mode: 'skipped' };
-  }
-
-  const checkHead =
-    prevHeadLen > 0 ? computeStreamHeadSha(streamPath, prevHeadLen) : { sha: '', bytes: 0 };
-  const canTail =
-    !force &&
-    prevOffset > 0 &&
-    st.size > prevOffset &&
-    prevHeadLen > 0 &&
-    prevHeadSha.length > 0 &&
-    checkHead.bytes === prevHeadLen &&
-    checkHead.sha === prevHeadSha;
-
-  const headNow = computeStreamHeadSha(streamPath, STREAM_HEAD_BYTES);
-
-  let raw = '';
-  let syncMode: 'incremental' | 'full' = 'full';
-
-  if (canTail) {
-    const deltaBytes = st.size - prevOffset;
-    const buf = Buffer.alloc(deltaBytes);
-    const fd = fs.openSync(streamPath, 'r');
-    try {
-      const readLen = fs.readSync(fd, buf, 0, deltaBytes, prevOffset);
-      raw = buf.subarray(0, readLen).toString('utf8');
-    } finally {
-      fs.closeSync(fd);
-    }
-    syncMode = 'incremental';
-  } else {
-    raw = fs.readFileSync(streamPath, 'utf8');
-  }
-
-  const parsedEvents: StreamEvent[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try {
-      const res = StreamEventSchema.safeParse(JSON.parse(line));
-      if (res.success) parsedEvents.push(res.data);
-    } catch {
-      // Skip malformed line without crashing
-    }
-  }
-
-  parsedEvents.sort((a, b) => {
-    const t = a.ts.localeCompare(b.ts);
-    return t !== 0 ? t : a.eventId.localeCompare(b.eventId);
-  });
-
-  let replayed = 0;
-  withTransaction(db, () => {
-    for (const evt of parsedEvents) {
-      const exists = db.prepare('SELECT 1 FROM events WHERE event_id = ?').get(evt.eventId);
-      if (!exists) {
-        applyEventToDb(db, evt);
-        replayed += 1;
-      }
-    }
-    setMeta(db, 'stream_size', String(st.size));
-    setMeta(db, 'stream_offset', String(st.size));
-    setMeta(db, 'stream_mtime', String(st.mtimeMs));
-    setMeta(db, 'stream_head_sha', headNow.sha);
-    setMeta(db, 'stream_head_len', String(headNow.bytes));
-  });
-
-  return { replayed, skipped: false, mode: syncMode };
-}
-
+export * from './journal.js';
 export function rowToTask(row: Record<string, unknown>): TaskRecord {
   return {
     id: String(row.id),
@@ -693,6 +567,8 @@ export function rowToTask(row: Record<string, unknown>): TaskRecord {
     },
     assignee: row.assignee ? String(row.assignee) : null,
     assigneeModel: row.assignee_model ? (String(row.assignee_model) as ModelFamily) : null,
+    leaseId: row.lease_id ? String(row.lease_id) : null,
+    delivery: row.delivery as TaskRecord['delivery'],
     claimExpiresAt: row.claim_expires_at ? String(row.claim_expires_at) : null,
     lastHeartbeatAt: row.last_heartbeat_at ? String(row.last_heartbeat_at) : null,
     lastImplementer: row.last_implementer ? String(row.last_implementer) : null,

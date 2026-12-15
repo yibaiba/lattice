@@ -135,6 +135,9 @@ lt ui
 
 ### 工作树、审批与恢复
 
+- 自动开发任务默认使用 `--delivery implementation`，需要提交有效文件差异。调研任务用 `--delivery research` 提交报告，纯验收任务用 `--delivery verification` 并配置可执行的 AC 验证命令。批量计划使用同名 `delivery` 字段。
+- L2 默认允许 Wave 在 Gate 和 Review 通过后自动验证。需要独立验证时，在 `.lattice/lattice.yaml` 设置 `requireIndependentVerify: true`，由区别于实现者和审查者的第三位参与者执行 Verify。
+- `lt sync --check` 对照事件历史检查本地状态，`lt sync` 发布积压事件并同步新增记录。历史被改写时，先核对并备份事件文件，再用 `lt sync --rebuild` 重建业务状态。损坏行须先修复。共享同一状态库的进程可以互斥认领，离线分支的冲突需在同步时解决。
 - `lt wave` 和 `lt arena run` 要求 Worker 自行提交修改。自定义 `--cmd-override` 脚本也要完成这一步。已有任务工作树含未提交修改时，Wave 会在启动 Worker 前报告路径并保留现场。先用 `lt wt list` 找到目录，再在该目录中运行 `git status --short` 检查。处理完自己的修改后，用 `lt next` 查看下一步。
 - 冲突处理脚本（`--resolve-cmd`）需要显式暂存已解决的文件及必要的配套改动。由队列继续 Rebase。L1/L2 工作树丢失时，队列会重新创建工作树并执行集成门禁。`--no-cleanup` 可在成功合并后保留工作树。
 - L2 审批绑定提交审核时的版本。纯 Rebase 仅在文件路径、模式和变更前后的对象都一致时沿用审批。解决冲突或改变实现后，按 `lt next` 的提示重新运行门禁、提交任务并完成 Review 和 Verify。

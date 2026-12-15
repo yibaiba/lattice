@@ -44,6 +44,7 @@ import {
   diffSinceCheckpoint,
   formatPrDescription,
   ensureSynced,
+  inspectStream,
   finishSessionHandoff,
   forkFromCheckpoint,
   GateCommandSchema,
@@ -458,6 +459,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
 
   taskCmd
     .command('create <title>')
+    .option('--delivery <kind>', 'implementation, research or verification')
     .option('--id <id>', 'Custom task ID')
     .option('--rigor <level>', 'Rigor level: L0|L1|L2')
     .option('--domain <name>', 'Living spec domain name')
@@ -519,6 +521,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
         }
 
         const task = createTask(db, paths, config, {
+          delivery: opts.delivery,
           id: opts.id as string | undefined,
           title,
           rigor: opts.rigor as Rigor | undefined,
@@ -2753,6 +2756,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           testCommand: opts.testCmd as string | undefined,
           timeoutSec: Number.parseInt(opts.timeout as string, 10),
         });
+        if (!res.winner) process.exitCode = 1;
         printOut(
           res,
           globalJson(),
@@ -2812,12 +2816,23 @@ export async function runMainCli(argv: string[]): Promise<void> {
 
   program
     .command('sync')
-    .description('Force replay stream.jsonl into local SQLite')
-    .action(() => {
-      const { paths, db } = openCtx(globalCwd());
+    .description('Sync event history into local SQLite')
+    .option('--check', 'Validate history and projections')
+    .option('--rebuild', 'Rebuild replayable projections')
+    .action((opts) => {
+      const { paths, db, config } = openCtx(globalCwd(), false);
       try {
-        const res = ensureSynced(db, paths.streamPath, true);
-        printOut(res, globalJson(), `Synced stream.jsonl (replayed ${res.replayed} new event(s))`);
+        if (opts.check && opts.rebuild) throw new Error('Choose --check or --rebuild');
+        const local = config.syncMode !== 'git';
+        const res =
+          opts.check || opts.rebuild || local
+            ? inspectStream(db, paths.streamPath, { local, rebuild: opts.rebuild })
+            : ensureSynced(db, paths.streamPath);
+        printOut(
+          res,
+          globalJson(),
+          `${opts.check ? 'Checked' : 'Synced'} ${res.replayed} event(s)`,
+        );
       } finally {
         db.close();
       }

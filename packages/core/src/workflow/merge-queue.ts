@@ -311,6 +311,7 @@ function finishMerge(queue: MergeQueue, work: MergeWork, conflictResolved?: bool
     target: work.base,
     candidate,
     resolved: conflictResolved,
+    requireIndependentVerify: queue.config.requireIndependentVerify,
   });
   if (stale) {
     transitionTask(queue.db, queue.paths, queue.config, task.id, 'rework', queue.actor, 'merger');

@@ -1,3 +1,6 @@
+import { DeliverySchema } from '../schema/index.js';
+import { specBatch } from '../store/spec-batch.js';
+import { eventTransaction } from '../store/index.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -11,7 +14,7 @@ import type {
   TaskStatus,
   TaskStep,
 } from '../schema/index.js';
-import { getChangeFilePath, writeChangeDocument } from '../specs/index.js';
+import { getChangeFilePath, renderChangeDocument } from '../specs/index.js';
 import { appendEvent, getTaskById, listAllTasks } from '../store/index.js';
 import {
   getHeadSha,
@@ -32,6 +35,7 @@ export function withCreationLock<T>(paths: RepoPaths, fn: () => T): T {
   return withFileLock(path.join(paths.localDir, 'create-task.lock'), fn);
 }
 export interface CreateTaskParams {
+  delivery?: TaskRecord['delivery'];
   id?: string;
   title: string;
   rigor?: Rigor;
@@ -57,11 +61,44 @@ export function createTask(
   config: LatticeConfig,
   params: CreateTaskParams,
 ): TaskRecord {
-  return withCreationLock(paths, () => createLocked({ db, paths, config }, params));
+  return createBatch({ db, paths, config }, (batch) =>
+    createLocked({ db, paths, config, batch }, params),
+  );
+}
+export function createBatch<T>(
+  { db, paths, config }: { db: DatabaseSync; paths: RepoPaths; config: LatticeConfig },
+  fn: (batch: ReturnType<typeof specBatch>) => T,
+) {
+  return withCreationLock(paths, () => {
+    const batch = specBatch(db, paths);
+    try {
+      return eventTransaction(
+        db,
+        { streamPath: paths.streamPath, syncMode: config.syncMode },
+        () => {
+          const result = fn(batch);
+          batch.publish();
+          return result;
+        },
+      );
+    } finally {
+      batch.finish();
+    }
+  });
 }
 
 export function createLocked(
-  { db, paths, config }: { db: DatabaseSync; paths: RepoPaths; config: LatticeConfig },
+  {
+    db,
+    paths,
+    config,
+    batch,
+  }: {
+    batch: ReturnType<typeof specBatch>;
+    db: DatabaseSync;
+    paths: RepoPaths;
+    config: LatticeConfig;
+  },
   params: CreateTaskParams,
 ): TaskRecord {
   const id = params.id ?? shortId('lt');
@@ -109,7 +146,7 @@ export function createLocked(
   let specPath: string | null = null;
   let specHash: string | null = null;
   if (rigor !== 'L0') {
-    const doc = writeChangeDocument(paths, {
+    const doc = renderChangeDocument(paths, {
       id,
       title: params.title,
       rigor,
@@ -126,6 +163,7 @@ export function createLocked(
       nonGoals: params.nonGoals,
       deltaMarkdown: params.deltaMarkdown,
     });
+    batch.stage(id, doc);
     specPath = normalizeRelPath(path.relative(path.dirname(paths.latticeDir), doc.filePath));
     specHash = doc.hash;
   }
@@ -143,6 +181,7 @@ export function createLocked(
       title: params.title,
       rigor,
       status: initialStatus,
+      delivery: DeliverySchema.parse(params.delivery ?? 'implementation'),
       domain: params.domain ?? null,
       baseSha,
       specPath,

@@ -1,8 +1,9 @@
+import { recoverSpecs } from './spec-batch.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const DDL = `
 PRAGMA journal_mode = WAL;
@@ -14,6 +15,7 @@ CREATE TABLE IF NOT EXISTS meta (
   value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS event_outbox (event_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
   event_id TEXT PRIMARY KEY,
   ts TEXT NOT NULL,
@@ -305,15 +307,17 @@ export function openStateDb(dbPath: string): DatabaseSync {
   }
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA busy_timeout = 5000;');
-  if (existed) {
+  if (
+    existed &&
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").get() &&
+    getMeta(db, 'schema_version') === String(SCHEMA_VERSION)
+  ) {
     try {
-      const row = db.prepare('SELECT value FROM meta WHERE key = ?').get('schema_version') as
-        { value: string } | undefined;
-      if (row?.value === String(SCHEMA_VERSION)) {
-        return db;
-      }
-    } catch {
-      // Fall through to initialize schema
+      recoverSpecs(db, dbPath);
+      return db;
+    } catch (error) {
+      db.close();
+      throw error;
     }
   }
   db.exec(DDL);
@@ -324,19 +328,28 @@ export function openStateDb(dbPath: string): DatabaseSync {
       if (!cols.some((c) => c.name === col)) {
         db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddlSpec}`);
       }
-    } catch {
-      // Ignore if fresh table
+    } catch (error) {
+      throw new Error('Migration failed: ' + table + '.' + col, { cause: error });
     }
   };
-  ensureColumn('memory_state', 'valid_from', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('log_runs', 'tree_sha', 'TEXT');
-  ensureColumn('hook_events', 'model_family', "TEXT NOT NULL DEFAULT 'other'");
-  ensureColumn('tasks', 'claim_expires_at', 'TEXT');
-  ensureColumn('tasks', 'last_heartbeat_at', 'TEXT');
-  db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run(
-    'schema_version',
-    String(SCHEMA_VERSION),
-  );
+  withTransaction(db, () => {
+    ensureColumn('events', 'origin_json', 'TEXT');
+    ensureColumn('tasks', 'lease_id', 'TEXT');
+    ensureColumn('tasks', 'delivery', "TEXT NOT NULL DEFAULT 'implementation'");
+    ensureColumn('verdicts', 'verification_source', "TEXT NOT NULL DEFAULT 'legacy'");
+    ensureColumn('memory_state', 'valid_from', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn('log_runs', 'tree_sha', 'TEXT');
+    ensureColumn('hook_events', 'model_family', "TEXT NOT NULL DEFAULT 'other'");
+    ensureColumn('tasks', 'claim_expires_at', 'TEXT');
+    ensureColumn('tasks', 'last_heartbeat_at', 'TEXT');
+    db.exec(`UPDATE tasks SET lease_id=(SELECT event_id FROM events WHERE task_id=tasks.id AND type='task.claimed' ORDER BY rowid DESC LIMIT 1) WHERE assignee IS NOT NULL AND lease_id IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS event_source_seq ON events(json_extract(origin_json,'$.source'),json_extract(origin_json,'$.seq')) WHERE origin_json IS NOT NULL;`);
+
+    db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run(
+      'schema_version',
+      String(SCHEMA_VERSION),
+    );
+  });
   return db;
 }
 

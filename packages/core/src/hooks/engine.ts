@@ -415,7 +415,17 @@ function handlePreTool(
 
   // Track tool call budget & silently renew claim heartbeat if task is active
   if (task) {
-    heartbeatTask(db, task.id, config.budget.defaultClaimTtlSec);
+    if (
+      !process.env.LATTICE_ARENA_CANDIDATE &&
+      (task.assignee === identity.actor || process.env.LATTICE_LEASE_ID)
+    )
+      heartbeatTask(
+        db,
+        task.id,
+        config.budget.defaultClaimTtlSec,
+        false,
+        process.env.LATTICE_LEASE_ID ?? task.leaseId,
+      );
     const budgetKey = `budget:${task.id}`;
     const cur = getCounter(db, budgetKey);
     const nextCount = cur.count + 1;

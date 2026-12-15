@@ -1,3 +1,6 @@
+import { isHarnessScaffoldPath } from '../gates/boundary.js';
+import { deliveryEvidence } from './delivery.js';
+import { controlPlanePathsForWorktree } from './worktree-paths.js';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,6 +23,9 @@ import type {
 import { getMeta, getTaskById, setMeta } from '../store/index.js';
 import {
   getDiffFiles,
+  isWorkingTreeClean,
+  loadConfig,
+  shortId,
   getHeadSha,
   loadRoutingConfig,
   nowIso,
@@ -52,6 +58,7 @@ export interface RelayCommandSpec {
 }
 
 export interface RunRelayOptions {
+  leaseId?: string | null;
   taskId: string;
   target: RelayTarget;
   mode: RelayMode;
@@ -599,14 +606,11 @@ function invokeHeadlessAgentAsync(
     child.on('error', (err) => finish(1, err.message));
     child.on('close', (code) => finish(code));
 
-    try {
-      if (shellCmd) {
-        child.stdin?.write(prompt);
-      }
-      child.stdin?.end();
-    } catch {
-      // Ignore broken pipe if child exited early
-    }
+    // Short-lived commands can exit before reading stdin. Their exit code is authoritative.
+    child.stdin?.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code !== 'EPIPE') finish(1, err.message);
+    });
+    child.stdin?.end(shellCmd ? prompt : undefined);
   });
 }
 
@@ -658,6 +662,7 @@ function finalizeRelayOutcome(
     const recorded = recordVerdict(db, paths, config, {
       taskId: opts.taskId,
       kind: opts.mode,
+      leaseId: opts.leaseId,
       decision: parsed.decision,
       actor,
       role: opts.mode === 'review' ? 'reviewer' : 'verifier',
@@ -737,6 +742,7 @@ export async function runCrossModelRelayAsync(
     opts.commandOverride,
     {
       LATTICE_TASK_ID: opts.taskId,
+      ...(opts.leaseId ? { LATTICE_LEASE_ID: opts.leaseId } : {}),
       ...(effectiveProfile ? { LATTICE_PROFILE: effectiveProfile } : {}),
       ...(opts.extraEnv ?? {}),
     },
@@ -791,6 +797,7 @@ export function runCrossModelRelay(
     opts.commandOverride,
     {
       LATTICE_TASK_ID: opts.taskId,
+      ...(opts.leaseId ? { LATTICE_LEASE_ID: opts.leaseId } : {}),
       ...(effectiveProfile ? { LATTICE_PROFILE: effectiveProfile } : {}),
       ...(opts.extraEnv ?? {}),
     },
@@ -860,14 +867,39 @@ function scoreArenaCandidate(
 ): ArenaCandidateScore {
   const wtPaths = resolveRepoPaths(wtPath);
   const pending = pendingWorkerEdits(wtPath);
-  if (pending) throw new Error(pending);
-  const gateReport = runDeterministicGate(db, wtPaths, config, {
-    taskId: task.id,
-    baseRef,
-    quick: false,
-    actor: `arena-${safeName}`,
-  });
-
+  const failure = relayRes.exitCode !== 0 ? 'Worker exited ' + relayRes.exitCode : pending;
+  const gateReport: GateReport = failure
+    ? {
+        id: shortId('arena'),
+        headSha: getHeadSha(wtPath),
+        taskId: task.id,
+        baseRef,
+        passed: false,
+        issues: [],
+        acResults: [],
+        escapes: [],
+        touchedFiles: [],
+        durationMs: 0,
+        createdAt: nowIso(),
+      }
+    : runDeterministicGate(db, wtPaths, config, {
+        taskId: task.id,
+        baseRef,
+        candidateId: task.id + '-arena-' + safeName,
+        actor: 'arena-' + safeName,
+      });
+  if (
+    failure ||
+    (gateReport.passed && !deliveryEvidence(wtPaths, { ...task, baseSha: baseRef }, gateReport))
+  ) {
+    gateReport.passed = false;
+    gateReport.issues.push({
+      severity: 'block',
+      ruleId: 'candidate-delivery',
+      message: failure || 'Missing delivery evidence',
+      gate: 'arena',
+    });
+  }
   let killScore = 100;
   if (opts.mutate && gateReport.passed) {
     const mut = runTargetedMutationProbe(db, wtPaths, config, {
@@ -932,15 +964,16 @@ export async function runModelArenaAsync(
 ): Promise<ArenaReport> {
   const task = getTaskById(db, opts.taskId);
   if (!task) throw new Error(`Task not found: ${opts.taskId}`);
+  const arenaId = shortId('arena');
   const baseRef = paths.isGitRepo ? getHeadSha(paths.mainRepoRoot) : (task.baseSha ?? 'HEAD');
   const concurrency = Math.max(1, opts.concurrency ?? opts.candidates.length);
 
   // 1. Prepare worktrees sequentially to avoid git ref/worktree lock contention
   const prepared = opts.candidates.map((cand) => {
     const safeName = cand.name.replace(/[^a-zA-Z0-9._-]/g, '-');
-    const branch = `lattice/arena/${task.id}/${safeName}`;
+    const branch = `lattice/arena/${task.id}/${arenaId}/${safeName}`;
     const wt = createManagedWorktree(db, paths, config, {
-      taskId: `${task.id}-arena-${safeName}`,
+      taskId: `${task.id}-${arenaId}-${safeName}`,
       role: 'implementer',
       actor: `arena-${safeName}`,
       branch,
@@ -992,7 +1025,7 @@ export async function runModelArenaAsync(
     ),
   );
 
-  results.sort((a, b) => b.score - a.score);
+  results.sort((a, b) => Number(b.gatePassed) - Number(a.gatePassed) || b.score - a.score);
   const winner = results[0]?.gatePassed ? results[0].name : null;
 
   const report: ArenaReport = { taskId: task.id, winner, candidates: results };
@@ -1017,14 +1050,15 @@ export function runModelArena(
 ): ArenaReport {
   const task = getTaskById(db, opts.taskId);
   if (!task) throw new Error(`Task not found: ${opts.taskId}`);
+  const arenaId = shortId('arena');
   const baseRef = paths.isGitRepo ? getHeadSha(paths.mainRepoRoot) : (task.baseSha ?? 'HEAD');
   const results: ArenaCandidateScore[] = [];
 
   for (const cand of opts.candidates) {
     const safeName = cand.name.replace(/[^a-zA-Z0-9._-]/g, '-');
-    const branch = `lattice/arena/${task.id}/${safeName}`;
+    const branch = `lattice/arena/${task.id}/${arenaId}/${safeName}`;
     const wt = createManagedWorktree(db, paths, config, {
-      taskId: `${task.id}-arena-${safeName}`,
+      taskId: `${task.id}-${arenaId}-${safeName}`,
       role: 'implementer',
       actor: `arena-${safeName}`,
       branch,
@@ -1036,6 +1070,7 @@ export function runModelArena(
       target: cand.target,
       mode: 'implement',
       phase: 'arena',
+      extraEnv: { LATTICE_ARENA_CANDIDATE: safeName },
       actor: `arena-${safeName}`,
       timeoutSec: opts.timeoutSec ?? 180,
       commandOverride: cand.commandOverride,
@@ -1058,7 +1093,7 @@ export function runModelArena(
     );
   }
 
-  results.sort((a, b) => b.score - a.score);
+  results.sort((a, b) => Number(b.gatePassed) - Number(a.gatePassed) || b.score - a.score);
   const winner = results[0]?.gatePassed ? results[0].name : null;
 
   const report: ArenaReport = { taskId: task.id, winner, candidates: results };
@@ -1090,16 +1125,29 @@ export function pickArenaWinner(
     throw new Error(`Candidate ${winnerName} needs a passing gate on its current commit.`);
   const pending = pendingWorkerEdits(chosen.worktreePath);
   if (pending) throw new Error(pending);
-  const mergeRes = runGit(paths.worktreeRoot, ['merge', '--no-edit', chosen.gateReport.headSha]);
+  const task = getTaskById(db, taskId);
+  if (!task) throw new Error('Task unavailable: ' + taskId);
+  const root = task.worktreePath ?? paths.worktreeRoot;
+  const work = controlPlanePathsForWorktree(paths, resolveRepoPaths(root));
+  const dirty = isWorkingTreeClean(root).dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
+  if (dirty.length) throw new Error('Uncommitted files in task worktree: ' + dirty.join(', '));
+  const mergeRes = runGit(root, ['merge', '--ff-only', chosen.gateReport.headSha]);
   if (!mergeRes.ok) {
     throw new Error(
       `Failed to merge winner branch ${chosen.branch}: ${mergeRes.stderr || mergeRes.stdout}`,
     );
   }
 
+  const formal = runDeterministicGate(db, work, loadConfig(paths), {
+    taskId,
+    actor: task.assignee ?? 'arena-pick',
+  });
+  if (!formal.passed || !deliveryEvidence(work, task, formal))
+    throw new Error('Formal delivery check failed for ' + taskId);
   let cleaned = 0;
   for (const c of report.candidates) {
-    const res = cleanManagedWorktree(db, paths, `${taskId}-arena-${c.name}`);
+    if (pendingWorkerEdits(c.worktreePath)) continue;
+    const res = cleanManagedWorktree(db, paths, c.worktreePath);
     cleaned += res.removed.length;
   }
 

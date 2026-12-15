@@ -37,7 +37,7 @@ function tryReclaimStaleLock(lockPath: string, staleMs: number): boolean {
   try {
     const st = fs.statSync(lockPath);
     const ageMs = Date.now() - st.mtimeMs;
-    if (ageMs >= staleMs) {
+    if (ageMs >= staleMs && st.size === 0) {
       fs.unlinkSync(lockPath);
       return true;
     }

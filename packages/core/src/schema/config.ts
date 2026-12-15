@@ -106,6 +106,7 @@ export const LatticeConfigSchema = z.object({
   syncMode: SyncModeSchema,
   defaultRigor: RigorSchema.default('L1'),
   maxRejectRounds: z.number().int().positive().default(3),
+  requireIndependentVerify: z.boolean().optional(),
   requireDistinctReviewer: z.boolean().default(true),
   requireDistinctModelFamily: z.boolean().default(false),
   worktreeDir: z.string().default('.lattice/.local/worktrees'),

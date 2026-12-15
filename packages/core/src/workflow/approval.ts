@@ -6,6 +6,7 @@ interface Submission {
   sha: string;
   review: boolean;
   verify: boolean;
+  independent: boolean;
 }
 
 // A later integration gate updates task.headSha. Only events from this submission count.
@@ -15,6 +16,7 @@ function submission(db: DatabaseSync, id: string): Submission | null {
       `SELECT type,payload_json FROM events WHERE task_id=? AND type IN ('task.created','task.submitted','task.verdict') ORDER BY rowid DESC`,
     )
     .all(id);
+  let independent = false;
   const approvals = new Map<string, string>();
   for (const row of rows) {
     const p = JSON.parse(String(row.payload_json));
@@ -24,11 +26,13 @@ function submission(db: DatabaseSync, id: string): Submission | null {
       return {
         sha: p.headSha,
         review: approvals.get('review') === p.headSha,
+        independent,
         verify: approvals.get('verify') === p.headSha,
       };
     }
     if (row.type !== 'task.verdict') continue;
     if (p.verdict?.decision !== 'approve') return null;
+    if (p.verdict.kind === 'verify') independent = p.verdict.verificationSource === 'independent';
     approvals.set(p.verdict.kind, p.verdict.headSha);
   }
   return null;
@@ -73,12 +77,20 @@ function delta(root: string, target: string, head: string): string {
 export function approvalIssue(
   db: DatabaseSync,
   task: TaskRecord,
-  ctx: { root: string; target: string; candidate: string; resolved?: boolean },
+  ctx: {
+    root: string;
+    target: string;
+    candidate: string;
+    resolved?: boolean;
+    requireIndependentVerify?: boolean;
+  },
 ): string | null {
   if (task.rigor !== 'L2') return null;
   const evidence = submission(db, task.id);
   if (!evidence?.verify || (!task.directPush && !evidence.review))
     return 'Missing approval for the latest submission.';
+  if (ctx.requireIndependentVerify && !evidence.independent)
+    return 'Independent verification required.';
   if (ctx.resolved) return 'Rebase conflict resolution requires fresh approval.';
   if (evidence.sha === ctx.candidate) return null;
   if (ctx.candidate === ctx.target) return 'Code changed since approval.';

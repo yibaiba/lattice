@@ -1,3 +1,5 @@
+import { deliveryEvidence } from './delivery.js';
+import { eventTransaction } from '../store/index.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -25,6 +27,7 @@ import { pendingWorkerEdits, createManagedWorktree } from '../workspace/worktree
 import { computeExecutionWaves, type ExecutionWavePlan, type WavePlanOptions } from './dag.js';
 import {
   claimTask,
+  assertLease,
   completeStep,
   reapStaleClaims,
   recordVerdict,
@@ -458,6 +461,7 @@ export async function runExecutionWave(
             target: item.target,
             profile: item.profile,
             mode: 'implement',
+            leaseId: item.task.leaseId,
             phase: 'implement',
             actor,
             timeoutSec: opts.timeoutSec ?? 180,
@@ -488,11 +492,14 @@ export async function runExecutionWave(
       let totalCostUsd = initialRes?.usage?.costUsd ?? 0;
       let repairAttempts = 0;
 
+      if (getTaskById(db, item.task.id)?.leaseId !== item.task.leaseId)
+        throw new Error('Stale lease for ' + item.task.id);
       if (err || !initialRes) {
         releaseTask(db, paths, config, {
           taskId: item.task.id,
           actor,
           role: 'admin',
+          leaseId: item.task.leaseId,
           reason: `wave worker crashed: ${err instanceof Error ? err.message : String(err)}`,
           force: true,
         });
@@ -524,6 +531,7 @@ export async function runExecutionWave(
             taskId: item.task.id,
             actor,
             role: 'admin',
+            leaseId: item.task.leaseId,
             reason: `wave worker '${item.target}' exited ${initialRes.exitCode}`,
             force: true,
           });
@@ -587,6 +595,7 @@ export async function runExecutionWave(
           gateReport = runDeterministicGate(db, item.wtControlPaths, config, {
             taskId: item.task.id,
             mutate: opts.mutate,
+            leaseId: item.task.leaseId,
             profile: item.profile,
             actor,
           });
@@ -611,6 +620,7 @@ export async function runExecutionWave(
                 target: item.target,
                 profile: item.profile,
                 mode: 'implement',
+                leaseId: item.task.leaseId,
                 phase: 'repair',
                 actor,
                 timeoutSec: opts.timeoutSec ?? 180,
@@ -683,25 +693,35 @@ export async function runExecutionWave(
           }
         }
 
-        // 2. Auto-complete remaining micro-steps after gate passed (recording current commit SHA)
-        if (autoCompleteSteps) {
-          const latestTask = getTaskById(db, item.task.id);
-          if (latestTask) {
-            for (const st of latestTask.steps) {
-              if (!st.done) {
-                completeStep(db, item.wtControlPaths, config, latestTask.id, st.id, actor);
-              }
-            }
-          }
-        }
-
-        // 3. Submit task
         let submitted: TaskRecord;
         try {
-          submitted = submitTask(db, item.wtControlPaths, config, {
-            taskId: item.task.id,
-            actor,
-          });
+          const evidence = deliveryEvidence(item.wtControlPaths, item.task, gateReport);
+          if (!evidence)
+            throw new Error(
+              'Awaiting delivery evidence for ' +
+                item.task.id +
+                ' (' +
+                item.task.delivery +
+                '). Provide a committed artifact or verification command result.',
+            );
+          submitted = eventTransaction(
+            db,
+            { streamPath: paths.streamPath, syncMode: config.syncMode },
+            () => {
+              const latest = getTaskById(db, item.task.id)!;
+              assertLease(latest, item.task.leaseId);
+              if (autoCompleteSteps)
+                for (const step of latest.steps)
+                  if (!step.done)
+                    completeStep(db, item.wtControlPaths, config, latest.id, step.id, actor);
+              return submitTask(db, item.wtControlPaths, config, {
+                taskId: latest.id,
+                actor,
+                leaseId: item.task.leaseId,
+                deliveryEvidence: evidence,
+              });
+            },
+          );
         } catch (subErr) {
           finalOutcome = {
             taskId: item.task.id,
@@ -733,6 +753,7 @@ export async function runExecutionWave(
               target: opts.reviewTarget,
               profile: opts.workerProfiles?.[opts.reviewTarget] ?? 'frontier',
               mode: 'review',
+              leaseId: item.task.leaseId,
               phase: 'review',
               actor: `wave-reviewer-${opts.reviewTarget}`,
               timeoutSec: opts.timeoutSec ?? 120,
@@ -743,7 +764,9 @@ export async function runExecutionWave(
             totalInputTokens += revRes.usage?.inputTokens ?? 0;
             totalOutputTokens += revRes.usage?.outputTokens ?? 0;
             totalCostUsd += revRes.usage?.costUsd ?? 0;
-            reviewDecision = revRes.verdict?.decision;
+            if (revRes.exitCode !== 0 || !revRes.verdict)
+              throw new Error('Review failed with exit ' + revRes.exitCode);
+            reviewDecision = revRes.verdict.decision;
 
             if (reviewDecision === 'reject') {
               const latestAfterReject = getTaskById(db, item.task.id);
@@ -773,6 +796,7 @@ export async function runExecutionWave(
                   target: item.target,
                   profile: item.profile,
                   mode: 'implement',
+                  leaseId: item.task.leaseId,
                   phase: 'repair',
                   actor,
                   timeoutSec: opts.timeoutSec ?? 180,
@@ -841,12 +865,19 @@ export async function runExecutionWave(
             // When autoMerge is enabled and both deterministic gate (all AC verify commands on HEAD SHA)
             // and independent cross-model review approved, advance L2 `verifying -> merge_ready` so
             // serial merge-queue can merge and unlock downstream DAG waves.
-            if (reviewDecision === 'approve' && autoMerge && gateReport?.passed) {
+            if (
+              !config.requireIndependentVerify &&
+              reviewDecision === 'approve' &&
+              autoMerge &&
+              gateReport?.passed
+            ) {
               const postRev = getTaskById(db, item.task.id);
               if (postRev?.status === 'verifying') {
                 recordVerdict(db, paths, config, {
                   taskId: item.task.id,
                   kind: 'verify',
+                  automatic: true,
+                  leaseId: item.task.leaseId,
                   decision: 'approve',
                   actor: 'lattice-wave-verifier',
                   role: 'verifier',

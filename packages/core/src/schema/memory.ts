@@ -23,6 +23,13 @@ export const StreamEventTypeSchema = z.enum([
 export type StreamEventType = z.infer<typeof StreamEventTypeSchema>;
 
 export const StreamEventSchema = z.object({
+  origin: z
+    .object({
+      source: z.string().min(1),
+      seq: z.number().int().positive(),
+      parent: z.string().nullable(),
+    })
+    .optional(),
   eventId: z.string().min(1),
   ts: z.string().min(1),
   type: StreamEventTypeSchema,

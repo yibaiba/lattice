@@ -21,7 +21,7 @@ import {
 } from '../specs/index.js';
 import { saveLesson } from '../memory/index.js';
 import { checkGateInputs } from '../gates/inputs.js';
-import { appendEvent, getTaskById, listAllTasks } from '../store/index.js';
+import { eventTransaction, appendEvent, getTaskById, listAllTasks } from '../store/index.js';
 import {
   getCurrentBranch,
   getHeadSha,
@@ -84,107 +84,106 @@ export function claimTask(
   task: TaskRecord;
   fileCollisions: Array<{ taskId: string; title: string; assignee: string | null }>;
 } {
-  const task = getTaskById(db, params.taskId);
-  if (!task) throw new Error(`Task not found: ${params.taskId}`);
+  return eventTransaction(db, { streamPath: paths.streamPath, syncMode: config.syncMode }, () => {
+    const task = getTaskById(db, params.taskId);
+    if (!task) throw new Error(`Task not found: ${params.taskId}`);
 
-  if (
-    task.assignee &&
-    task.assignee !== params.actor &&
-    ACTIVE_STATUSES.has(task.status) &&
-    !params.force
-  ) {
-    throw new Error(
-      `Task ${task.id} is already claimed by ${task.assignee} (status: ${task.status}). Use --force to take over.`,
-    );
-  }
+    if (task.assignee && ACTIVE_STATUSES.has(task.status) && !params.force) {
+      throw new Error(
+        `Task ${task.id} is already claimed by ${task.assignee} (status: ${task.status}). Use --force to take over.`,
+      );
+    }
 
-  if (task.status === 'escalated' && !params.force) {
-    throw new Error(
-      `Task ${task.id} is escalated after ${task.rejectCount} rejections. Architect/human review required.`,
-    );
-  }
+    if (task.status === 'escalated' && !params.force) {
+      throw new Error(
+        `Task ${task.id} is escalated after ${task.rejectCount} rejections. Architect/human review required.`,
+      );
+    }
 
-  if (task.rigor === 'L2' && task.status === 'draft' && !params.force) {
-    throw new Error(
-      `L2 task ${task.id} is still in 'draft'. Transition to 'ready' (or run ground check) before claiming.`,
-    );
-  }
+    if (task.rigor === 'L2' && task.status === 'draft' && !params.force) {
+      throw new Error(
+        `L2 task ${task.id} is still in 'draft'. Transition to 'ready' (or run ground check) before claiming.`,
+      );
+    }
 
-  // Check unsatisfied dependencies
-  const all = listWorkflowTasks(db, paths);
-  const byId = new Map(all.map((t) => [t.id, t]));
-  const targetBranch = getMergeTargetBranch(paths);
-  const blocking = task.dependsOn.filter((depId) => {
-    const dep = byId.get(depId);
-    return !dependencySatisfied(dep, targetBranch);
-  });
-  if (blocking.length > 0 && !params.force) {
-    throw new Error(
-      `Task ${task.id} is blocked by incomplete dependencies: ${blocking.join(', ')}`,
-    );
-  }
+    // Check unsatisfied dependencies
+    const all = listWorkflowTasks(db, paths);
+    const byId = new Map(all.map((t) => [t.id, t]));
+    const targetBranch = getMergeTargetBranch(paths);
+    const blocking = task.dependsOn.filter((depId) => {
+      const dep = byId.get(depId);
+      return !dependencySatisfied(dep, targetBranch);
+    });
+    if (blocking.length > 0 && !params.force) {
+      throw new Error(
+        `Task ${task.id} is blocked by incomplete dependencies: ${blocking.join(', ')}`,
+      );
+    }
 
-  // Detect overlapping file-scope reservations with other active tasks
-  const fileCollisions: Array<{ taskId: string; title: string; assignee: string | null }> = [];
-  if (task.allowGlobs.length > 0) {
-    for (const other of all) {
-      if (other.id === task.id) continue;
-      if (!ACTIVE_STATUSES.has(other.status)) continue;
-      if (globsMightOverlap(task.allowGlobs, other.allowGlobs)) {
-        fileCollisions.push({ taskId: other.id, title: other.title, assignee: other.assignee });
+    // Detect overlapping file-scope reservations with other active tasks
+    const fileCollisions: Array<{ taskId: string; title: string; assignee: string | null }> = [];
+    if (task.allowGlobs.length > 0) {
+      for (const other of all) {
+        if (other.id === task.id) continue;
+        if (!ACTIVE_STATUSES.has(other.status)) continue;
+        if (globsMightOverlap(task.allowGlobs, other.allowGlobs)) {
+          fileCollisions.push({ taskId: other.id, title: other.title, assignee: other.assignee });
+        }
       }
     }
-  }
 
-  const currentBranch = paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : undefined;
-  const hasExistingDedicatedWorktree = Boolean(
-    !params.branch &&
-    !params.worktreePath &&
-    paths.worktreeRoot === paths.mainRepoRoot &&
-    task.worktreePath &&
-    path.resolve(task.worktreePath) !== path.resolve(paths.mainRepoRoot) &&
-    fs.existsSync(task.worktreePath) &&
-    task.branch &&
-    task.branch !== currentBranch &&
-    task.branch !== 'main' &&
-    task.branch !== 'master',
-  );
-  const branch = params.branch ?? (hasExistingDedicatedWorktree ? task.branch! : currentBranch);
-  const effectiveWorktreePath =
-    params.worktreePath ?? (hasExistingDedicatedWorktree ? task.worktreePath! : paths.worktreeRoot);
-  const isFreshFirstClaim =
-    (task.status === 'open' || task.status === 'ready') &&
-    !task.lastImplementer &&
-    !task.lastGateSha &&
-    task.steps.every((s) => !s.done);
-  const currentHeadSha = paths.isGitRepo ? getHeadSha(effectiveWorktreePath) : undefined;
-  const baseSha =
-    params.baseSha ?? (isFreshFirstClaim ? currentHeadSha : task.baseSha) ?? currentHeadSha;
-  const ttlSec = params.ttlSec ?? config.budget.defaultClaimTtlSec;
-  const claimExpiresAt = new Date(Date.now() + ttlSec * 1000).toISOString();
+    const currentBranch = paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : undefined;
+    const hasExistingDedicatedWorktree = Boolean(
+      !params.branch &&
+      !params.worktreePath &&
+      paths.worktreeRoot === paths.mainRepoRoot &&
+      task.worktreePath &&
+      path.resolve(task.worktreePath) !== path.resolve(paths.mainRepoRoot) &&
+      fs.existsSync(task.worktreePath) &&
+      task.branch &&
+      task.branch !== currentBranch &&
+      task.branch !== 'main' &&
+      task.branch !== 'master',
+    );
+    const branch = params.branch ?? (hasExistingDedicatedWorktree ? task.branch! : currentBranch);
+    const effectiveWorktreePath =
+      params.worktreePath ??
+      (hasExistingDedicatedWorktree ? task.worktreePath! : paths.worktreeRoot);
+    const isFreshFirstClaim =
+      (task.status === 'open' || task.status === 'ready') &&
+      !task.lastImplementer &&
+      !task.lastGateSha &&
+      task.steps.every((s) => !s.done);
+    const currentHeadSha = paths.isGitRepo ? getHeadSha(effectiveWorktreePath) : undefined;
+    const baseSha =
+      params.baseSha ?? (isFreshFirstClaim ? currentHeadSha : task.baseSha) ?? currentHeadSha;
+    const ttlSec = params.ttlSec ?? config.budget.defaultClaimTtlSec;
+    const claimExpiresAt = new Date(Date.now() + ttlSec * 1000).toISOString();
 
-  appendEvent(db, paths.streamPath, config.syncMode, {
-    type: 'task.claimed',
-    taskId: task.id,
-    actor: params.actor,
-    role: 'implementer',
-    payload: {
-      status: 'in_progress',
-      modelFamily: params.modelFamily ?? 'other',
-      claimExpiresAt,
-      branch,
-      worktreePath: effectiveWorktreePath,
-      baseSha,
-      specHash: task.specHash,
-    },
+    appendEvent(db, paths.streamPath, config.syncMode, {
+      type: 'task.claimed',
+      taskId: task.id,
+      actor: params.actor,
+      role: 'implementer',
+      payload: {
+        status: 'in_progress',
+        modelFamily: params.modelFamily ?? 'other',
+        claimExpiresAt,
+        branch,
+        worktreePath: effectiveWorktreePath,
+        baseSha,
+        specHash: task.specHash,
+      },
+    });
+
+    const updated = getTaskById(db, task.id);
+    if (!updated) throw new Error(`Task disappeared after claim: ${task.id}`);
+    return { task: updated, fileCollisions };
   });
-
-  const updated = getTaskById(db, task.id);
-  if (!updated) throw new Error(`Task disappeared after claim: ${task.id}`);
-  return { task: updated, fileCollisions };
 }
 
 export interface ReleaseTaskParams {
+  leaseId?: string | null;
   taskId: string;
   actor: string;
   role?: Role;
@@ -202,42 +201,46 @@ export function releaseTask(
   config: LatticeConfig,
   params: ReleaseTaskParams,
 ): TaskRecord {
-  const task = getTaskById(db, params.taskId);
-  if (!task) throw new Error(`Task not found: ${params.taskId}`);
+  return eventTransaction(db, { streamPath: paths.streamPath, syncMode: config.syncMode }, () => {
+    const task = getTaskById(db, params.taskId);
+    if (!task) throw new Error(`Task not found: ${params.taskId}`);
 
-  if (!ACTIVE_STATUSES.has(task.status) && !params.force) {
-    throw new Error(
-      `Task ${task.id} is not actively claimed (status: ${task.status}). Pass --force to release anyway.`,
-    );
-  }
+    if (params.leaseId !== undefined && params.leaseId !== task.leaseId)
+      throw new Error('Stale lease for ' + task.id);
+    if (!ACTIVE_STATUSES.has(task.status) && !params.force) {
+      throw new Error(
+        `Task ${task.id} is not actively claimed (status: ${task.status}). Pass --force to release anyway.`,
+      );
+    }
 
-  const role: Role = params.role ?? 'implementer';
-  if (
-    task.assignee &&
-    task.assignee !== params.actor &&
-    role !== 'admin' &&
-    role !== 'architect' &&
-    !params.force
-  ) {
-    throw new Error(
-      `Task ${task.id} is claimed by '${task.assignee}'. Only the assignee, admin/architect, or --force may release it.`,
-    );
-  }
+    const role: Role = params.role ?? 'implementer';
+    if (
+      task.assignee &&
+      task.assignee !== params.actor &&
+      role !== 'admin' &&
+      role !== 'architect' &&
+      !params.force
+    ) {
+      throw new Error(
+        `Task ${task.id} is claimed by '${task.assignee}'. Only the assignee, admin/architect, or --force may release it.`,
+      );
+    }
 
-  const nextStatus: TaskStatus = task.rigor === 'L2' ? 'ready' : 'open';
-  appendEvent(db, paths.streamPath, config.syncMode, {
-    type: 'task.released',
-    taskId: task.id,
-    actor: params.actor,
-    role,
-    payload: {
-      status: nextStatus,
-      previousAssignee: task.assignee,
-      reason: params.reason ?? 'released',
-    },
+    const nextStatus: TaskStatus = task.rigor === 'L2' ? 'ready' : 'open';
+    appendEvent(db, paths.streamPath, config.syncMode, {
+      type: 'task.released',
+      taskId: task.id,
+      actor: params.actor,
+      role,
+      payload: {
+        status: nextStatus,
+        previousAssignee: task.assignee,
+        reason: params.reason ?? 'released',
+      },
+    });
+
+    return getTaskById(db, task.id)!;
   });
-
-  return getTaskById(db, task.id)!;
 }
 
 export interface CancelTaskParams {
@@ -258,46 +261,48 @@ export function cancelTask(
   config: LatticeConfig,
   params: CancelTaskParams,
 ): TaskRecord {
-  const task = getTaskById(db, params.taskId);
-  if (!task) throw new Error(`Task not found: ${params.taskId}`);
+  return eventTransaction(db, { streamPath: paths.streamPath, syncMode: config.syncMode }, () => {
+    const task = getTaskById(db, params.taskId);
+    if (!task) throw new Error(`Task not found: ${params.taskId}`);
 
-  if (task.status === 'cancelled') {
-    return task;
-  }
+    if (task.status === 'cancelled') {
+      return task;
+    }
 
-  if ((task.status === 'merged' || task.status === 'archived') && !params.force) {
-    throw new Error(
-      `Cannot cancel task ${task.id} in terminal status '${task.status}'. Pass --force to override.`,
-    );
-  }
+    if ((task.status === 'merged' || task.status === 'archived') && !params.force) {
+      throw new Error(
+        `Cannot cancel task ${task.id} in terminal status '${task.status}'. Pass --force to override.`,
+      );
+    }
 
-  const role: Role = params.role ?? 'implementer';
-  if (
-    ACTIVE_STATUSES.has(task.status) &&
-    task.assignee &&
-    task.assignee !== params.actor &&
-    role !== 'admin' &&
-    role !== 'architect' &&
-    !params.force
-  ) {
-    throw new Error(
-      `Task ${task.id} is actively claimed by '${task.assignee}'. Only the assignee, admin/architect, or --force may cancel it.`,
-    );
-  }
+    const role: Role = params.role ?? 'implementer';
+    if (
+      ACTIVE_STATUSES.has(task.status) &&
+      task.assignee &&
+      task.assignee !== params.actor &&
+      role !== 'admin' &&
+      role !== 'architect' &&
+      !params.force
+    ) {
+      throw new Error(
+        `Task ${task.id} is actively claimed by '${task.assignee}'. Only the assignee, admin/architect, or --force may cancel it.`,
+      );
+    }
 
-  appendEvent(db, paths.streamPath, config.syncMode, {
-    type: 'task.cancelled',
-    taskId: task.id,
-    actor: params.actor,
-    role,
-    payload: {
-      previousStatus: task.status,
-      previousAssignee: task.assignee,
-      reason: params.reason ?? 'cancelled',
-    },
+    appendEvent(db, paths.streamPath, config.syncMode, {
+      type: 'task.cancelled',
+      taskId: task.id,
+      actor: params.actor,
+      role,
+      payload: {
+        previousStatus: task.status,
+        previousAssignee: task.assignee,
+        reason: params.reason ?? 'cancelled',
+      },
+    });
+
+    return getTaskById(db, task.id)!;
   });
-
-  return getTaskById(db, task.id)!;
 }
 
 /**
@@ -309,11 +314,13 @@ export function heartbeatTask(
   taskId: string,
   ttlSec = 1800,
   forceWrite = false,
+  expectedLease?: string | null,
 ): boolean {
   const task = getTaskById(db, taskId);
   if (!task || !ACTIVE_STATUSES.has(task.status) || !task.assignee) {
     return false;
   }
+  if (expectedLease !== undefined && task.leaseId !== expectedLease) return false;
   const nowMs = Date.now();
   if (!forceWrite && task.lastHeartbeatAt) {
     const lastMs = Date.parse(task.lastHeartbeatAt);
@@ -323,12 +330,21 @@ export function heartbeatTask(
   }
   const nowStr = new Date(nowMs).toISOString();
   const expiresStr = new Date(nowMs + ttlSec * 1000).toISOString();
-  db.prepare('UPDATE tasks SET last_heartbeat_at = ?, claim_expires_at = ? WHERE id = ?').run(
-    nowStr,
-    expiresStr,
-    taskId,
+  return (
+    db
+      .prepare(
+        'UPDATE tasks SET last_heartbeat_at = ?, claim_expires_at = ? WHERE id = ? AND lease_id IS ? AND status=? AND claim_expires_at IS ? AND claim_expires_at>?',
+      )
+      .run(
+        nowStr,
+        expiresStr,
+        taskId,
+        task.leaseId ?? null,
+        task.status,
+        task.claimExpiresAt,
+        nowStr,
+      ).changes === 1
   );
-  return true;
 }
 
 export interface StaleClaimInfo {
@@ -371,21 +387,23 @@ export function reapStaleClaims(
   config: LatticeConfig,
   opts: { actor?: string; dryRun?: boolean; nowMs?: number } = {},
 ): ReapStaleClaimsResult {
-  const stale = listStaleClaims(db, opts.nowMs ?? Date.now());
-  if (opts.dryRun || stale.length === 0) {
-    return { dryRun: Boolean(opts.dryRun), reaped: stale };
-  }
+  return eventTransaction(db, { streamPath: paths.streamPath, syncMode: config.syncMode }, () => {
+    const stale = listStaleClaims(db, opts.nowMs ?? Date.now());
+    if (opts.dryRun || stale.length === 0) {
+      return { dryRun: Boolean(opts.dryRun), reaped: stale };
+    }
 
-  for (const s of stale) {
-    releaseTask(db, paths, config, {
-      taskId: s.taskId,
-      actor: opts.actor ?? 'lattice-reaper',
-      role: 'admin',
-      reason: `stale claim expired (${s.overdueSec}s overdue, previous assignee: ${s.assignee ?? 'unknown'})`,
-      force: true,
-    });
-  }
-  return { dryRun: false, reaped: stale };
+    for (const s of stale) {
+      releaseTask(db, paths, config, {
+        taskId: s.taskId,
+        actor: opts.actor ?? 'lattice-reaper',
+        role: 'admin',
+        reason: `stale claim expired (${s.overdueSec}s overdue, previous assignee: ${s.assignee ?? 'unknown'})`,
+        force: true,
+      });
+    }
+    return { dryRun: false, reaped: stale };
+  });
 }
 
 export function completeStep(
@@ -396,40 +414,42 @@ export function completeStep(
   stepId: string,
   actor: string,
 ): TaskRecord {
-  const task = getTaskById(db, taskId);
-  if (!task) throw new Error(`Task not found: ${taskId}`);
-  if (task.status === 'draft') {
-    throw new Error(
-      `Cannot complete step on draft task ${task.id}. Validate & lock spec via 'lt spec ready ${task.id}' and claim first.`,
-    );
-  }
-  if (task.rigor === 'L2' && !ACTIVE_STATUSES.has(task.status)) {
-    throw new Error(
-      `Cannot complete step on unclaimed L2 task ${task.id} (status: ${task.status}). Run 'lt task claim ${task.id}' first.`,
-    );
-  }
-  const step = task.steps.find((s) => s.id === stepId);
-  if (!step) throw new Error(`Step ${stepId} not found on task ${taskId}`);
+  return eventTransaction(db, { streamPath: paths.streamPath, syncMode: config.syncMode }, () => {
+    const task = getTaskById(db, taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (task.status === 'draft') {
+      throw new Error(
+        `Cannot complete step on draft task ${task.id}. Validate & lock spec via 'lt spec ready ${task.id}' and claim first.`,
+      );
+    }
+    if (task.rigor === 'L2' && !ACTIVE_STATUSES.has(task.status)) {
+      throw new Error(
+        `Cannot complete step on unclaimed L2 task ${task.id} (status: ${task.status}). Run 'lt task claim ${task.id}' first.`,
+      );
+    }
+    const step = task.steps.find((s) => s.id === stepId);
+    if (!step) throw new Error(`Step ${stepId} not found on task ${taskId}`);
 
-  // Enforce sequential micro-step progression: earlier incomplete steps must be done first
-  const idx = task.steps.findIndex((s) => s.id === stepId);
-  const priorIncomplete = task.steps.slice(0, idx).find((s) => !s.done);
-  if (priorIncomplete) {
-    throw new Error(
-      `Cannot complete ${stepId} before prior step ${priorIncomplete.id} ("${priorIncomplete.title}").`,
-    );
-  }
+    // Enforce sequential micro-step progression: earlier incomplete steps must be done first
+    const idx = task.steps.findIndex((s) => s.id === stepId);
+    const priorIncomplete = task.steps.slice(0, idx).find((s) => !s.done);
+    if (priorIncomplete) {
+      throw new Error(
+        `Cannot complete ${stepId} before prior step ${priorIncomplete.id} ("${priorIncomplete.title}").`,
+      );
+    }
 
-  const commitSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : undefined;
-  appendEvent(db, paths.streamPath, config.syncMode, {
-    type: 'task.step_done',
-    taskId,
-    actor,
-    role: 'implementer',
-    payload: { stepId, commitSha },
+    const commitSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : undefined;
+    appendEvent(db, paths.streamPath, config.syncMode, {
+      type: 'task.step_done',
+      taskId,
+      actor,
+      role: 'implementer',
+      payload: { stepId, commitSha },
+    });
+
+    return getTaskById(db, taskId)!;
   });
-
-  return getTaskById(db, taskId)!;
 }
 
 export function getNextStep(task: TaskRecord): TaskStep | null {
@@ -479,6 +499,7 @@ export function transitionTask(
   if (targetStatus === 'merged' && task.rigor === 'L2') {
     const candidate = checkReviewVersion(db, paths, task);
     const issue = approvalIssue(db, task, {
+      requireIndependentVerify: config.requireIndependentVerify,
       root: paths.mainRepoRoot,
       target: candidate,
       candidate,
@@ -662,75 +683,87 @@ export function submitTask(
   db: DatabaseSync,
   paths: RepoPaths,
   config: LatticeConfig,
-  params: { taskId: string; actor: string; directPush?: boolean },
+  params: {
+    taskId: string;
+    actor: string;
+    directPush?: boolean;
+    leaseId?: string | null;
+    deliveryEvidence?: Record<string, unknown>;
+  },
 ): TaskRecord {
-  const task = getTaskById(db, params.taskId);
-  if (!task) throw new Error(`Task not found: ${params.taskId}`);
+  return eventTransaction(db, { streamPath: paths.streamPath, syncMode: config.syncMode }, () => {
+    const task = getTaskById(db, params.taskId);
+    if (!task) throw new Error(`Task not found: ${params.taskId}`);
 
-  if (task.status === 'draft') {
-    throw new Error(
-      `Cannot submit draft task ${task.id}. Validate & lock spec via 'lt spec ready ${task.id}' and claim first.`,
-    );
-  }
-  if (task.rigor === 'L2' && !ACTIVE_STATUSES.has(task.status)) {
-    throw new Error(
-      `Cannot submit L2 task ${task.id} in status '${task.status}'. Claim and implement the task first ('lt task claim ${task.id}').`,
-    );
-  }
-  if (task.status === 'rework') {
-    throw new Error(
-      `Cannot submit ${task.id} while in 'rework'. Fix audit findings and re-run 'lt gate ${task.id}' first.`,
-    );
-  }
-
-  const incompleteStep = getNextStep(task);
-  if (incompleteStep) {
-    throw new Error(
-      `Cannot submit ${task.id}: micro-step ${incompleteStep.id} ("${incompleteStep.title}") is not complete.`,
-    );
-  }
-
-  const currentSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
-  if (task.rigor !== 'L0') {
-    if (!task.lastGatePassed || !task.lastGateSha) {
+    if (params.leaseId !== undefined) assertLease(task, params.leaseId);
+    if (task.status === 'draft') {
       throw new Error(
-        `Cannot submit ${task.id}: deterministic gate has not passed yet. Run 'lt gate ${task.id}'.`,
+        `Cannot submit draft task ${task.id}. Validate & lock spec via 'lt spec ready ${task.id}' and claim first.`,
       );
     }
-    if (task.lastGateSha !== currentSha) {
+    if (task.rigor === 'L2' && !ACTIVE_STATUSES.has(task.status)) {
       throw new Error(
-        `Cannot submit ${task.id}: HEAD (${currentSha.slice(0, 8)}) changed after last passing gate (${task.lastGateSha.slice(0, 8)}). Re-run 'lt gate ${task.id}'.`,
+        `Cannot submit L2 task ${task.id} in status '${task.status}'. Claim and implement the task first ('lt task claim ${task.id}').`,
       );
     }
-    const [issue] = checkGateInputs(paths, task, {
-      requireCleanTree: config.gates.requireCleanTree,
+    if (task.status === 'rework') {
+      throw new Error(
+        `Cannot submit ${task.id} while in 'rework'. Fix audit findings and re-run 'lt gate ${task.id}' first.`,
+      );
+    }
+
+    const incompleteStep = getNextStep(task);
+    if (incompleteStep) {
+      throw new Error(
+        `Cannot submit ${task.id}: micro-step ${incompleteStep.id} ("${incompleteStep.title}") is not complete.`,
+      );
+    }
+
+    const currentSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
+    if (task.rigor !== 'L0') {
+      if (!task.lastGatePassed || !task.lastGateSha) {
+        throw new Error(
+          `Cannot submit ${task.id}: deterministic gate has not passed yet. Run 'lt gate ${task.id}'.`,
+        );
+      }
+      if (task.lastGateSha !== currentSha) {
+        throw new Error(
+          `Cannot submit ${task.id}: HEAD (${currentSha.slice(0, 8)}) changed after last passing gate (${task.lastGateSha.slice(0, 8)}). Re-run 'lt gate ${task.id}'.`,
+        );
+      }
+      const [issue] = checkGateInputs(paths, task, {
+        requireCleanTree: config.gates.requireCleanTree,
+      });
+      if (issue) throw new Error(`Cannot submit ${task.id}: ${issue.message}`);
+    }
+
+    let nextStatus: TaskStatus;
+    if (task.rigor === 'L0' || task.rigor === 'L1') {
+      nextStatus = params.directPush ? 'audit_pending' : 'done';
+    } else {
+      nextStatus = params.directPush ? 'audit_pending' : 'reviewing';
+    }
+
+    appendEvent(db, paths.streamPath, config.syncMode, {
+      type: 'task.submitted',
+      taskId: task.id,
+      actor: params.actor,
+      role: 'implementer',
+      payload: {
+        status: nextStatus,
+        headSha: currentSha,
+        directPush: Boolean(params.directPush),
+        deliveryEvidence: params.deliveryEvidence,
+      },
     });
-    if (issue) throw new Error(`Cannot submit ${task.id}: ${issue.message}`);
-  }
 
-  let nextStatus: TaskStatus;
-  if (task.rigor === 'L0' || task.rigor === 'L1') {
-    nextStatus = params.directPush ? 'audit_pending' : 'done';
-  } else {
-    nextStatus = params.directPush ? 'audit_pending' : 'reviewing';
-  }
-
-  appendEvent(db, paths.streamPath, config.syncMode, {
-    type: 'task.submitted',
-    taskId: task.id,
-    actor: params.actor,
-    role: 'implementer',
-    payload: {
-      status: nextStatus,
-      headSha: currentSha,
-      directPush: Boolean(params.directPush),
-    },
+    return getTaskById(db, task.id)!;
   });
-
-  return getTaskById(db, task.id)!;
 }
 
 export interface RecordVerdictParams {
+  automatic?: boolean;
+  leaseId?: string | null;
   taskId: string;
   kind: 'review' | 'verify';
   decision: 'approve' | 'reject';
@@ -747,151 +780,180 @@ export function recordVerdict(
   config: LatticeConfig,
   params: RecordVerdictParams,
 ): { task: TaskRecord; verdict: VerdictRecord; escalated: boolean } {
-  const task = getTaskById(db, params.taskId);
-  if (!task) throw new Error(`Task not found: ${params.taskId}`);
+  return eventTransaction(db, { streamPath: paths.streamPath, syncMode: config.syncMode }, () => {
+    const task = getTaskById(db, params.taskId);
+    if (!task) throw new Error(`Task not found: ${params.taskId}`);
 
-  // Strict RBAC role separation
-  if (params.kind === 'review' && params.role !== 'reviewer' && params.role !== 'admin') {
-    throw new Error(
-      `RBAC denied: role '${params.role}' cannot submit a review verdict (requires 'reviewer').`,
-    );
-  }
-  if (params.kind === 'verify' && params.role !== 'verifier' && params.role !== 'admin') {
-    throw new Error(
-      `RBAC denied: role '${params.role}' cannot submit a verify verdict (requires 'verifier').`,
-    );
-  }
-
-  // Distinct actor & optional cross-model family adversarial check
-  if (task.rigor === 'L2' || config.requireDistinctReviewer) {
-    if (task.lastImplementer && task.lastImplementer === params.actor && params.role !== 'admin') {
+    if (params.leaseId !== undefined) assertLease(task, params.leaseId);
+    const reviewer = db
+      .prepare(
+        "SELECT actor FROM verdicts WHERE task_id=? AND kind='review' ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(task.id)?.actor;
+    const independent =
+      !params.automatic && params.actor !== task.lastImplementer && params.actor !== reviewer;
+    if (
+      params.kind === 'verify' &&
+      params.decision === 'approve' &&
+      config.requireIndependentVerify &&
+      !independent
+    )
+      throw new Error('Independent verifier required for ' + task.id);
+    // Strict RBAC role separation
+    if (params.kind === 'review' && params.role !== 'reviewer' && params.role !== 'admin') {
       throw new Error(
-        `Separation of duties violation: implementer '${params.actor}' cannot ${params.kind} their own task ${task.id}.`,
+        `RBAC denied: role '${params.role}' cannot submit a review verdict (requires 'reviewer').`,
       );
     }
-  }
-  if (
-    config.requireDistinctModelFamily &&
-    task.lastImplementerModel &&
-    params.modelFamily &&
-    task.lastImplementerModel !== 'other' &&
-    params.modelFamily !== 'other' &&
-    task.lastImplementerModel === params.modelFamily &&
-    params.role !== 'admin'
-  ) {
-    throw new Error(
-      `Cross-model verification policy: task implemented by '${task.lastImplementerModel}' must be ${params.kind}ed by a distinct model family.`,
-    );
-  }
-
-  // State-machine guard: never allow approving unsubmitted/draft/claimed/rework tasks or rejecting terminal/draft tasks
-  if (task.status === 'draft' || task.status === 'merged' || task.status === 'archived') {
-    throw new Error(
-      `Cannot record ${params.kind} verdict on ${task.id} in status '${task.status}'.`,
-    );
-  }
-  if (params.decision === 'approve') {
-    const allowedReviewStatuses: Set<TaskStatus> =
-      task.rigor === 'L2'
-        ? new Set(['reviewing', 'audit_pending'])
-        : new Set(['reviewing', 'audit_pending', 'done']);
-    const allowedVerifyStatuses: Set<TaskStatus> =
-      task.rigor === 'L2' && !task.directPush
-        ? params.role === 'admin'
-          ? new Set(['reviewing', 'verifying', 'audit_pending'])
-          : new Set(['verifying'])
-        : new Set(['verifying', 'audit_pending', 'done']);
-
-    if (params.kind === 'review' && !allowedReviewStatuses.has(task.status)) {
+    if (params.kind === 'verify' && params.role !== 'verifier' && params.role !== 'admin') {
       throw new Error(
-        `Cannot approve review on ${task.id} while status is '${task.status}'. Pass 'lt gate ${task.id}' and 'lt submit ${task.id}' first.`,
+        `RBAC denied: role '${params.role}' cannot submit a verify verdict (requires 'verifier').`,
       );
     }
-    if (params.kind === 'verify' && !allowedVerifyStatuses.has(task.status)) {
+
+    // Distinct actor & optional cross-model family adversarial check
+    if (task.rigor === 'L2' || config.requireDistinctReviewer) {
+      if (
+        task.lastImplementer &&
+        task.lastImplementer === params.actor &&
+        params.role !== 'admin'
+      ) {
+        throw new Error(
+          `Separation of duties violation: implementer '${params.actor}' cannot ${params.kind} their own task ${task.id}.`,
+        );
+      }
+    }
+    if (
+      config.requireDistinctModelFamily &&
+      task.lastImplementerModel &&
+      params.modelFamily &&
+      task.lastImplementerModel !== 'other' &&
+      params.modelFamily !== 'other' &&
+      task.lastImplementerModel === params.modelFamily &&
+      params.role !== 'admin'
+    ) {
       throw new Error(
-        task.rigor === 'L2' && !task.directPush && task.status === 'reviewing'
-          ? `Cannot verify ${task.id} while status is '${task.status}'. Review must approve first.`
-          : `Cannot approve verify on ${task.id} while status is '${task.status}'. Submit and complete prior audit step first.`,
+        `Cross-model verification policy: task implemented by '${task.lastImplementerModel}' must be ${params.kind}ed by a distinct model family.`,
       );
     }
-  } else if (params.kind === 'verify' && task.rigor === 'L2' && !task.directPush) {
-    // Rejecting a verify still requires review approved first (except direct_push async audit or admin)
-    if (task.status !== 'verifying' && params.role !== 'admin') {
+
+    // State-machine guard: never allow approving unsubmitted/draft/claimed/rework tasks or rejecting terminal/draft tasks
+    if (task.status === 'draft' || task.status === 'merged' || task.status === 'archived') {
       throw new Error(
-        `Cannot verify ${task.id} while status is '${task.status}'. Review must approve first.`,
+        `Cannot record ${params.kind} verdict on ${task.id} in status '${task.status}'.`,
       );
     }
-  }
+    if (params.decision === 'approve') {
+      const allowedReviewStatuses: Set<TaskStatus> =
+        task.rigor === 'L2'
+          ? new Set(['reviewing', 'audit_pending'])
+          : new Set(['reviewing', 'audit_pending', 'done']);
+      const allowedVerifyStatuses: Set<TaskStatus> =
+        task.rigor === 'L2' && !task.directPush
+          ? params.role === 'admin'
+            ? new Set(['reviewing', 'verifying', 'audit_pending'])
+            : new Set(['verifying'])
+          : new Set(['verifying', 'audit_pending', 'done']);
 
-  const findings = params.findings ?? [];
-  if (params.decision === 'reject' && findings.length === 0) {
-    throw new Error(
-      'Reject verdict must include at least one structured finding with severity and reason.',
-    );
-  }
+      if (params.kind === 'review' && !allowedReviewStatuses.has(task.status)) {
+        throw new Error(
+          `Cannot approve review on ${task.id} while status is '${task.status}'. Pass 'lt gate ${task.id}' and 'lt submit ${task.id}' first.`,
+        );
+      }
+      if (params.kind === 'verify' && !allowedVerifyStatuses.has(task.status)) {
+        throw new Error(
+          task.rigor === 'L2' && !task.directPush && task.status === 'reviewing'
+            ? `Cannot verify ${task.id} while status is '${task.status}'. Review must approve first.`
+            : `Cannot approve verify on ${task.id} while status is '${task.status}'. Submit and complete prior audit step first.`,
+        );
+      }
+    } else if (params.kind === 'verify' && task.rigor === 'L2' && !task.directPush) {
+      // Rejecting a verify still requires review approved first (except direct_push async audit or admin)
+      if (task.status !== 'verifying' && params.role !== 'admin') {
+        throw new Error(
+          `Cannot verify ${task.id} while status is '${task.status}'. Review must approve first.`,
+        );
+      }
+    }
 
-  const headSha =
-    task.rigor === 'L2' && params.decision === 'approve'
-      ? checkReviewVersion(db, paths, task)
-      : (task.headSha ?? (paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT'));
-  const nextRejectCount = params.decision === 'reject' ? task.rejectCount + 1 : task.rejectCount;
-  const escalated = params.decision === 'reject' && nextRejectCount >= config.maxRejectRounds;
+    const findings = params.findings ?? [];
+    if (params.decision === 'reject' && findings.length === 0) {
+      throw new Error(
+        'Reject verdict must include at least one structured finding with severity and reason.',
+      );
+    }
 
-  let nextStatus: TaskStatus;
-  if (params.decision === 'reject') {
-    nextStatus = escalated ? 'escalated' : 'rework';
-  } else if (params.kind === 'review') {
-    nextStatus = task.rigor === 'L2' ? 'verifying' : 'done';
-  } else {
-    nextStatus = task.rigor === 'L2' ? 'merge_ready' : 'done';
-  }
+    const headSha =
+      task.rigor === 'L2' && params.decision === 'approve'
+        ? checkReviewVersion(db, paths, task)
+        : (task.headSha ?? (paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT'));
+    const nextRejectCount = params.decision === 'reject' ? task.rejectCount + 1 : task.rejectCount;
+    const escalated = params.decision === 'reject' && nextRejectCount >= config.maxRejectRounds;
 
-  const verdict: VerdictRecord = {
-    id: shortId('vrd'),
-    taskId: task.id,
-    kind: params.kind,
-    decision: params.decision,
-    actor: params.actor,
-    role: params.role,
-    modelFamily: params.modelFamily ?? 'other',
-    headSha,
-    round: task.rejectCount + 1,
-    summary: params.summary ?? '',
-    findings,
-    createdAt: nowIso(),
-  };
+    let nextStatus: TaskStatus;
+    if (params.decision === 'reject') {
+      nextStatus = escalated ? 'escalated' : 'rework';
+    } else if (params.kind === 'review') {
+      nextStatus = task.rigor === 'L2' ? 'verifying' : 'done';
+    } else {
+      nextStatus = task.rigor === 'L2' ? 'merge_ready' : 'done';
+    }
 
-  appendEvent(db, paths.streamPath, config.syncMode, {
-    type: 'task.verdict',
-    taskId: task.id,
-    actor: params.actor,
-    role: params.role,
-    payload: { verdict, nextStatus },
+    const verdict: VerdictRecord = {
+      id: shortId('vrd'),
+      verificationSource:
+        params.kind === 'verify'
+          ? independent
+            ? 'independent'
+            : params.automatic
+              ? 'automatic'
+              : 'legacy'
+          : undefined,
+      taskId: task.id,
+      kind: params.kind,
+      decision: params.decision,
+      actor: params.actor,
+      role: params.role,
+      modelFamily: params.modelFamily ?? 'other',
+      headSha,
+      round: task.rejectCount + 1,
+      summary: params.summary ?? '',
+      findings,
+      createdAt: nowIso(),
+    };
+
+    appendEvent(db, paths.streamPath, config.syncMode, {
+      type: 'task.verdict',
+      taskId: task.id,
+      actor: params.actor,
+      role: params.role,
+      payload: { verdict, nextStatus },
+    });
+
+    // Auto-crystallize blocker/major rejection findings into Pitfall Vaccines so all future agents stay immunized
+    if (params.decision === 'reject') {
+      for (const f of findings) {
+        if (f.severity !== 'blocker' && f.severity !== 'major') continue;
+        const targetGlobs = f.file
+          ? [f.file]
+          : task.allowGlobs.length > 0
+            ? task.allowGlobs
+            : ['**/*'];
+        const topicKey = `verdict:${f.rule ?? f.acId ?? f.severity}:${f.file ?? task.domain ?? 'repo'}`;
+        saveLesson(db, paths, config, {
+          actor: params.actor,
+          topicKey,
+          pathGlobs: targetGlobs,
+          trigger: `${params.kind} reject (${f.severity}${f.rule ? ` ${f.rule}` : ''})`,
+          rule: f.message,
+          fixPattern: f.acId ? `Satisfy ${f.acId}` : '',
+          scope: 'repo',
+        });
+      }
+    }
+
+    return { task: getTaskById(db, task.id)!, verdict, escalated };
   });
-
-  // Auto-crystallize blocker/major rejection findings into Pitfall Vaccines so all future agents stay immunized
-  if (params.decision === 'reject') {
-    for (const f of findings) {
-      if (f.severity !== 'blocker' && f.severity !== 'major') continue;
-      const targetGlobs = f.file
-        ? [f.file]
-        : task.allowGlobs.length > 0
-          ? task.allowGlobs
-          : ['**/*'];
-      const topicKey = `verdict:${f.rule ?? f.acId ?? f.severity}:${f.file ?? task.domain ?? 'repo'}`;
-      saveLesson(db, paths, config, {
-        actor: params.actor,
-        topicKey,
-        pathGlobs: targetGlobs,
-        trigger: `${params.kind} reject (${f.severity}${f.rule ? ` ${f.rule}` : ''})`,
-        rule: f.message,
-        fixPattern: f.acId ? `Satisfy ${f.acId}` : '',
-        scope: 'repo',
-      });
-    }
-  }
-
-  return { task: getTaskById(db, task.id)!, verdict, escalated };
 }
 
 export function archiveTask(
@@ -918,6 +980,7 @@ export function archiveTask(
   const issue =
     task.status === 'merge_ready' && paths.isGitRepo && task.branch
       ? approvalIssue(db, task, {
+          requireIndependentVerify: config.requireIndependentVerify,
           root: paths.mainRepoRoot,
           target: getHeadSha(paths.mainRepoRoot),
           candidate: branchHead(paths.mainRepoRoot, task.branch),
@@ -978,4 +1041,14 @@ export function resolveActiveTask(
 
   const byActor = all.find((t) => t.assignee === actor);
   return byActor ?? null;
+}
+
+export function assertLease(task: TaskRecord, leaseId: string | null | undefined) {
+  if (
+    !leaseId ||
+    task.leaseId !== leaseId ||
+    !task.claimExpiresAt ||
+    Date.parse(task.claimExpiresAt) <= Date.now()
+  )
+    throw new Error('Stale lease for ' + task.id);
 }

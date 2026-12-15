@@ -307,7 +307,8 @@ export function rollbackToCheckpoint(
       const parts = line.split('\t');
       const status = parts[0] ?? '';
       const file = unquoteGitPath(parts[1] ?? '');
-      if (!file) continue;
+      if (!file || file === '.lattice/stream.jsonl' || file === '.lattice/stream.jsonl.lock')
+        continue;
       if (status === 'D') {
         filesRemoved.push(file);
       } else {

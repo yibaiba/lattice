@@ -90,6 +90,7 @@ export const VerdictFindingSchema = z.object({
 export type VerdictFinding = z.infer<typeof VerdictFindingSchema>;
 
 export const VerdictRecordSchema = z.object({
+  verificationSource: z.enum(['independent', 'automatic', 'legacy']).optional(),
   id: z.string().min(1),
   taskId: z.string().min(1),
   kind: z.enum(['review', 'verify']),
@@ -160,7 +161,10 @@ export const GateReportSchema = z.object({
 });
 export type GateReport = z.infer<typeof GateReportSchema>;
 
+export const DeliverySchema = z.enum(['implementation', 'research', 'verification']);
 export interface TaskRecord {
+  leaseId?: string | null;
+  delivery?: z.infer<typeof DeliverySchema>;
   id: string;
   title: string;
   rigor: z.infer<typeof RigorSchema>;

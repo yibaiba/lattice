@@ -4,6 +4,7 @@ import YAML from 'yaml';
 import { z } from 'zod';
 import {
   AcceptanceCriterionSchema,
+  DeliverySchema,
   RigorSchema,
   RoleContextManifestSchema,
   type LatticeConfig,
@@ -14,12 +15,13 @@ import {
 import type { RepoPaths } from '../util/index.js';
 import { computeExecutionWaves, validateTaskDag, type ExecutionWavePlan } from './dag.js';
 import { listWorkflowTasks, getMergeTargetBranch } from './merge-plan.js';
-import { checkNewId, createLocked, withCreationLock } from './creation.js';
+import { checkNewId, createLocked, createBatch } from './creation.js';
 
 export const PlanTaskItemSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   rigor: RigorSchema.optional(),
+  delivery: DeliverySchema.optional(),
   domain: z.string().optional(),
   dependsOn: z.array(z.string()).default([]),
   allow: z.array(z.string()).default([]),
@@ -30,7 +32,7 @@ export const PlanTaskItemSchema = z.object({
     .array(
       z.union([
         z.string().min(1),
-        z.object({ id: z.string().optional(), title: z.string().min(1) }),
+        z.object({ id: z.string().trim().min(1).optional(), title: z.string().min(1) }),
       ]),
     )
     .default([]),
@@ -101,6 +103,11 @@ export function previewTaskPlan(
       errors.push(`Duplicate task id in plan: '${t.id}'`);
     }
     seenInPlan.add(t.id);
+    const ids = t.steps.map((s, i) =>
+      typeof s === 'string' ? 'S' + (i + 1) : (s.id ?? 'S' + (i + 1)),
+    );
+    if (new Set(ids).size !== ids.length || ids.some((id) => !id.trim()))
+      errors.push('Invalid or duplicate step ID in ' + t.id);
     const error = paths && checkNewId(paths, t.id);
     if (error && !existingIds.has(t.id)) errors.push(error);
     if (existingIds.has(t.id)) {
@@ -180,7 +187,7 @@ export function applyTaskPlan(
   plan: TaskPlan,
   opts: { actor: string; role?: Role; dryRun?: boolean },
 ): PlanApplyResult {
-  return withCreationLock(paths, () => {
+  return createBatch({ db, paths, config }, (batch) => {
     const preview = previewTaskPlan(db, config, plan, paths);
     if (!preview.valid) {
       throw new Error(`Invalid task plan:\n- ${preview.errors.join('\n- ')}`);
@@ -208,9 +215,10 @@ export function applyTaskPlan(
       const rigor = item.rigor ?? plan.defaultRigor ?? config.defaultRigor;
       const steps = item.steps.map((s) => (typeof s === 'string' ? { title: s } : s));
       const task = createLocked(
-        { db, paths, config },
+        { db, paths, config, batch },
         {
           id: item.id,
+          delivery: item.delivery,
           title: item.title,
           rigor,
           domain: item.domain,

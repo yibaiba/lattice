@@ -16,12 +16,12 @@ export function printOut(data: unknown, asJson: boolean, humanText?: string): vo
   process.stdout.write(output + '\n');
 }
 
-export function openCtx(cwd?: string) {
+export function openCtx(cwd?: string, sync = true) {
   const paths = resolveRepoPaths(cwd ?? process.cwd());
   const config = loadConfig(paths);
   const identity = loadLocalIdentity(paths);
   const db = openStateDb(paths.stateDbPath);
-  if (config.syncMode === 'git') {
+  if (sync && config.syncMode === 'git') {
     ensureSynced(db, paths.streamPath);
   }
   return { paths, config, identity, db };

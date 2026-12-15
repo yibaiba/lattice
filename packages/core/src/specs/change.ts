@@ -43,6 +43,12 @@ export function getChangeFilePath(paths: RepoPaths, taskId: string): string {
 }
 
 export function writeChangeDocument(paths: RepoPaths, opts: CreateChangeOptions): ChangeDocument {
+  const doc = renderChangeDocument(paths, opts);
+  fs.mkdirSync(path.dirname(doc.filePath), { recursive: true });
+  fs.writeFileSync(doc.filePath, doc.raw, { flag: 'wx' });
+  return doc;
+}
+export function renderChangeDocument(paths: RepoPaths, opts: CreateChangeOptions): ChangeDocument {
   const frontmatter = ChangeFrontmatterSchema.parse({
     id: opts.id,
     title: opts.title,
@@ -76,8 +82,6 @@ export function writeChangeDocument(paths: RepoPaths, opts: CreateChangeOptions)
 
   const raw = stringifyFrontmatter(frontmatter as unknown as Record<string, unknown>, body);
   const filePath = getChangeFilePath(paths, opts.id);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, raw, { encoding: 'utf8', flag: 'wx' });
 
   return {
     frontmatter,

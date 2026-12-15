@@ -8,7 +8,7 @@ import { type LatticeConfig, type LessonRecord, type SessionMemory } from '../sc
 import { checkStaleSpecs, indexLivingSpecs } from '../specs/index.js';
 import {
   appendEvent,
-  ensureSynced,
+  syncLocked,
   getMeta,
   getStreamLockPath,
   recordStreamSyncMeta,
@@ -1152,7 +1152,7 @@ export function compactMemory(
   if (config.syncMode === 'git' && fs.existsSync(paths.streamPath)) {
     withFileLock(getStreamLockPath(paths.streamPath), () => {
       // Sync any events appended concurrently before rewriting stream.jsonl
-      ensureSynced(db, paths.streamPath);
+      syncLocked(db, paths.streamPath);
 
       const rawLines = fs
         .readFileSync(paths.streamPath, 'utf8')

@@ -28,6 +28,8 @@ import { probeFileImports } from './import-probe.js';
 import { checkGateInputs } from './inputs.js';
 
 export interface RunGateOptions {
+  candidateId?: string;
+  leaseId?: string | null;
   taskId?: string;
   baseRef?: string;
   stagedOnly?: boolean;
@@ -148,7 +150,7 @@ export function runDeterministicGate(
             cwd: paths.worktreeRoot,
             command: ac.verify,
             timeoutSec: 120,
-            taskId: task.id,
+            taskId: opts.candidateId ?? task.id,
           });
           const countDrop =
             typeof ac.baselinePassCount === 'number' &&
@@ -203,7 +205,7 @@ export function runDeterministicGate(
         cwd: paths.worktreeRoot,
         command: cmdDef.cmd,
         timeoutSec: cmdDef.timeoutSec,
-        taskId: task?.id,
+        taskId: opts.candidateId ?? task?.id,
       });
       if (digest.exitCode !== 0) {
         issues.push({
@@ -281,7 +283,7 @@ export function runDeterministicGate(
     issues.push(...checkGateInputs(paths, task, { requireCleanTree, expectedHead: headSha }));
   }
   const passed = !issues.some((i) => i.severity === 'block');
-  if (passed) {
+  if (passed && !opts.candidateId) {
     recordAimdClean(db, { taskId: task?.id, weight: 5 });
   }
   const report: GateReport = {
@@ -299,9 +301,10 @@ export function runDeterministicGate(
     createdAt: nowIso(),
   };
 
-  if (fullGate) {
+  if (fullGate && !opts.candidateId) {
     appendEvent(db, paths.streamPath, config.syncMode, {
       type: 'task.gated',
+      leaseId: opts.leaseId,
       taskId: task?.id,
       actor: opts.actor,
       role: 'implementer',

@@ -150,6 +150,9 @@ lt ui
 
 ### Worktrees, approvals and recovery
 
+- Automated implementation tasks require a committed file change outside harness metadata. Use `--delivery research` for a committed report or `--delivery verification` for an executable acceptance check with a captured log. Plan items accept the same `delivery` field.
+- Wave allows automatic L2 verification after successful gate and review by default. Set `requireIndependentVerify: true` in `.lattice/lattice.yaml` to require a verifier distinct from both implementer and reviewer.
+- Use `lt sync --check` to compare projections with history and `lt sync` to publish queued events and replay additions. After a history rewrite, inspect and back up the stream before running `lt sync --rebuild`. Repair corrupt records first. Claim exclusion applies to processes sharing a database. Resolve conflicting offline histories during sync.
 - Workers for `lt wave` and `lt arena run` must commit their changes, including workers launched through `--cmd-override`. Wave reports existing edits before starting a worker in a reused worktree. Find the directory with `lt wt list`, inspect it with `git status --short`, handle your edits there and run `lt next`.
 - A `--resolve-cmd` script must stage its resolved files and any intended companion edits. The queue continues the rebase. For L1/L2 branches with missing worktrees the queue restores a worktree and runs the integration gate. Use `--no-cleanup` to keep it after a successful merge.
 - L2 approvals apply to the submitted version. A clean rebase keeps approvals only when the changed paths, file modes and before/after Git objects match. After conflict resolution or changes to the implementation, follow `lt next` to gate, submit, review and verify again.
