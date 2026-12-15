@@ -689,7 +689,7 @@ function probeRubyImports(repoRoot: string, norm: string, content: string): Impo
 export function probeFileImports(
   repoRoot: string,
   relFilePath: string,
-  contentOverride?: string,
+  contentOverride?: string | (() => string),
 ): ImportIssue[] {
   const norm = normalizeRelPath(relFilePath);
   const ext = path.extname(norm).toLowerCase();
@@ -711,11 +711,12 @@ export function probeFileImports(
 
   const absPath = path.resolve(repoRoot, norm);
   const rawContent =
-    contentOverride !== undefined
-      ? contentOverride
-      : fs.existsSync(absPath)
-        ? fs.readFileSync(absPath, 'utf8')
-        : null;
+    typeof contentOverride === 'function'
+      ? contentOverride()
+      : (contentOverride ??
+        (fs.existsSync(absPath) && fs.lstatSync(absPath).isFile()
+          ? fs.readFileSync(absPath, 'utf8')
+          : null));
   if (rawContent === null) return [];
 
   if (ext === '.py') return probePythonImports(repoRoot, norm, rawContent);

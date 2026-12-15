@@ -23,6 +23,7 @@ import {
   type SpecValidationResult,
 } from '../specs/index.js';
 import { saveLesson } from '../memory/index.js';
+import { checkSpecTamper } from '../gates/boundary.js';
 import { appendEvent, getTaskById, listAllTasks } from '../store/index.js';
 import {
   getCurrentBranch,
@@ -124,7 +125,7 @@ export function createTask(
       nonGoals: params.nonGoals,
       deltaMarkdown: params.deltaMarkdown,
     });
-    specPath = normalizeRelPath(path.relative(paths.worktreeRoot, doc.filePath));
+    specPath = normalizeRelPath(path.relative(path.dirname(paths.latticeDir), doc.filePath));
     specHash = doc.hash;
   }
 
@@ -787,6 +788,8 @@ export function submitTask(
         `Cannot submit ${task.id}: HEAD (${currentSha.slice(0, 8)}) changed after last passing gate (${task.lastGateSha.slice(0, 8)}). Re-run 'lt gate ${task.id}'.`,
       );
     }
+    const [specIssue] = checkSpecTamper(paths, task);
+    if (specIssue) throw new Error(`Cannot submit ${task.id}: ${specIssue.message}`);
   }
 
   let nextStatus: TaskStatus;

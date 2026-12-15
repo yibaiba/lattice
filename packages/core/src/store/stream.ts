@@ -224,6 +224,8 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
            rigor = COALESCE(?, rigor),
            domain = COALESCE(?, domain),
            spec_hash = COALESCE(?, spec_hash),
+           last_gate_passed = 0,
+           status = CASE WHEN status = 'gated' THEN 'in_progress' ELSE status END,
            allow_globs_json = COALESCE(?, allow_globs_json),
            deny_globs_json = COALESCE(?, deny_globs_json),
            strict_boundary = COALESCE(?, strict_boundary),

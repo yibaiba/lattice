@@ -1,6 +1,5 @@
-import path from 'node:path';
 import type { GateIssue, LatticeConfig, TaskRecord } from '../schema/index.js';
-import { computeChangeSpecHash } from '../specs/index.js';
+import { computeChangeSpecHash, getChangeFilePath } from '../specs/change.js';
 import {
   matchGlobList,
   normalizeRelPath,
@@ -232,9 +231,20 @@ export function redactSecrets(text: string): { redacted: string; redactedCount: 
 
 export function checkSpecTamper(paths: RepoPaths, task: TaskRecord | null): GateIssue[] {
   if (!task || !task.specPath || !task.specHash) return [];
-  const absSpec = path.resolve(paths.worktreeRoot, task.specPath);
-  const currentHash = computeChangeSpecHash(absSpec);
-  if (currentHash && currentHash !== task.specHash) {
+  // Linked worktrees share the change document, including edits not committed to Git.
+  const currentHash = computeChangeSpecHash(getChangeFilePath(paths, task.id));
+  if (currentHash === null) {
+    return [
+      {
+        gate: 'spec-integrity',
+        ruleId: 'spec-file-missing',
+        severity: 'block',
+        message: `Change spec file not found: ${task.specPath}. Restore the locked spec for ${task.id}.`,
+        file: task.specPath,
+      },
+    ];
+  }
+  if (currentHash !== task.specHash) {
     return [
       {
         gate: 'spec-integrity',

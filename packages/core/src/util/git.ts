@@ -1,7 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeRelPath } from './glob.js';
 
 export interface RepoPaths {
   /** Top-level directory of the current git working tree (or cwd if not a git repo). */
@@ -46,7 +45,7 @@ export function runGit(
   return {
     ok: res.status === 0,
     stdout: (res.stdout ?? '').trimEnd(),
-    stderr: (res.stderr ?? '').trimEnd(),
+    stderr: res.error?.message ?? (res.stderr ?? '').trimEnd(),
     status: res.status ?? 1,
   };
 }
@@ -191,138 +190,6 @@ export function getCurrentBranch(cwd: string): string {
 export function getHeadSha(cwd: string): string {
   const res = runGit(cwd, ['rev-parse', 'HEAD']);
   return res.ok && res.stdout.trim() ? res.stdout.trim() : 'UNBORN';
-}
-
-export function isWorkingTreeClean(cwd: string): { clean: boolean; dirtyFiles: string[] } {
-  const res = runGit(cwd, ['status', '--porcelain']);
-  if (!res.ok) return { clean: true, dirtyFiles: [] };
-  const dirtyFiles = res.stdout
-    .split(/\r?\n/)
-    .filter((line) => line.length > 0)
-    .map((line) => normalizeRelPath(unquoteGitPath(line.slice(3))));
-  return { clean: dirtyFiles.length === 0, dirtyFiles };
-}
-
-export function getDiffFiles(cwd: string, baseRef: string, stagedOnly = false): string[] {
-  const files = new Set<string>();
-  if (stagedOnly) {
-    const staged = runGit(cwd, ['diff', '--cached', '--name-only']);
-    if (staged.ok) {
-      for (const line of staged.stdout.split(/\r?\n/)) {
-        if (line.trim()) files.add(normalizeRelPath(unquoteGitPath(line)));
-      }
-    }
-    return [...files].sort();
-  }
-
-  if (baseRef && baseRef !== 'UNBORN') {
-    const committed = runGit(cwd, ['diff', '--name-only', `${baseRef}...HEAD`]);
-    if (committed.ok) {
-      for (const line of committed.stdout.split(/\r?\n/)) {
-        if (line.trim()) files.add(normalizeRelPath(unquoteGitPath(line)));
-      }
-    } else {
-      const direct = runGit(cwd, ['diff', '--name-only', `${baseRef}..HEAD`]);
-      if (direct.ok) {
-        for (const line of direct.stdout.split(/\r?\n/)) {
-          if (line.trim()) files.add(normalizeRelPath(unquoteGitPath(line)));
-        }
-      }
-    }
-  }
-
-  const working = runGit(cwd, ['status', '--porcelain']);
-  if (working.ok) {
-    for (const line of working.stdout.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const filePart = line.slice(3).trim().split(' -> ').pop() ?? '';
-      if (filePart) files.add(normalizeRelPath(unquoteGitPath(filePart)));
-    }
-  }
-
-  return [...files].sort();
-}
-
-export interface AddedDiffLine {
-  file: string;
-  line: number;
-  text: string;
-}
-
-/**
- * Extracts all added lines from git diff (either staged-only or baseRef..working tree)
- * with accurate file path and 1-based line numbers.
- */
-export function getAddedDiffLines(
-  cwd: string,
-  baseRef: string,
-  stagedOnly = false,
-): { added: AddedDiffLine[]; deletedFiles: string[] } {
-  const args = stagedOnly
-    ? ['diff', '--cached', '--unified=0', '--no-color']
-    : baseRef && baseRef !== 'UNBORN'
-      ? ['diff', '--unified=0', '--no-color', baseRef]
-      : ['diff', '--unified=0', '--no-color', 'HEAD'];
-
-  const res = runGit(cwd, args);
-  const added: AddedDiffLine[] = [];
-  const deletedFiles: string[] = [];
-
-  if (res.ok && res.stdout) {
-    let currentFile = '';
-    let currentLine = 0;
-    const lines = res.stdout.split(/\r?\n/);
-    for (const raw of lines) {
-      if (raw.startsWith('diff --git ')) {
-        const quotedM = raw.match(/^diff --git "a\/(.+?)" "b\/(.+)"$/);
-        const plainM = raw.match(/^diff --git a\/(.+?) b\/(.+)$/);
-        const bPath = quotedM?.[2] ? unquoteGitPath(`"${quotedM[2]}"`) : plainM?.[2];
-        currentFile = bPath ? normalizeRelPath(bPath) : '';
-        currentLine = 0;
-        continue;
-      }
-      if (raw.startsWith('deleted file mode ') && currentFile) {
-        deletedFiles.push(currentFile);
-        continue;
-      }
-      if (raw.startsWith('@@ ')) {
-        const m = raw.match(/\+(\d+)(?:,(\d+))?/);
-        currentLine = m?.[1] ? Number.parseInt(m[1], 10) : 1;
-        continue;
-      }
-      if (raw.startsWith('+++') || raw.startsWith('---')) continue;
-      if (raw.startsWith('+') && currentFile) {
-        added.push({ file: currentFile, line: currentLine, text: raw.slice(1) });
-        currentLine += 1;
-      }
-    }
-  }
-
-  // Also include untracked non-ignored files when not stagedOnly
-  if (!stagedOnly) {
-    const untracked = runGit(cwd, ['ls-files', '--others', '--exclude-standard']);
-    if (untracked.ok && untracked.stdout) {
-      for (const rel of untracked.stdout.split(/\r?\n/)) {
-        const trimmed = unquoteGitPath(rel);
-        if (!trimmed) continue;
-        const abs = path.join(cwd, trimmed);
-        try {
-          const stat = fs.statSync(abs);
-          if (!stat.isFile() || stat.size > 512 * 1024) continue;
-          const content = fs.readFileSync(abs, 'utf8');
-          if (content.includes('\u0000')) continue;
-          const fileLines = content.split(/\r?\n/);
-          fileLines.forEach((text, idx) => {
-            added.push({ file: normalizeRelPath(trimmed), line: idx + 1, text });
-          });
-        } catch {
-          // Ignore unreadable files
-        }
-      }
-    }
-  }
-
-  return { added, deletedFiles };
 }
 
 export function countCommitsBetween(

@@ -3,6 +3,12 @@ export * from './hash.js';
 export * from './glob.js';
 export * from './yaml.js';
 export * from './git.js';
+export {
+  getAddedDiffLines,
+  getDiffFiles,
+  isWorkingTreeClean,
+  type AddedDiffLine,
+} from './git-diff.js';
 export * from './registry.js';
 export * from './config-io.js';
 export * from './routing.js';

@@ -4,7 +4,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { isSupportedNodeVersion } from './version.js';
 import { compactMemory, listVaccineCandidates, proposeRuleGraduations } from './memory/index.js';
 import type { LatticeConfig } from './schema/index.js';
-import { checkStaleSpecs, computeChangeSpecHash, getChangeFilePath } from './specs/index.js';
+import { checkSpecTamper } from './gates/boundary.js';
+import { checkStaleSpecs } from './specs/index.js';
 import { ensureSynced, listAllTasks, openStateDb } from './store/index.js';
 import {
   findUnignoredBuildArtifactPaths,
@@ -695,13 +696,22 @@ export function computeNextAction(
   // 2. Active task workflow progression
   const active = resolveActiveTask(db, paths, actor);
   if (active) {
-    const changePath = getChangeFilePath(paths, active.id);
-    const diskHash = computeChangeSpecHash(changePath);
-    if (active.specHash && diskHash && diskHash !== active.specHash) {
+    const [specIssue] = checkSpecTamper(paths, active);
+    if (specIssue?.ruleId === 'spec-file-missing') {
+      return {
+        priority: 'urgent',
+        headline: `Restore the missing change spec for ${active.id}`,
+        reason: specIssue.message,
+        command: `lt spec validate ${active.id}`,
+        taskId: active.id,
+        secondaryCommands: [`lt task show ${active.id}`],
+      };
+    }
+    if (specIssue) {
       return {
         priority: 'urgent',
         headline: `Spec changed on disk for active task ${active.id}`,
-        reason: 'Change spec hash differs from locked specHash; gate will flag spec-tampered.',
+        reason: specIssue.message,
         command: `lt spec sync ${active.id} --role architect`,
         taskId: active.id,
         secondaryCommands: [`lt spec show ${active.id}`],

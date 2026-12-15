@@ -12,15 +12,8 @@ import { findUnmodifiedDownstreamCallers } from '../context/blast.js';
 import { runCapturedCommand, verifyTddRedGreenProof } from '../context/log-sandbox.js';
 import { runTargetedMutationProbe } from './mutate.js';
 import { appendEvent, getTaskById } from '../store/index.js';
-import {
-  getAddedDiffLines,
-  getDiffFiles,
-  getHeadSha,
-  isWorkingTreeClean,
-  nowIso,
-  shortId,
-  type RepoPaths,
-} from '../util/index.js';
+import { collectGateDiff } from '../util/git-diff.js';
+import { getHeadSha, nowIso, shortId, type RepoPaths } from '../util/index.js';
 import { createCheckpoint } from '../workspace/checkpoint.js';
 import { assessEditRisk, recordAimdClean, resolveEffectiveProfile } from '../hooks/profile.js';
 import { loadLocalIdentity } from '../util/config-io.js';
@@ -67,6 +60,7 @@ export function runDeterministicGate(
 ): GateReport {
   const startMs = Date.now();
   const task: TaskRecord | null = opts.taskId ? getTaskById(db, opts.taskId) : null;
+  if (opts.taskId !== undefined && !task) throw new Error(`Task not found: ${opts.taskId}`);
   const baseRef = opts.baseRef ?? task?.baseSha ?? 'HEAD';
   const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
   const stagedOnly = Boolean(opts.stagedOnly);
@@ -85,15 +79,15 @@ export function runDeterministicGate(
   }
 
   // 3. Collect diff files & added lines
-  const touchedFiles = paths.isGitRepo ? getDiffFiles(paths.worktreeRoot, baseRef, stagedOnly) : [];
-  const { added, deletedFiles } = paths.isGitRepo
-    ? getAddedDiffLines(paths.worktreeRoot, baseRef, stagedOnly)
-    : { added: [], deletedFiles: [] };
+  const { staged, touchedFiles, dirtyFiles, added, deletedFiles } = collectGateDiff(paths, {
+    headSha,
+    baseRef,
+    stagedOnly,
+  });
 
   // Working tree cleanliness check (only on full gate, not staged pre-commit)
   if (!stagedOnly && !opts.quick && config.gates.requireCleanTree && paths.isGitRepo) {
-    const clean = isWorkingTreeClean(paths.worktreeRoot);
-    const nonLatticeDirty = clean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
+    const nonLatticeDirty = dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
     if (nonLatticeDirty.length > 0) {
       issues.push({
         gate: 'hygiene',
@@ -138,7 +132,9 @@ export function runDeterministicGate(
   // 7. Sub-second import probe across touched source files
   for (const file of touchedFiles) {
     if (isHarnessScaffoldPath(file)) continue;
-    const importIssues = probeFileImports(paths.worktreeRoot, file);
+    const readStaged = staged?.get(file);
+    if (readStaged === null) continue;
+    const importIssues = probeFileImports(paths.worktreeRoot, file, readStaged);
     for (const imp of importIssues) {
       issues.push({
         gate: 'import-probe',
