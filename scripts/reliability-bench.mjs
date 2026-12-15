@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { initProject } from '@lattice/adapters';
 import { seedEvents } from './replay-bench.mjs';
+import { measureStartup } from './startup-bench.mjs';
 import {
   openStateDb,
   appendEvent,
@@ -103,15 +104,13 @@ async function parallel(width, fn) {
 function assertDecision(stdout, expected) {
   assert.equal(JSON.parse(stdout).hookSpecificOutput?.permissionDecision, expected);
 }
-function coldHooks(cwd, expected) {
-  return samples(100, () => {
-    const stdout = execFileSync(
-      process.execPath,
-      [cli, 'hook', 'pre_tool', '--client', 'claude', '--cwd', cwd],
-      { input, timeout: 15000, encoding: 'utf8' },
-    );
-    assertDecision(stdout, expected);
-  });
+function coldHook(cwd, expected) {
+  const stdout = execFileSync(
+    process.execPath,
+    [cli, 'hook', 'pre_tool', '--client', 'claude', '--cwd', cwd],
+    { input, timeout: 15000, encoding: 'utf8' },
+  );
+  assertDecision(stdout, expected);
 }
 async function concurrent(paths) {
   const run = promisify(execFile);
@@ -152,21 +151,6 @@ async function concurrent(paths) {
       (1000 * calls.length) / (now() - start);
   }
 }
-function startupControls() {
-  const probe = fileURLToPath(new URL('./hook-load-bench.mjs', import.meta.url));
-  const empty = [];
-  const imports = [];
-  const options = { timeout: 15000, encoding: 'utf8' };
-  for (let i = 0; i < 50; i++) {
-    empty.push(measure(() => execFileSync(process.execPath, ['-e', ''], options)));
-    const ms = JSON.parse(execFileSync(process.execPath, [probe], options));
-    assert.ok(Number.isFinite(ms) && ms > 0);
-    imports.push(ms);
-  }
-  metric('startup-empty-node', empty);
-  metric('startup-bundle-import', imports);
-}
-
 function hookLatency(cwd) {
   metric(
     'hook-warm',
@@ -175,8 +159,7 @@ function hookLatency(cwd) {
       assertDecision(result.stdout, 'allow');
     }),
   );
-  metric('hook-cold', coldHooks(cwd, 'allow'));
-  startupControls();
+  measureStartup(() => coldHook(cwd, 'allow'), { measure, metric });
 }
 function activeTasks(paths, db) {
   const { initialClaims } = report.workload;
@@ -248,7 +231,10 @@ async function history(paths, db, git) {
   const config = loadConfig(paths);
   config.gates.forbiddenPaths.push('**/f[0-9].txt');
   saveConfig(paths, config);
-  metric('hook-custom-deny', coldHooks(cwd, 'deny'));
+  metric(
+    'hook-custom-deny',
+    samples(100, () => coldHook(cwd, 'deny')),
+  );
 }
 async function bench(root) {
   const cwd = path.join(root, 'repo');

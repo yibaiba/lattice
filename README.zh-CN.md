@@ -170,7 +170,7 @@ lt ui
 
 默认模式对 1 万和 10 万事件各执行三次完整重建。查看 `metrics["rebuild-100000"].passes` 可了解每个阶段的实际耗时和进程 CPU 时间，单位均为毫秒。每轮先在内存校验，再清空投影、写入 SQLite、恢复租约并提交。每轮结束后核对六张表的数据摘要，校验时间单独排除。建议在同一台机器上比较多轮中位数，三次样本不足以判断尾延迟。
 
-`startup-empty-node` 和 `startup-bundle-import` 分别单独测量空 Node 进程和模块导入，`hook-cold` 测量完整 CLI 调用。
+Hook 冷启动基准共 50 轮，每轮按空 Node 进程（`startup-empty-node`）、完整 CLI（`hook-cold`）、仅导入 Hook 包的进程（`startup-bundle-process`）、完整 CLI 的顺序运行，下一轮反向执行。这三项都包含进程创建和退出。`startup-bundle-import` 在导入进程内部单独记录导入耗时（`rawMs`）和 CPU 时间（`rawCpuMs`），单位为毫秒。对照数据按轮次对应，`hook-cold.rawMs` 每两个样本对应一轮。各项分位数不能直接相减来估算阶段耗时。
 
 ## 开源协议
 

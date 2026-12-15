@@ -194,7 +194,7 @@ After `pnpm build`, run `pnpm --silent bench:reliability` for long histories or 
 
 For each history size (10,000 and 100,000 events), the default benchmark runs three full rebuilds. Inspect `metrics["rebuild-100000"].passes` for elapsed and process CPU milliseconds per phase. Each pass validates in memory, resets projections, replays into SQLite, then restores leases and commits. The benchmark verifies a digest of six populated tables after each pass, outside the timed interval. Compare medians across runs on the same machine. Three samples cannot establish tail latency.
 
-Use `startup-empty-node` and `startup-bundle-import` as separate controls for process startup and module loading. `hook-cold` measures the entire CLI invocation.
+The cold-start benchmark runs 50 rounds, alternating forward and reverse order. Each round launches an empty Node process (`startup-empty-node`), the full CLI (`hook-cold`), a process that only imports the Hook bundle (`startup-bundle-process`), and the full CLI again. All three metrics include process creation and exit. Inside the import process, `startup-bundle-import` records elapsed time (`rawMs`) and CPU time (`rawCpuMs`) in milliseconds for the import alone. Control samples align by round, with two consecutive `hook-cold.rawMs` samples per round. Subtracting percentiles across metrics cannot isolate a phase's duration.
 
 ## License
 
