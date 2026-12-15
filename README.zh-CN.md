@@ -135,6 +135,7 @@ lt ui
 
 ### 工作树、审批与恢复
 
+- 用 `lt wave status [runId]` 查看阶段和工作树。中断后执行 `lt wave resume [runId]`，省略 ID 选择最近一次实际运行。已确认的交付可继续验收与合并。外部调用结果未知时，先核对工作树、日志和 `lt replay <taskId>`，再手动完成该步骤。自定义命令不会持久化。用 `lt wave cancel <runId>` 停止调度，运行中的 Worker 由所属进程终止，工作树和认领保留供检查。
 - 自动开发任务默认使用 `--delivery implementation`，需要提交有效文件差异。调研任务用 `--delivery research` 提交报告，纯验收任务用 `--delivery verification` 并配置可执行的 AC 验证命令。批量计划使用同名 `delivery` 字段。
 - L2 默认允许 Wave 在 Gate 和 Review 通过后自动验证。需要独立验证时，在 `.lattice/lattice.yaml` 设置 `requireIndependentVerify: true`，由区别于实现者和审查者的第三位参与者执行 Verify。
 - `lt sync --check` 对照事件历史检查本地状态，`lt sync` 发布积压事件并同步新增记录。历史被改写时，先核对并备份事件文件，再用 `lt sync --rebuild` 重建业务状态。损坏行须先修复。共享同一状态库的进程可以互斥认领，离线分支的冲突需在同步时解决。

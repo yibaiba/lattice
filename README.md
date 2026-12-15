@@ -150,6 +150,7 @@ lt ui
 
 ### Worktrees, approvals and recovery
 
+- Inspect the latest run with `lt wave status [runId]` and continue with `lt wave resume [runId]`. If an external call has an unknown outcome, inspect the worktree, logs and `lt replay <taskId>` before completing it manually. Custom commands are never stored. `lt wave cancel <runId>` stops dispatch and asks the owning process to terminate active workers. Worktrees and claims remain available for inspection.
 - Automated implementation tasks require a committed file change outside harness metadata. Use `--delivery research` for a committed report or `--delivery verification` for an executable acceptance check with a captured log. Plan items accept the same `delivery` field.
 - Wave allows automatic L2 verification after successful gate and review by default. Set `requireIndependentVerify: true` in `.lattice/lattice.yaml` to require a verifier distinct from both implementer and reviewer.
 - Use `lt sync --check` to compare projections with history and `lt sync` to publish queued events and replay additions. After a history rewrite, inspect and back up the stream before running `lt sync --rebuild`. Repair corrupt records first. Claim exclusion applies to processes sharing a database. Resolve conflicting offline histories during sync.

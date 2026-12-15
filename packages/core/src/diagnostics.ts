@@ -1,3 +1,5 @@
+import { waveStatus } from './workflow/wave-state.js';
+
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -8,7 +10,7 @@ import { approvalProblem, checkoutProblem, recovery, workflowChecks } from './wo
 import { checkGateInputs } from './gates/inputs.js';
 import { checkSpecTamper } from './gates/boundary.js';
 import { checkStaleSpecs } from './specs/index.js';
-import { ensureSynced, openStateDb } from './store/index.js';
+import { getTaskById, ensureSynced, openStateDb } from './store/index.js';
 import {
   findUnignoredBuildArtifactPaths,
   getCurrentBranch,
@@ -77,6 +79,7 @@ export interface ModelTelemetryEntry {
 }
 
 export interface TaskCostSummary {
+  costSource?: 'reported' | 'estimated' | 'unknown' | 'mixed';
   taskId: string;
   runs: number;
   inputTokens: number;
@@ -307,7 +310,7 @@ export function getTaskCostSummary(db: DatabaseSync, taskId: string): TaskCostSu
     const row = db
       .prepare(
         `SELECT
-           COUNT(*) AS runs,
+           COUNT(*) AS runs, CASE WHEN COUNT(DISTINCT cost_source)>1 THEN 'mixed' ELSE MIN(cost_source) END AS source,
            SUM(input_tokens) AS in_tok,
            SUM(output_tokens) AS out_tok,
            SUM(cost_usd) AS cost_usd,
@@ -318,6 +321,7 @@ export function getTaskCostSummary(db: DatabaseSync, taskId: string): TaskCostSu
       .get(taskId) as
       | {
           runs: number;
+          source: TaskCostSummary['costSource'];
           in_tok: number | null;
           out_tok: number | null;
           cost_usd: number | null;
@@ -328,6 +332,7 @@ export function getTaskCostSummary(db: DatabaseSync, taskId: string): TaskCostSu
     return {
       taskId,
       runs: Number(row?.runs ?? 0),
+      costSource: row?.source ?? 'unknown',
       inputTokens: Number(row?.in_tok ?? 0),
       outputTokens: Number(row?.out_tok ?? 0),
       totalCostUsd: Math.round(Number(row?.cost_usd ?? 0) * 10000) / 10000,
@@ -450,6 +455,36 @@ export function auditAgentsMdHygiene(repoRoot: string): DoctorCheck {
 
 export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[] {
   const checks: DoctorCheck[] = [];
+  const wave = waveStatus(db);
+  if (wave && !['completed', 'cancelled'].includes(wave.state))
+    checks.push({
+      name: 'wave',
+      ok: !['failed', 'interrupted'].includes(wave.state),
+      detail:
+        wave.state +
+        ' ' +
+        (wave.error ?? wave.tasks.find((t) => t.error)?.error ?? '') +
+        ' lt wave status ' +
+        wave.runId,
+    });
+  if (fs.existsSync(paths.configPath) && loadConfig(paths).syncMode === 'git') {
+    try {
+      if (db.prepare('SELECT 1 FROM event_outbox LIMIT 1').get())
+        throw new Error('Pending events. Run lt sync.');
+      ensureSynced(db, paths.streamPath);
+      checks.push({
+        name: 'event-stream',
+        ok: true,
+        detail: 'Stream synced. Run lt sync --check to compare projections.',
+      });
+    } catch (error) {
+      checks.push({
+        name: 'event-stream',
+        ok: false,
+        detail: String(error) + ' Run lt sync --check.',
+      });
+    }
+  }
 
   checks.push({
     name: 'node-runtime',
@@ -608,7 +643,7 @@ export function repairRepoDoctor(
   }
 
   if (config.syncMode === 'git' && fs.existsSync(paths.streamPath)) {
-    const synced = ensureSynced(db, paths.streamPath, true);
+    const synced = ensureSynced(db, paths.streamPath);
     if (synced.replayed > 0) {
       repairs.push(`Replayed ${synced.replayed} event(s) from stream.jsonl`);
     }
@@ -672,7 +707,50 @@ export function computeNextAction(
     };
   }
 
-  if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
+  if (config.syncMode === 'git') {
+    if (db.prepare('SELECT 1 FROM event_outbox LIMIT 1').get())
+      return {
+        priority: 'urgent',
+        headline: 'Publish pending events',
+        reason: 'A prior publication did not finish.',
+        command: 'lt sync',
+        secondaryCommands: ['lt sync --check'],
+      };
+    try {
+      ensureSynced(db, paths.streamPath);
+    } catch (error) {
+      return {
+        priority: 'urgent',
+        headline: 'Inspect event history',
+        reason: String(error),
+        command: 'lt sync --check',
+        secondaryCommands: ['lt doctor'],
+      };
+    }
+  }
+  const wave = waveStatus(db);
+  if (wave?.state === 'interrupted')
+    return {
+      priority: 'urgent',
+      headline: 'Recover ' + wave.runId,
+      reason: wave.tasks.map((t) => t.taskId + ' ' + t.stage).join(', '),
+      command: 'lt wave resume ' + wave.runId,
+      secondaryCommands: ['lt wave status ' + wave.runId],
+    };
+  const missing = wave?.tasks.find(
+    (item) =>
+      item.error?.includes('Awaiting delivery evidence') &&
+      getTaskById(db, item.taskId)?.status === 'gated',
+  );
+  if (missing)
+    return {
+      priority: 'action',
+      headline: 'Provide delivery evidence for ' + missing.taskId,
+      reason: missing.error!,
+      taskId: missing.taskId,
+      command: 'lt explain ' + missing.taskId,
+      secondaryCommands: ['lt wt list'],
+    };
   const allTasks = listWorkflowTasks(db, paths);
 
   // 1. Escalated tasks require human/architect decision first

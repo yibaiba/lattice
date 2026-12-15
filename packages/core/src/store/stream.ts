@@ -424,6 +424,9 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
           'UPDATE sessions SET superseded_by = ? WHERE topic_key = ? AND superseded_by IS NULL',
         ).run(s.id, s.topicKey);
       }
+      // FTS id is UNINDEXED. Only scan it when replacing an existing record.
+      if (db.prepare('SELECT 1 FROM sessions WHERE id=?').get(s.id))
+        db.prepare('DELETE FROM sessions_fts WHERE id = ?').run(s.id);
       db.prepare(
         `INSERT OR REPLACE INTO sessions(
           id, actor, branch, task_id, topic_key, summary,
@@ -442,7 +445,7 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
         s.supersededBy ?? null,
         s.createdAt,
       );
-      db.prepare('DELETE FROM sessions_fts WHERE id = ?').run(s.id);
+
       db.prepare(
         `INSERT INTO sessions_fts(id, actor, branch, topic_key, summary, decisions, open_loops, next_step)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -486,6 +489,9 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
           'UPDATE lessons SET superseded_by = ? WHERE topic_key = ? AND superseded_by IS NULL',
         ).run(l.id, l.topicKey);
       }
+      // FTS id is UNINDEXED. Only scan it when replacing an existing record.
+      if (db.prepare('SELECT 1 FROM lessons WHERE id=?').get(l.id))
+        db.prepare('DELETE FROM lessons_fts WHERE id = ?').run(l.id);
       db.prepare(
         `INSERT OR REPLACE INTO lessons(
           id, topic_key, path_globs_json, error_fingerprint, trigger_text,
@@ -505,7 +511,7 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
         l.supersededBy ?? null,
         l.createdAt,
       );
-      db.prepare('DELETE FROM lessons_fts WHERE id = ?').run(l.id);
+
       db.prepare(
         `INSERT INTO lessons_fts(id, topic_key, trigger_text, rule_text, fix_pattern)
          VALUES (?, ?, ?, ?, ?)`,
@@ -603,4 +609,13 @@ export function listAllTasks(db: DatabaseSync): TaskRecord[] {
     unknown
   >[];
   return rows.map(rowToTask);
+}
+
+export function tasksWithStatus(db: DatabaseSync, statuses: ReadonlySet<TaskStatus>): TaskRecord[] {
+  if (!statuses.size) return [];
+  const slots = Array.from(statuses, () => '?').join(',');
+  return db
+    .prepare(`${taskProjection} WHERE status IN (${slots}) ORDER BY updated_at DESC`)
+    .all(...statuses)
+    .map(rowToTask);
 }

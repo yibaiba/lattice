@@ -1,0 +1,271 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+import { initProject } from '@lattice/adapters';
+import {
+  openStateDb,
+  getTaskById,
+  resolveRepoPaths,
+  ensureSynced,
+  listAllTasks,
+} from '@lattice/core';
+import { runHookFast } from '@lattice/core/hook-fast';
+const seed = 20261215;
+const report = {
+  seed,
+  sha: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 10000 }).trim(),
+  node: process.version,
+  os: [os.platform(), os.release(), os.arch()],
+  cpu: os.cpus()[0].model,
+  cores: os.cpus().length,
+  memory: os.totalmem(),
+  metrics: {},
+  workload: {
+    gitFiles: 10000,
+    tasks: 10000,
+    sessions: 10000,
+    stateEvents: 80000,
+    logLines: 100000,
+  },
+  dirty: !!execFileSync('git', ['status', '--porcelain'], {
+    encoding: 'utf8',
+    timeout: 10000,
+  }).trim(),
+};
+const self = fileURLToPath(import.meta.url);
+const cli = path.resolve('packages/cli/dist/bin.js');
+const input = JSON.stringify({ tool_name: 'Read', tool_input: { file_path: 'f0.txt' } });
+const now = () => performance.now();
+const measure = (fn) => {
+  const t = now();
+  fn();
+  return now() - t;
+};
+const samples = (n, fn) => Array.from({ length: n }, () => measure(fn));
+function metric(key, ms) {
+  const sorted = ms.toSorted((a, b) => a - b);
+  const q = (p) => sorted[Math.ceil(ms.length * p) - 1];
+  const avg = ms.reduce((a, b) => a + b, 0) / ms.length;
+  report.metrics[key] = {
+    samples: ms.length,
+    meanMs: avg,
+    p50: q(0.5),
+    p95: q(0.95),
+    p99: q(0.99),
+    opsPerSecond: 1000 / avg,
+    rawMs: ms,
+  };
+  console.error(key, 'P50/P95/P99 ms', ...[q(0.5), q(0.95), q(0.99)].map((x) => x.toFixed(2)));
+}
+function contention(dbPath) {
+  const db = openStateDb(dbPath);
+  const waits = [];
+  const durations = samples(25, () => {
+    waits.push(measure(() => db.exec('BEGIN IMMEDIATE')));
+    db.prepare('INSERT OR REPLACE INTO runtime_counters(scope_key,updated_at) VALUES(?,?)').run(
+      'bench-' + process.pid,
+      new Date().toISOString(),
+    );
+    db.exec('COMMIT');
+  });
+  db.close();
+  console.log(JSON.stringify({ waits, durations }));
+}
+async function parallel(width, fn) {
+  const t = now();
+  const values = await Promise.all(Array.from({ length: width }, fn));
+  return { values, wall: now() - t };
+}
+async function concurrent(paths) {
+  const run = promisify(execFile);
+  for (const n of [1, 4, 8, 16]) {
+    const jobs = await parallel(n, async () =>
+      JSON.parse(
+        (await run(process.execPath, [self, 'writer', paths.stateDbPath], { timeout: 60000 }))
+          .stdout,
+      ),
+    );
+    metric(
+      'lock-' + n,
+      jobs.values.flatMap((v) => v.waits),
+    );
+    metric(
+      'write-' + n,
+      jobs.values.flatMap((v) => v.durations),
+    );
+    report.metrics['write-' + n].wallOpsPerSecond = (n * 25 * 1000) / jobs.wall;
+    const calls = [];
+    const start = now();
+    while (calls.length < 100) {
+      const hooks = await parallel(n, async () => {
+        const t = now();
+        const child = run(
+          process.execPath,
+          [cli, 'hook', 'pre_tool', '--client', 'claude', '--cwd', paths.mainRepoRoot],
+          { timeout: 60000 },
+        );
+        child.child.stdin.end(input);
+        JSON.parse((await child).stdout);
+        return now() - t;
+      });
+      calls.push(...hooks.values);
+    }
+    metric('hook-concurrent-' + n, calls);
+    report.metrics['hook-concurrent-' + n].wallOpsPerSecond =
+      (1000 * calls.length) / (now() - start);
+  }
+}
+function seedEvents(paths, db) {
+  let cursor = 0;
+  function append(count, make) {
+    const out = [];
+    for (let i = 0; i < count; i++) {
+      const id = cursor++;
+      out.push(
+        JSON.stringify({
+          eventId: 'e' + id,
+          ts: new Date(1700000000000 + id).toISOString(),
+          actor: 'bench',
+          ...make(i),
+        }) + '\n',
+      );
+      if (out.length === 1000) {
+        fs.appendFileSync(paths.streamPath, out.join(''));
+        out.length = 0;
+      }
+    }
+    fs.appendFileSync(paths.streamPath, out.join(''));
+  }
+  let tasks = 0;
+  for (const size of [100, 1000, 10000]) {
+    append(size - tasks, (i) => ({
+      type: 'task.created',
+      taskId: 'T' + (tasks + i),
+      payload: { id: 'T' + (tasks + i), title: 'Test ' + i, rigor: 'L1' },
+    }));
+    tasks = size;
+    metric('sync-to-' + size, [measure(() => ensureSynced(db, paths.streamPath))]);
+    metric(
+      'lookup-' + size,
+      samples(100, () => assert.ok(getTaskById(db, 'T' + (seed % size)))),
+    );
+    metric(
+      'list-' + size,
+      samples(5, () => assert.equal(listAllTasks(db).length, size)),
+    );
+  }
+  metric('rebuild-10000', [measure(() => ensureSynced(db, paths.streamPath, true))]);
+  append(10000, (i) => ({
+    type: 'memory.session',
+    payload: {
+      session: {
+        id: 's' + i,
+        actor: 'bench',
+        branch: 'main',
+        summary: 'session benchmark token' + i,
+        decisions: [],
+        openLoops: [],
+        nextStep: '',
+        createdAt: '2026-01-01',
+      },
+    },
+  }));
+  append(80000, (i) => ({
+    type: 'memory.state',
+    payload: { topicKey: 'k' + (i % 10000), value: String(i) },
+  }));
+  metric('increment-90000', [
+    measure(() => assert.equal(ensureSynced(db, paths.streamPath).replayed, 90000)),
+  ]);
+  metric('rebuild-100000', [
+    measure(() => assert.equal(ensureSynced(db, paths.streamPath, true).replayed, 100000)),
+  ]);
+  metric(
+    'fts-10000',
+    samples(100, () =>
+      assert.ok(
+        db.prepare('SELECT id FROM sessions_fts WHERE sessions_fts MATCH ?').get('token7654'),
+      ),
+    ),
+  );
+}
+async function bench(root) {
+  const cwd = path.join(root, 'repo');
+  fs.mkdirSync(cwd);
+  process.env.LATTICE_HOME = path.join(root, 'home');
+  const git = (...args) => execFileSync('git', args, { cwd, timeout: 60000 });
+  git('init', '-b', 'main');
+  for (let i = 0; i < 10000; i++) fs.writeFileSync(path.join(cwd, 'f' + i + '.txt'), String(i));
+  git('add', '.');
+  git('-c', 'user.name=bench', '-c', 'user.email=bench@example.org', 'commit', '-qm', 'base');
+  initProject({ cwd, actor: 'bench', targets: ['claude'], syncMode: 'git' });
+  const paths = resolveRepoPaths(cwd);
+  const db = openStateDb(paths.stateDbPath);
+  try {
+    seedEvents(paths, db);
+    db.exec(`WITH RECURSIVE lines(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM lines WHERE i<100000)
+    INSERT INTO log_lines_fts(run_id,line_no,text) SELECT 'run-'||(i/100),i,'asset line'||i FROM lines`);
+    metric(
+      'log-search-100000',
+      samples(100, () =>
+        assert.ok(
+          db
+            .prepare('SELECT run_id FROM log_lines_fts WHERE log_lines_fts MATCH ?')
+            .get('line45678'),
+        ),
+      ),
+    );
+
+    metric(
+      'status',
+      samples(10, () => git('status', '--short')),
+    );
+    const wt = path.join(root, 'wt');
+    metric('worktree', [measure(() => git('worktree', 'add', '--quiet', '--detach', wt))]);
+    metric(
+      'hook-warm',
+      samples(100, () =>
+        runHookFast({ cwd, event: 'pre_tool', client: 'claude', stdinText: input }),
+      ),
+    );
+    metric(
+      'hook-cold',
+      samples(100, () =>
+        JSON.parse(
+          execFileSync(
+            process.execPath,
+            [cli, 'hook', 'pre_tool', '--client', 'claude', '--cwd', cwd],
+            { input, timeout: 15000, encoding: 'utf8' },
+          ),
+        ),
+      ),
+    );
+    await concurrent(paths);
+    const count = db.prepare('SELECT COUNT(*) AS n FROM hook_events').get().n;
+    const expected = Object.entries(report.metrics)
+      .filter(([name]) => name.startsWith('hook-'))
+      .reduce((sum, [, m]) => sum + m.samples, 0);
+    assert.equal(count, expected, 'Every hook must leave a real decision');
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    report.dbBytes = fs.statSync(paths.stateDbPath).size;
+    report.streamBytes = fs.statSync(paths.streamPath).size;
+    report.failedHookCalls = expected - count;
+    report.peakRssKiB = process.resourceUsage().maxRSS;
+  } finally {
+    db.close();
+  }
+}
+if (process.argv[2] === 'writer') contention(process.argv[3]);
+else {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lt-perf-'));
+  try {
+    await bench(root);
+    console.log(JSON.stringify(report, null, 2));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}

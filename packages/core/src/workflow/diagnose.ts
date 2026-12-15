@@ -3,7 +3,13 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { DoctorCheck, NextActionRecommendation } from '../diagnostics.js';
 import { checkSpecTamper } from '../gates/boundary.js';
 import type { TaskRecord } from '../schema/index.js';
-import { getHeadSha, getCurrentBranch, resolveRepoPaths, type RepoPaths } from '../util/index.js';
+import {
+  loadConfig,
+  getHeadSha,
+  getCurrentBranch,
+  resolveRepoPaths,
+  type RepoPaths,
+} from '../util/index.js';
 import { approvalIssue, branchHead, checkReviewVersion } from './approval.js';
 import { validateTaskDag } from './dag.js';
 import { isIntegrated } from './merge-plan.js';
@@ -22,6 +28,7 @@ export function approvalProblem(
     if (task.status === 'merge_ready' && task.branch && paths.isGitRepo) {
       const root = paths.mainRepoRoot;
       return approvalIssue(db, task, {
+        requireIndependentVerify: loadConfig(paths).requireIndependentVerify,
         root,
         target: getHeadSha(root),
         candidate: branchHead(root, task.branch),

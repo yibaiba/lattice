@@ -11,6 +11,7 @@
     "build": "tsc -b && node scripts/bundle-hook.mjs",
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
+    "bench:reliability": "node scripts/reliability-bench.mjs",
     "test:claims": "node scripts/claim-stress.mjs",
     "test:watch": "vitest",
     "lint": "eslint packages test",

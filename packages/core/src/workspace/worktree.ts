@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { LatticeConfig, Role } from '../schema/index.js';
-import { appendEvent, getTaskById, listAllTasks } from '../store/index.js';
+import { appendEvent, getTaskById, tasksWithStatus } from '../store/index.js';
 import {
   getCurrentBranch,
   isWorkingTreeClean,
@@ -203,15 +203,13 @@ export function findFileReservationCollision(
   currentTaskId: string | null,
   relPath: string,
 ): { taskId: string; title: string; assignee: string | null } | null {
-  const active = listAllTasks(db).filter(
-    (t) =>
-      t.id !== currentTaskId &&
-      (t.status === 'claimed' || t.status === 'in_progress' || t.status === 'rework') &&
-      t.allowGlobs.length > 0,
-  );
-
+  const active = tasksWithStatus(db, new Set(['claimed', 'in_progress', 'rework']));
   for (const other of active) {
-    if (matchGlobList(relPath, other.allowGlobs)) {
+    if (
+      other.id !== currentTaskId &&
+      other.allowGlobs.length &&
+      matchGlobList(relPath, other.allowGlobs)
+    ) {
       return { taskId: other.id, title: other.title, assignee: other.assignee };
     }
   }

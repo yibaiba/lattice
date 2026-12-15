@@ -2969,7 +2969,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
         );
         return;
       }
-      const { paths, config, identity, db } = openCtx(globalCwd());
+      const { paths, config, identity, db } = openCtx(globalCwd(), false);
       try {
         const rec = computeNextAction(db, paths, config, identity.actor);
         const badge =
@@ -3002,7 +3002,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
       false,
     )
     .action((opts) => {
-      const { paths, config, db } = openCtx(globalCwd());
+      const { paths, config, db } = openCtx(globalCwd(), false);
       try {
         if (opts.fix) {
           const rep = repairRepoDoctor(db, paths, config);

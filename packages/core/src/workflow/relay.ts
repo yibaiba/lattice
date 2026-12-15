@@ -58,6 +58,7 @@ export interface RelayCommandSpec {
 }
 
 export interface RunRelayOptions {
+  isCancelled?: () => boolean;
   leaseId?: string | null;
   taskId: string;
   target: RelayTarget;
@@ -223,6 +224,7 @@ export function recordUsageTelemetry(
     modelFamily: ModelFamily;
     phase: string;
     usage: RelayUsageSummary;
+    costSource?: 'reported' | 'estimated' | 'unknown';
     durationMs: number;
   },
 ): void {
@@ -230,8 +232,8 @@ export function recordUsageTelemetry(
     db.prepare(
       `INSERT INTO usage_telemetry(
         task_id, actor, target, model_family, phase,
-        input_tokens, output_tokens, cost_usd, duration_ms, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        input_tokens, output_tokens, cost_usd, duration_ms, created_at,cost_source
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       entry.taskId ?? null,
       entry.actor,
@@ -243,6 +245,7 @@ export function recordUsageTelemetry(
       entry.usage.costUsd,
       entry.durationMs,
       nowIso(),
+      entry.costSource ?? 'unknown',
     );
   } catch {
     // Telemetry write must never fail relay execution
@@ -526,6 +529,7 @@ function invokeHeadlessAgentAsync(
   onOutputChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void,
   paths?: RepoPaths,
   mode?: RelayMode,
+  isCancelled?: () => boolean,
 ): Promise<{ exitCode: number; output: string; durationMs: number; modelFamily: ModelFamily }> {
   const driver = resolveRelayDriver(target, prompt, config, paths, mode);
   const envOverride = process.env[`LATTICE_RELAY_CMD_${target.toUpperCase()}`];
@@ -533,6 +537,7 @@ function invokeHeadlessAgentAsync(
   const start = Date.now();
   const maxBytes = 10 * 1024 * 1024;
 
+  if (isCancelled?.()) throw new Error('Wave cancelled');
   return new Promise((resolve) => {
     const env = {
       ...process.env,
@@ -543,8 +548,19 @@ function invokeHeadlessAgentAsync(
 
     const execSpec = buildPlatformExec(driver.command, driver.args);
     const child = shellCmd
-      ? spawn(shellCmd, { cwd, shell: true, stdio: ['pipe', 'pipe', 'pipe'], env })
-      : spawn(execSpec.file, execSpec.args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env });
+      ? spawn(shellCmd, {
+          cwd,
+          detached: process.platform !== 'win32',
+          shell: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env,
+        })
+      : spawn(execSpec.file, execSpec.args, {
+          cwd,
+          detached: process.platform !== 'win32',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env,
+        });
 
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
@@ -570,26 +586,32 @@ function invokeHeadlessAgentAsync(
     child.stdout?.on('data', (c: Buffer) => appendChunk(outChunks, c, 'stdout'));
     child.stderr?.on('data', (c: Buffer) => appendChunk(errChunks, c, 'stderr'));
 
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const signal = (sig: NodeJS.Signals) => {
+      if (!child.pid || settled) return;
       try {
-        child.kill('SIGTERM');
-      } catch {
-        // Ignore
+        if (process.platform === 'win32') child.kill(sig);
+        else process.kill(-child.pid, sig);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err;
       }
-      setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Ignore
-        }
-      }, 2000).unref();
-    }, timeoutSec * 1000);
-
+    };
+    const stop = () => {
+      if (timedOut || settled) return;
+      timedOut = true;
+      signal('SIGTERM');
+      setTimeout(() => signal('SIGKILL'), 2000).unref();
+    };
+    const timer = setTimeout(stop, timeoutSec * 1000);
+    const watch = isCancelled
+      ? setInterval(() => {
+          if (isCancelled()) stop();
+        }, 250)
+      : undefined;
     const finish = (code: number | null, errMsg?: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearInterval(watch);
       const stdout = Buffer.concat(outChunks).toString('utf8');
       const stderr = Buffer.concat(errChunks).toString('utf8');
       const output = `${stdout}${stderr ? `\n${stderr}` : ''}${
@@ -631,6 +653,11 @@ function finalizeRelayOutcome(
     modelFamily: execRes.modelFamily,
     phase: opts.phase ?? opts.mode,
     usage,
+    costSource: /("(?:total_cost_usd|cost_usd|costUsd)"\s*:\s*\d|\bcost\s*[:=]\s*\$?\d)/i.test(
+      execRes.output,
+    )
+      ? 'reported'
+      : 'unknown',
     durationMs: execRes.durationMs,
   });
 
@@ -749,8 +776,10 @@ export async function runCrossModelRelayAsync(
     opts.onOutputChunk,
     paths,
     opts.mode,
+    opts.isCancelled,
   );
 
+  if (opts.isCancelled?.()) throw new Error('Wave cancelled');
   return finalizeRelayOutcome(db, paths, config, opts, prompt, execRes);
 }
 
@@ -805,6 +834,7 @@ export function runCrossModelRelay(
     opts.mode,
   );
 
+  if (opts.isCancelled?.()) throw new Error('Wave cancelled');
   return finalizeRelayOutcome(db, paths, config, opts, prompt, execRes);
 }
 

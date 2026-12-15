@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 const DDL = `
 PRAGMA journal_mode = WAL;
@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   updated_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS task_status_time ON tasks(status, updated_at DESC);
 CREATE TABLE IF NOT EXISTS gates (
   id TEXT PRIMARY KEY,
   task_id TEXT,
@@ -333,6 +334,7 @@ export function openStateDb(dbPath: string): DatabaseSync {
     }
   };
   withTransaction(db, () => {
+    ensureColumn('usage_telemetry', 'cost_source', "TEXT NOT NULL DEFAULT 'unknown'");
     ensureColumn('events', 'origin_json', 'TEXT');
     ensureColumn('tasks', 'lease_id', 'TEXT');
     ensureColumn('tasks', 'delivery', "TEXT NOT NULL DEFAULT 'implementation'");

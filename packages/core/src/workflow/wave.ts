@@ -1,3 +1,4 @@
+import { startWave, type WaveJournal } from './wave-state.js';
 import { deliveryEvidence } from './delivery.js';
 import { eventTransaction } from '../store/index.js';
 import fs from 'node:fs';
@@ -153,6 +154,7 @@ export interface WaveExecutionStep {
 }
 
 export interface WaveRunSummary {
+  runId?: string;
   startedAt: string;
   finishedAt: string;
   dryRun: boolean;
@@ -168,14 +170,10 @@ export interface WaveRunSummary {
 }
 
 function saveWaveStatusSnapshot(db: DatabaseSync, snapshot: Record<string, unknown>): void {
-  try {
-    db.prepare(
-      `INSERT OR REPLACE INTO runtime_counters(scope_key, value_int, value_text, updated_at)
+  db.prepare(
+    `INSERT OR REPLACE INTO runtime_counters(scope_key, value_int, value_text, updated_at)
        VALUES (?, ?, ?, ?)`,
-    ).run('wave_run:latest', 1, JSON.stringify(snapshot), nowIso());
-  } catch {
-    // Non-fatal telemetry write
-  }
+  ).run('wave_run:latest', 1, JSON.stringify(snapshot), nowIso());
 }
 
 export function getLatestWaveRun(db: DatabaseSync): Record<string, unknown> | null {
@@ -227,7 +225,22 @@ export async function runExecutionWave(
   config: LatticeConfig,
   opts: RunWaveOptions,
 ): Promise<WaveRunSummary> {
-  const startedAt = nowIso();
+  const journal = startWave(db, opts, getMergeTargetBranch(paths));
+  try {
+    const result = await execute({ db, paths, config }, opts, journal);
+    journal.finish();
+    return result;
+  } catch (error) {
+    journal.finish(error);
+    throw error;
+  }
+}
+async function execute(
+  { db, paths, config }: { db: DatabaseSync; paths: RepoPaths; config: LatticeConfig },
+  opts: RunWaveOptions,
+  journal: WaveJournal,
+): Promise<WaveRunSummary> {
+  const startedAt = journal.run.startedAt;
   const concurrency = Math.max(1, opts.concurrency ?? 3);
   const autoMerge = Boolean(opts.autoMerge);
   const maxWaves = Math.max(1, opts.maxWaves ?? (autoMerge ? 20 : 1));
@@ -279,7 +292,7 @@ export async function runExecutionWave(
     dryRun: opts.dryRun,
   });
 
-  const targetBranch = getMergeTargetBranch(paths);
+  const targetBranch = journal.run.targetBranch;
   const wavesExecuted: WaveExecutionStep[] = [];
   let stoppedReason = 'all_done';
 
@@ -346,6 +359,8 @@ export async function runExecutionWave(
       break;
     }
 
+    for (const entry of runnable)
+      journal.mark(entry.id, 'planned', { target: resolveTaskDispatch(entry.rigor).target });
     // Prepare isolated worktrees & claim each runnable task sequentially (fast SQLite/git ops)
     const prepared: Array<{
       task: TaskRecord;
@@ -395,6 +410,7 @@ export async function runExecutionWave(
           const pending = pendingWorkerEdits(wtPath);
           if (pending) throw new Error(pending);
         }
+        journal.mark(task.id, 'workspace_ready', { worktreePath: wtPath, branch });
         const claimed = claimTask(db, paths, config, {
           taskId: task.id,
           actor,
@@ -404,6 +420,7 @@ export async function runExecutionWave(
           baseSha: paths.isGitRepo ? getHeadSha(wtPath) : undefined,
         });
 
+        journal.claimed(claimed.task);
         const wtPaths = resolveRepoPaths(wtPath);
         prepared.push({
           task: claimed.task,
@@ -414,6 +431,7 @@ export async function runExecutionWave(
           wtControlPaths: controlPlanePathsForWorktree(paths, wtPaths),
         });
       } catch (err) {
+        journal.mark(task.id, 'failed', { error: redactSecrets(String(err)).redacted });
         prepErrors.push({
           taskId: entry.id,
           title: entry.title,
@@ -449,6 +467,7 @@ export async function runExecutionWave(
         } catch {
           // Non-fatal
         }
+        journal.mark(item.task.id, 'worker_running');
         emitWorker(
           item.task.id,
           'started',
@@ -457,6 +476,7 @@ export async function runExecutionWave(
         );
         try {
           const res = await runCrossModelRelayAsync(db, item.wtControlPaths, config, {
+            isCancelled: journal.cancelled,
             taskId: item.task.id,
             target: item.target,
             profile: item.profile,
@@ -475,6 +495,10 @@ export async function runExecutionWave(
               emitWorker(item.task.id, 'output', 0, chunk.slice(0, 200));
             },
           });
+          journal.mark(item.task.id, res.exitCode === 0 ? 'worker_finished' : 'failed', {
+            headSha: paths.isGitRepo ? getHeadSha(item.wtPath) : 'NO_GIT',
+            error: res.exitCode ? 'Worker exit ' + res.exitCode : undefined,
+          });
           return { item, logFile, res, err: null as unknown };
         } catch (err) {
           return { item, logFile, res: null as RelayResult | null, err };
@@ -486,6 +510,7 @@ export async function runExecutionWave(
 
     // Post-process each completed worker with Self-Healing Repair Loop (gate -> repair -> review -> repair)
     for (const { item, logFile, res: initialRes, err } of relaySettled) {
+      if (journal.cancelled()) throw new Error('Wave cancelled: ' + journal.run.runId);
       let totalDurationMs = initialRes?.durationMs ?? 0;
       let totalInputTokens = initialRes?.usage?.inputTokens ?? 0;
       let totalOutputTokens = initialRes?.usage?.outputTokens ?? 0;
@@ -526,18 +551,15 @@ export async function runExecutionWave(
       }
 
       if (initialRes.exitCode !== 0) {
-        try {
-          releaseTask(db, paths, config, {
-            taskId: item.task.id,
-            actor,
-            role: 'admin',
-            leaseId: item.task.leaseId,
-            reason: `wave worker '${item.target}' exited ${initialRes.exitCode}`,
-            force: true,
-          });
-        } catch {
-          // Keep existing task state if worker already transitioned it before failing
-        }
+        releaseTask(db, paths, config, {
+          taskId: item.task.id,
+          actor,
+          role: 'admin',
+          leaseId: item.task.leaseId,
+          reason: `wave worker '${item.target}' exited ${initialRes.exitCode}`,
+          force: true,
+        });
+
         emitWorker(item.task.id, 'failed', 0, `Exit ${initialRes.exitCode}`);
         outcomes.push({
           taskId: item.task.id,
@@ -592,12 +614,17 @@ export async function runExecutionWave(
 
         // 1. Deterministic Gate inside the worker worktree
         if (item.task.rigor !== 'L0') {
+          journal.mark(item.task.id, 'gate_running');
           gateReport = runDeterministicGate(db, item.wtControlPaths, config, {
             taskId: item.task.id,
             mutate: opts.mutate,
             leaseId: item.task.leaseId,
             profile: item.profile,
             actor,
+          });
+          journal.mark(item.task.id, 'gated', {
+            gateId: gateReport.id,
+            headSha: gateReport.headSha,
           });
           if (!gateReport.passed) {
             const blockers = gateReport.issues.filter((i) => i.severity === 'block');
@@ -615,7 +642,9 @@ export async function runExecutionWave(
                 `\n[${nowIso()}] --- Repair Round ${repairAttempts}/${maxRepairRounds} (gate) ---\n${feedback}\n`,
               );
               emitWorker(item.task.id, 'repair_started', repairAttempts, feedback.slice(0, 160));
+              journal.mark(item.task.id, 'worker_running');
               const repRes = await runCrossModelRelayAsync(db, item.wtControlPaths, config, {
+                isCancelled: journal.cancelled,
                 taskId: item.task.id,
                 target: item.target,
                 profile: item.profile,
@@ -634,6 +663,9 @@ export async function runExecutionWave(
                   appendWorkerLog(logFile, chunk);
                   emitWorker(item.task.id, 'output', repairAttempts, chunk.slice(0, 200));
                 },
+              });
+              journal.mark(item.task.id, repRes.exitCode === 0 ? 'worker_finished' : 'failed', {
+                headSha: paths.isGitRepo ? getHeadSha(item.wtPath) : 'NO_GIT',
               });
               lastExitCode = repRes.exitCode;
               totalDurationMs += repRes.durationMs;
@@ -704,6 +736,7 @@ export async function runExecutionWave(
                 item.task.delivery +
                 '). Provide a committed artifact or verification command result.',
             );
+          journal.mark(item.task.id, 'delivery_checked', { evidence, headSha: evidence.headSha });
           submitted = eventTransaction(
             db,
             { streamPath: paths.streamPath, syncMode: config.syncMode },
@@ -722,6 +755,7 @@ export async function runExecutionWave(
               });
             },
           );
+          journal.mark(item.task.id, 'submitted');
         } catch (subErr) {
           finalOutcome = {
             taskId: item.task.id,
@@ -748,7 +782,9 @@ export async function runExecutionWave(
         // 4. Optional cross-model review relay for L2 tasks (with Repair Loop on reject!)
         if (submitted.status === 'reviewing' && opts.reviewTarget) {
           try {
+            journal.mark(item.task.id, 'review_running');
             const revRes = await runCrossModelRelayAsync(db, item.wtControlPaths, config, {
+              isCancelled: journal.cancelled,
               taskId: item.task.id,
               target: opts.reviewTarget,
               profile: opts.workerProfiles?.[opts.reviewTarget] ?? 'frontier',
@@ -767,6 +803,7 @@ export async function runExecutionWave(
             if (revRes.exitCode !== 0 || !revRes.verdict)
               throw new Error('Review failed with exit ' + revRes.exitCode);
             reviewDecision = revRes.verdict.decision;
+            journal.mark(item.task.id, 'reviewed');
 
             if (reviewDecision === 'reject') {
               const latestAfterReject = getTaskById(db, item.task.id);
@@ -791,7 +828,9 @@ export async function runExecutionWave(
                   `\n[${nowIso()}] --- Repair Round ${repairAttempts}/${maxRepairRounds} (review) ---\n${feedback}\n`,
                 );
                 emitWorker(item.task.id, 'repair_started', repairAttempts, feedback.slice(0, 160));
+                journal.mark(item.task.id, 'worker_running');
                 const repRes = await runCrossModelRelayAsync(db, item.wtControlPaths, config, {
+                  isCancelled: journal.cancelled,
                   taskId: item.task.id,
                   target: item.target,
                   profile: item.profile,
@@ -807,6 +846,9 @@ export async function runExecutionWave(
                     appendWorkerLog(logFile, chunk);
                     emitWorker(item.task.id, 'output', repairAttempts, chunk.slice(0, 200));
                   },
+                });
+                journal.mark(item.task.id, repRes.exitCode === 0 ? 'worker_finished' : 'failed', {
+                  headSha: paths.isGitRepo ? getHeadSha(item.wtPath) : 'NO_GIT',
                 });
                 lastExitCode = repRes.exitCode;
                 totalDurationMs += repRes.durationMs;
@@ -941,6 +983,10 @@ export async function runExecutionWave(
       }
     }
 
+    for (const outcome of outcomes)
+      if (outcome.status !== 'completed')
+        journal.mark(outcome.taskId, 'failed', { error: redactSecrets(outcome.detail).redacted });
+    journal.reconcile();
     let mergeReport: MergeQueueReport | undefined;
     if (autoMerge && paths.isGitRepo) {
       const mergeIds = outcomes
@@ -951,12 +997,17 @@ export async function runExecutionWave(
         )
         .map((o) => o.taskId);
       if (mergeIds.length > 0) {
+        for (const id of mergeIds) journal.mark(id, 'merging');
         mergeReport = runMergeQueue(db, paths, config, {
           taskIds: mergeIds,
           targetBranch,
           actor: `${actor}-merger`,
           cleanup: true,
         });
+        for (const item of mergeReport.items)
+          if (item.status !== 'merged')
+            journal.mark(item.taskId, 'merging', { error: redactSecrets(item.detail).redacted });
+        journal.reconcile();
       }
     }
 
@@ -995,6 +1046,7 @@ export async function runExecutionWave(
   }
   const finishedAt = nowIso();
   const summary: WaveRunSummary = {
+    runId: opts.dryRun ? undefined : journal.run.runId,
     startedAt,
     finishedAt,
     dryRun: Boolean(opts.dryRun),

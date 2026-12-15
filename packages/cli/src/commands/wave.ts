@@ -4,6 +4,9 @@ import { detectInstalledClients } from '@lattice/adapters';
 import {
   getMergeTargetBranch,
   planExecutionWaves,
+  waveStatus,
+  cancelWave,
+  resumeWave,
   resolveEffectiveRoute,
   runExecutionWave,
   type RelayTarget,
@@ -147,6 +150,39 @@ export function registerWave(program: Command, { globalJson, globalCwd }: CliGlo
       ),
   ).action(run);
 
+  for (const action of ['status', 'resume', 'cancel'] as const) {
+    waveCmd
+      .command(action + (action === 'cancel' ? ' <runId>' : ' [runId]'))
+      .description(action + ' a persisted wave run')
+      .action(async (id?: string) => {
+        const { db, paths, config } = openCtx(globalCwd(), action === 'resume');
+        try {
+          const run =
+            action === 'status'
+              ? waveStatus(db, id)
+              : action === 'cancel'
+                ? cancelWave(db, id!)
+                : await resumeWave(db, paths, config, id);
+          printOut(
+            run,
+            globalJson(),
+            run
+              ? [
+                  `${run.runId} ${run.state}`,
+                  ...run.tasks.map((t) =>
+                    [t.taskId, t.stage, t.worktreePath, t.error].filter(Boolean).join(' '),
+                  ),
+                  run.error,
+                ]
+                  .filter(Boolean)
+                  .join('\n')
+              : 'No saved wave runs',
+          );
+        } finally {
+          db.close();
+        }
+      });
+  }
   waveCmd
     .command('plan')
     .description('Preview conflict-free parallel execution waves for all pending tasks')

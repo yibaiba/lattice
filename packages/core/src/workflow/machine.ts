@@ -21,7 +21,13 @@ import {
 } from '../specs/index.js';
 import { saveLesson } from '../memory/index.js';
 import { checkGateInputs } from '../gates/inputs.js';
-import { eventTransaction, appendEvent, getTaskById, listAllTasks } from '../store/index.js';
+import {
+  eventTransaction,
+  tasksWithStatus,
+  appendEvent,
+  getTaskById,
+  listAllTasks,
+} from '../store/index.js';
 import {
   getCurrentBranch,
   getHeadSha,
@@ -1023,7 +1029,7 @@ export function resolveActiveTask(
     return getTaskById(db, envId);
   }
 
-  const all = listAllTasks(db).filter((t) => ACTIVE_STATUSES.has(t.status));
+  const all = tasksWithStatus(db, ACTIVE_STATUSES);
   if (all.length === 0) return null;
 
   const byWorktree = all.find(
