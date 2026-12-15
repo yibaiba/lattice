@@ -4,6 +4,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { isSupportedNodeVersion } from './version.js';
 import { compactMemory, listVaccineCandidates, proposeRuleGraduations } from './memory/index.js';
 import type { LatticeConfig } from './schema/index.js';
+import { approvalProblem, checkoutProblem, recovery, workflowChecks } from './workflow/diagnose.js';
+import { checkGateInputs } from './gates/inputs.js';
 import { checkSpecTamper } from './gates/boundary.js';
 import { checkStaleSpecs } from './specs/index.js';
 import { ensureSynced, listAllTasks, openStateDb } from './store/index.js';
@@ -512,7 +514,9 @@ export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[]
   });
 
   // Check escalated tasks
-  const escalated = listAllTasks(db).filter((t) => t.status === 'escalated');
+  const tasks = listAllTasks(db);
+  checks.push(...workflowChecks(db, paths, tasks));
+  const escalated = tasks.filter((t) => t.status === 'escalated');
   checks.push({
     name: 'escalations',
     ok: escalated.length === 0,
@@ -696,6 +700,13 @@ export function computeNextAction(
   // 2. Active task workflow progression
   const active = resolveActiveTask(db, paths, actor);
   if (active) {
+    const checkout = checkoutProblem(paths, active);
+    if (checkout)
+      return recovery(
+        active,
+        checkout,
+        checkout === 'Missing worktree' ? `lt wt create ${active.id}` : 'lt wt list',
+      );
     const [specIssue] = checkSpecTamper(paths, active);
     if (specIssue?.ruleId === 'spec-file-missing') {
       return {
@@ -765,6 +776,12 @@ export function computeNextAction(
       };
     }
 
+    if (active.rigor !== 'L0') {
+      const [issue] = checkGateInputs(paths, active, {
+        requireCleanTree: config.gates.requireCleanTree,
+      });
+      if (issue) return recovery(active, issue.message, 'git status --short');
+    }
     const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
     if (active.rigor !== 'L0' && (!active.lastGatePassed || active.lastGateSha !== headSha)) {
       return {
@@ -789,6 +806,10 @@ export function computeNextAction(
     };
   }
 
+  for (const task of allTasks) {
+    const problem = approvalProblem(db, paths, task);
+    if (problem) return recovery(task, problem, `lt task claim ${task.id}`);
+  }
   // 3. Tasks awaiting review / verification
   const awaitingAudit = allTasks.find(
     (t) => t.status === 'reviewing' || t.status === 'verifying' || t.status === 'audit_pending',
@@ -890,6 +911,11 @@ export function computeNextAction(
     };
   }
 
+  const blocked = computeExecutionWaves(allTasks, { targetBranch: currentBranch }).unscheduled[0];
+  if (blocked) {
+    const task = allTasks.find((t) => t.id === blocked.id)!;
+    return recovery(task, `${blocked.id}: ${blocked.reason}`, 'lt wave plan');
+  }
   // 7. Maintenance nudges (cured doom-loop vaccine candidates, graduations, stale specs)
   const candidates = listVaccineCandidates(db, 3);
   if (candidates.length > 0) {
