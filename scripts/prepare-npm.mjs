@@ -67,9 +67,9 @@ const publishPkg = {
     node: '>=22.13.0',
   },
   bin: {
-    lattice: './bin/bin.js',
-    lt: './bin/bin.js',
-    'lattice-ai': './bin/bin.js',
+    lattice: 'bin/bin.js',
+    lt: 'bin/bin.js',
+    'lattice-ai': 'bin/bin.js',
   },
   files: ['bin/', 'README.md', 'README.zh-CN.md', 'LICENSE'],
   keywords: [

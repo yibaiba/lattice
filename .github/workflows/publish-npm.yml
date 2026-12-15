@@ -44,13 +44,14 @@ jobs:
           node ./dist-npm/bin/bin.js --version
 
       - name: Publish lattice-ai to npm
+        working-directory: ./dist-npm
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -n "${NPM_TOKEN}" ]; then
-            printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > ./dist-npm/.npmrc
-            trap 'rm -f ./dist-npm/.npmrc' EXIT
-            npm publish ./dist-npm --provenance --access public --userconfig ./dist-npm/.npmrc
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > ./.npmrc
+            trap 'rm -f ./.npmrc' EXIT
+            npm publish --provenance --access public --userconfig ./.npmrc
           else
-            npm publish ./dist-npm --provenance --access public
+            npm publish --provenance --access public
           fi
