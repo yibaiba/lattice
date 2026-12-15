@@ -17,7 +17,7 @@ import {
 import type { RepoPaths } from './git.js';
 import { getLatticeHome } from './registry.js';
 
-const HEADLESS_CLIENTS = ['codex', 'claude', 'pi', 'gemini', 'opencode'] as const;
+const HEADLESS_CLIENTS = ['codex', 'claude', 'pi', 'opencode'] as const;
 
 export function commandExistsOnPath(
   bin: string,
@@ -81,12 +81,6 @@ export function detectInstalledHeadlessClients(opts?: {
   }
   if (commandExistsOnPath('pi', pathEnv) || hasDir(path.join(home, '.pi'))) {
     found.push('pi');
-  }
-  if (
-    commandExistsOnPath('gemini', pathEnv) ||
-    hasDir(path.join(home, '.gemini', 'settings.json'))
-  ) {
-    found.push('gemini');
   }
   if (commandExistsOnPath('opencode', pathEnv) || hasDir(path.join(home, '.config', 'opencode'))) {
     found.push('opencode');

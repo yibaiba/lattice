@@ -1842,7 +1842,7 @@ export function renderWarRoomHtml(): string {
     function openRouteDialog(route) {
       const dlg = $('route-dialog');
       const datalist = $('worker-options');
-      const options = [...new Set([...(route.detectedHeadlessClients || []), ...Object.keys(route.drivers || []), 'claude', 'codex', 'pi', 'gemini', 'opencode'])];
+      const options = [...new Set([...(route.detectedHeadlessClients || []), ...Object.keys(route.drivers || []), 'claude', 'codex', 'pi', 'opencode'])];
       datalist.replaceChildren(...options.map((o) => el('option', { value: o })));
       $('route-l1').value = route.l1Worker || 'claude';
       $('route-l2').value = route.l2Worker || 'claude';

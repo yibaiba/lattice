@@ -361,6 +361,16 @@ describe('Phase 4: Adaptive Profile, AIMD, Risk Floor, Routing & Zero-Flag Wave'
       expect(autoRoute.reviewer).toBe('codex');
       expect(autoRoute.autoMerge).toBe(true);
 
+      // 2a. Never auto-select gemini or antigravity for headless wave execution
+      const noGeminiRoute = resolveEffectiveRoute(undefined, cfg, [
+        'codex',
+        'gemini',
+        'antigravity',
+      ]);
+      expect(noGeminiRoute.defaultWorker).toBe('codex');
+      expect(noGeminiRoute.reviewer).toBeUndefined();
+      expect(noGeminiRoute.detectedHeadlessClients).toEqual(['codex']);
+
       // 2b. CLI `lt route set` writes global `~/.lattice/routing.yaml` (isolated via LATTICE_HOME)
       const rSet = runCli(
         repo,
