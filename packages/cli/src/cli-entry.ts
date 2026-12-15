@@ -98,6 +98,7 @@ import {
   resetRoutingFile,
   resolveActiveTask,
   resolveEffectiveProfile,
+  detectInstalledHeadlessClients,
   resolveEffectiveRoute,
   resolveRepoPaths,
   rollbackToCheckpoint,
@@ -875,7 +876,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
       const paths = resolveRepoPaths(cwd);
       const config = loadConfig(paths);
       const identity = loadLocalIdentity(paths);
-      const detected = detectInstalledClients({ repoRoot: paths.mainRepoRoot });
+      const detected = detectInstalledHeadlessClients();
       const current = resolveEffectiveRoute(paths, config, detected, {
         localIdentityMode: identity.mode,
       });
@@ -932,7 +933,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
       const paths = resolveRepoPaths(cwd);
       const config = loadConfig(paths);
       const identity = loadLocalIdentity(paths);
-      const detected = detectInstalledClients({ repoRoot: paths.mainRepoRoot });
+      const detected = detectInstalledHeadlessClients();
       const current = resolveEffectiveRoute(paths, config, detected, {
         localIdentityMode: identity.mode,
       });
@@ -1011,7 +1012,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
 
       const config = loadConfig(paths);
       const identity = loadLocalIdentity(paths);
-      const detected = detectInstalledClients({ repoRoot: paths.mainRepoRoot });
+      const detected = detectInstalledHeadlessClients();
       const resolved = resolveEffectiveRoute(paths, config, detected, {
         localIdentityMode: identity.mode,
       });
@@ -1093,7 +1094,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
 
       const config = loadConfig(paths);
       const identity = loadLocalIdentity(paths);
-      const detected = detectInstalledClients({ repoRoot: paths.mainRepoRoot });
+      const detected = detectInstalledHeadlessClients();
       const resolved = resolveEffectiveRoute(paths, config, detected, {
         localIdentityMode: identity.mode,
       });

@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
 import {
@@ -56,36 +55,61 @@ export function detectPreferredOllamaRunner(opts?: {
 }
 
 /**
- * Pure-FS (<2ms, zero subprocess) detection of installed headless agent CLIs on PATH
- * or via home config directories, usable by both `@lattice/cli` and `@lattice/ui`.
+ * Pure-FS (<2ms, zero subprocess) detection of actually executable headless agent CLIs on PATH.
+ * Intentionally ignores stale config directories (~/.claude, ~/.codex) because an unlinked config
+ * directory cannot be spawned by `lt wave` and would fail at runtime.
  */
 export function detectInstalledHeadlessClients(opts?: {
   homeDir?: string;
   pathEnv?: string;
 }): string[] {
-  const home = opts?.homeDir ?? os.homedir();
   const pathEnv = opts?.pathEnv ?? process.env.PATH ?? '';
-  const hasDir = (p: string) => {
-    try {
-      return fs.existsSync(p);
-    } catch {
-      return false;
-    }
-  };
   const found: string[] = [];
-  if (commandExistsOnPath('claude', pathEnv) || hasDir(path.join(home, '.claude'))) {
-    found.push('claude');
-  }
-  if (commandExistsOnPath('codex', pathEnv) || hasDir(path.join(home, '.codex'))) {
-    found.push('codex');
-  }
-  if (commandExistsOnPath('pi', pathEnv) || hasDir(path.join(home, '.pi'))) {
-    found.push('pi');
-  }
-  if (commandExistsOnPath('opencode', pathEnv) || hasDir(path.join(home, '.config', 'opencode'))) {
-    found.push('opencode');
+  for (const bin of ['claude', 'codex', 'pi', 'opencode'] as const) {
+    if (commandExistsOnPath(bin, pathEnv)) {
+      found.push(bin);
+    }
   }
   return found;
+}
+
+export interface WaveRouteReadinessOptions {
+  dryRun?: boolean;
+  hasExplicitTarget?: boolean;
+  hasCommandOverride?: boolean;
+}
+
+/**
+ * Prevents `lt wave` from blindly guessing among multiple installed CLIs (one of which may be
+ * unauthenticated, out of quota, or unintended) when the user has never configured `lt route`.
+ * Single-CLI machines, explicit `--target` / `--cmd-override`, dry-runs, and configured routes pass.
+ */
+export function validateWaveRouteReadiness(
+  route: EffectiveRoute,
+  opts: WaveRouteReadinessOptions = {},
+): { ok: true } | { ok: false; error: string } {
+  if (opts.dryRun || opts.hasExplicitTarget || opts.hasCommandOverride) {
+    return { ok: true };
+  }
+  if (route.sources.globalExists || route.sources.localExists) {
+    return { ok: true };
+  }
+  const hasCustomDrivers = Object.keys(route.drivers).length > 0;
+  if (route.detectedHeadlessClients.length === 0 && !hasCustomDrivers) {
+    return {
+      ok: false,
+      error:
+        "No executable headless CLI (claude, codex, pi, opencode) found on PATH and no custom driver is configured. Install a supported CLI or run 'lt route add-driver <name> --ollama <model>' first.",
+    };
+  }
+  if (route.detectedHeadlessClients.length > 1) {
+    const sample = route.detectedHeadlessClients[0]!;
+    return {
+      ok: false,
+      error: `Multiple headless CLIs detected on PATH (${route.detectedHeadlessClients.join(', ')}), but no execution route is configured yet. Run 'lt route' (or 'lt route set --worker ${sample}') once to choose which working CLI to use.`,
+    };
+  }
+  return { ok: true };
 }
 
 export interface BuildDriverPresetOptions {

@@ -46,6 +46,7 @@ import {
   resolveActiveTask,
   resolveEffectiveProfile,
   resolveEffectiveRoute,
+  validateWaveRouteReadiness,
   resolveRepoPaths,
   resolveTaskGitContext,
   runExecutionWave,
@@ -888,6 +889,16 @@ export async function startWarRoomServer(opts: {
           concurrency: typeof body.concurrency === 'number' ? body.concurrency : undefined,
           localIdentityMode: identity.mode,
         });
+
+        const readiness = validateWaveRouteReadiness(route, {
+          dryRun,
+          hasExplicitTarget: Boolean(body.target || body.l1Target || body.l2Target),
+          hasCommandOverride: Boolean(rawCmdOverride),
+        });
+        if (!readiness.ok) {
+          sendJson(res, 400, { error: readiness.error });
+          return;
+        }
 
         const waveOpts = {
           target: route.defaultWorker as RelayTarget,

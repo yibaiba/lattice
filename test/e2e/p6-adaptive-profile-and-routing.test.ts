@@ -23,7 +23,9 @@ import {
   readLatestModelFromTranscript,
   recordAimdClean,
   resolveEffectiveProfile,
+  detectInstalledHeadlessClients,
   resolveEffectiveRoute,
+  validateWaveRouteReadiness,
   resolveRepoPaths,
   resolveWindowsShimExec,
   runDeterministicGate,
@@ -370,6 +372,42 @@ describe('Phase 4: Adaptive Profile, AIMD, Risk Floor, Routing & Zero-Flag Wave'
       expect(noGeminiRoute.defaultWorker).toBe('codex');
       expect(noGeminiRoute.reviewer).toBeUndefined();
       expect(noGeminiRoute.detectedHeadlessClients).toEqual(['codex']);
+
+      // 2a-ii. detectInstalledHeadlessClients requires real executables on PATH (ignores stale ~/.claude dirs)
+      const ghostHome = fs.mkdtempSync(path.join(os.tmpdir(), 'lattice-ghost-home-'));
+      try {
+        fs.mkdirSync(path.join(ghostHome, '.claude'), { recursive: true });
+        fs.mkdirSync(path.join(ghostHome, '.codex'), { recursive: true });
+        expect(detectInstalledHeadlessClients({ homeDir: ghostHome, pathEnv: '' })).toEqual([]);
+      } finally {
+        fs.rmSync(ghostHome, { recursive: true, force: true });
+      }
+
+      // 2a-iii. validateWaveRouteReadiness blocks guessing across multiple CLIs until `lt route` is saved
+      const unconfiguredMulti = {
+        ...autoRoute,
+        sources: { ...autoRoute.sources, globalExists: false, localExists: false },
+      };
+      const multiCheck = validateWaveRouteReadiness(unconfiguredMulti);
+      expect(multiCheck.ok).toBe(false);
+      if (!multiCheck.ok) expect(multiCheck.error).toContain("Run 'lt route'");
+      // Dry-run, explicit --target, single CLI, or saved routing.yaml all pass
+      expect(validateWaveRouteReadiness(unconfiguredMulti, { dryRun: true }).ok).toBe(true);
+      expect(validateWaveRouteReadiness(unconfiguredMulti, { hasExplicitTarget: true }).ok).toBe(
+        true,
+      );
+      expect(
+        validateWaveRouteReadiness({
+          ...noGeminiRoute,
+          sources: { ...noGeminiRoute.sources, globalExists: false, localExists: false },
+        }).ok,
+      ).toBe(true);
+      expect(
+        validateWaveRouteReadiness({
+          ...unconfiguredMulti,
+          sources: { ...unconfiguredMulti.sources, globalExists: true },
+        }).ok,
+      ).toBe(true);
 
       // 2b. CLI `lt route set` writes global `~/.lattice/routing.yaml` (isolated via LATTICE_HOME)
       const rSet = runCli(

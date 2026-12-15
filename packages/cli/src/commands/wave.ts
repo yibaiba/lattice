@@ -1,7 +1,7 @@
 import type { Command } from 'commander';
 import { openCtx, printOut, type CliGlobals } from '../cli-context.js';
-import { detectInstalledClients } from '@lattice/adapters';
 import {
+  detectInstalledHeadlessClients,
   getMergeTargetBranch,
   planExecutionWaves,
   waveStatus,
@@ -9,6 +9,7 @@ import {
   resumeWave,
   resolveEffectiveRoute,
   runExecutionWave,
+  validateWaveRouteReadiness,
   type RelayTarget,
   type WaveRunSummary,
 } from '@lattice/core';
@@ -59,7 +60,7 @@ async function executeWaveRun(
   const opts = mergeWaveRunOpts(rawOpts, cmd);
   const { paths, config, identity, db } = openCtx(globalCwd());
   try {
-    const detected = detectInstalledClients({ repoRoot: paths.mainRepoRoot });
+    const detected = detectInstalledHeadlessClients();
     const explicitAutoMerge =
       opts.merge === false ? false : opts.autoMerge === true ? true : undefined;
     const route = resolveEffectiveRoute(paths, config, detected, {
@@ -74,6 +75,15 @@ async function executeWaveRun(
         : undefined,
       localIdentityMode: identity.mode,
     });
+
+    const readiness = validateWaveRouteReadiness(route, {
+      dryRun: Boolean(opts.dryRun),
+      hasExplicitTarget: Boolean(opts.target || opts.l1Target || opts.l2Target),
+      hasCommandOverride: Boolean(opts.cmdOverride),
+    });
+    if (!readiness.ok) {
+      throw new Error(readiness.error);
+    }
 
     const res = await runExecutionWave(db, paths, config, {
       target: route.defaultWorker as RelayTarget,
@@ -116,6 +126,18 @@ function formatWaveResult(
     route.l1Worker !== route.l2Worker
       ? `L1=${route.l1Worker}, L2=${route.l2Worker}${route.reviewer && review ? `, review=${route.reviewer}` : ''}`
       : `worker=${route.defaultWorker}${route.reviewer && review ? `, review=${route.reviewer}` : ''}`;
+  const failedTargets = [
+    ...new Set(
+      res.wavesExecuted
+        .flatMap((w) => w.outcomes)
+        .filter((o) => o.status !== 'completed' && o.status !== 'dry_run')
+        .map((o) => o.target)
+        .filter((t): t is string => Boolean(t)),
+    ),
+  ];
+  const alternativeTargets = [
+    ...new Set([...route.detectedHeadlessClients, ...Object.keys(route.drivers)]),
+  ].filter((c) => !failedTargets.includes(c));
   return [
     `Wave Run (${res.dryRun ? 'DRY RUN' : res.stoppedReason}) [${routeSummary}, merge=${route.autoMerge ? 'auto' : 'off'}] — ${res.wavesExecuted.length} wave(s), remaining=${res.remainingPending}`,
     ...res.wavesExecuted.flatMap((w) => [
@@ -135,6 +157,11 @@ function formatWaveResult(
     ]),
     ...(res.awaitingMerge?.length
       ? [`Awaiting merge: ${res.awaitingMerge.join(', ')}. Run 'lt merge-queue'.`]
+      : []),
+    ...(!res.dryRun && failedTargets.length > 0 && alternativeTargets.length > 0
+      ? [
+          `Hint: If '${failedTargets.join('/')}' is unavailable or unauthenticated, switch with 'lt route set --worker ${alternativeTargets[0]}' (other detected: ${alternativeTargets.join(', ')}).`,
+        ]
       : []),
   ].join('\n');
 }
@@ -199,12 +226,9 @@ export function registerWave(program: Command, { globalJson, globalCwd }: CliGlo
             targetBranch: getMergeTargetBranch(paths),
             maxConcurrency: opts.concurrency
               ? Number.parseInt(String(opts.concurrency), 10)
-              : resolveEffectiveRoute(
-                  paths,
-                  config,
-                  detectInstalledClients({ repoRoot: paths.mainRepoRoot }),
-                  { localIdentityMode: identity.mode },
-                ).concurrency,
+              : resolveEffectiveRoute(paths, config, detectInstalledHeadlessClients(), {
+                  localIdentityMode: identity.mode,
+                }).concurrency,
           },
           paths,
         );
