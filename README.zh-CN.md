@@ -115,12 +115,12 @@ lt init --auto --dry-run
 lt init --auto --git-hooks
 ```
 
-完成初始化后，**日常使用无需记忆 CLI 命令**。后台 Hook 会在改代码时自动生效，同时安装好的 `AGENTS.md` 与 3 个按需技能（`lattice-spec`、`lattice-dev`、`lattice-audit`）会让 AI 客户端（Antigravity、Codex、Claude Code、Cursor、Pi 等）在对话中自动调用对应流程，例如直接对 AI 说：
+完成初始化后，**日常使用无需记忆 CLI 命令，也无需每次刻意提及 Lattice**。后台 Hook 会在改代码时自动生效，同时安装好的 `AGENTS.md` 与 3 个按需技能（`lattice-spec`、`lattice-dev`、`lattice-audit`）会让 AI 客户端（Antigravity、Codex、Claude Code、Cursor、Pi 等）按你的正常需求意图自动识别并调用对应流程，例如直接说：
 
-- **规划与查影响面**：“用 lattice 规划一下这个需求，先查影响面再建任务”
-- **拆任务并行执行**：“用 lattice 把前后端这两个模块拆成并行任务做完并合并”
-- **验收与出 PR 描述**：“用 lattice 跑完整门禁和变异测试，生成 PR 说明”
-- **沉淀历史教训**：“把这个坑记进 lattice 跨仓记忆里”
+- **规划与查影响面**：“帮我规划一下刷新令牌轮换，先查一下会影响哪些文件”
+- **拆任务并行执行**：“把前后端这两个互不冲突的模块拆开并行做完再合并”
+- **验收与出 PR 描述**：“帮我审查一下刚才的改动、跑一下变异测试并写份 PR 说明”
+- **沉淀历史教训**：“记住这个坑，以后类似项目都别再犯”
 
 文档后文列出的 `lt ...` 命令主要供 AI 自动调用，也支持人工按需手动执行（平时手动最常敲的通常是 `lt ui` 打开控制台或 `lt next` 查看下一步）：
 

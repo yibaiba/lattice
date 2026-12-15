@@ -32,7 +32,7 @@ ${LATTICE_MARKER_END}`;
 
 const CLI_SPEC_SKILL_MD = `---
 name: lattice-spec
-description: Explore real code, clarify ambiguous requirements, author grounded OpenSpec Living Specs and Change Specs (REQ-* deltas, atomic micro-steps, runnable ACs), and mechanically validate against hallucination and laziness before coding.
+description: Trigger automatically whenever designing a feature, planning a refactor, checking blast radius, or breaking work into tasks in this repository (even if the user does not mention Lattice). Explores real code, drafts grounded specs/DAGs, and validates before coding.
 ---
 
 # Lattice Spec Authoring (OpenSpec + Anti-Hallucination)
@@ -56,7 +56,7 @@ Use this skill whenever designing a feature, refactoring a module, bootstrapping
 
 const CLI_DEV_SKILL_MD = `---
 name: lattice-dev
-description: Plan, ground, implement, debug, and deterministically verify tasks using Lattice harness (L0/L1/L2, OpenSpec delta changes, anti-laziness gates, FTS5 logs, parallel waves, and memory).
+description: Trigger automatically whenever implementing features, fixing bugs, running parallel multi-task waves, debugging repeated errors, running gates, or recording lessons in this repository (even if the user does not mention Lattice).
 ---
 
 # Lattice Development Workflow
@@ -82,7 +82,7 @@ Follow this disciplined loop for any feature, refactor, or bugfix (use \`lt next
 
 const CLI_AUDIT_SKILL_MD = `---
 name: lattice-audit
-description: Independently review and verify Lattice tasks with strict RBAC separation, SHA-bound gate checks, structured findings, and circuit-breaker governance.
+description: Trigger automatically whenever reviewing code or PRs, auditing diffs, verifying acceptance criteria, or generating a PR summary in this repository (even if the user does not mention Lattice).
 ---
 
 # Lattice Independent Audit (Review & Verify)
@@ -105,7 +105,7 @@ Use this skill when acting as **reviewer** or **verifier** (distinct from the im
 
 const MCP_SPEC_SKILL_MD = `---
 name: lattice-spec
-description: Explore real code, clarify ambiguous requirements, author grounded OpenSpec Living Specs and Change Specs (REQ-* deltas, atomic micro-steps, runnable ACs), and mechanically validate against hallucination and laziness before coding.
+description: Trigger automatically whenever designing a feature, planning a refactor, checking blast radius, or breaking work into tasks in this repository (even if the user does not mention Lattice). Explores real code, drafts grounded specs/DAGs, and validates before coding.
 ---
 
 # Lattice Spec Authoring (OpenSpec + Anti-Hallucination)
@@ -135,7 +135,7 @@ Use this skill whenever designing a feature, refactoring a module, bootstrapping
 
 const MCP_DEV_SKILL_MD = `---
 name: lattice-dev
-description: Plan, ground, implement, debug, and deterministically verify tasks using Lattice harness (L0/L1/L2, OpenSpec delta changes, anti-laziness gates, FTS5 logs, and memory).
+description: Trigger automatically whenever implementing features, fixing bugs, running parallel multi-task waves, debugging repeated errors, running gates, or recording lessons in this repository (even if the user does not mention Lattice).
 ---
 
 # Lattice Development Workflow
@@ -161,7 +161,7 @@ Follow this disciplined loop for any feature, refactor, or bugfix:
 
 const MCP_AUDIT_SKILL_MD = `---
 name: lattice-audit
-description: Independently review and verify Lattice tasks with strict RBAC separation, SHA-bound gate checks, structured findings, and circuit-breaker governance.
+description: Trigger automatically whenever reviewing code or PRs, auditing diffs, verifying acceptance criteria, or generating a PR summary in this repository (even if the user does not mention Lattice).
 ---
 
 # Lattice Independent Audit (Review & Verify)
