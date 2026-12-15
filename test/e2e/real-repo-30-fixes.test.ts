@@ -169,6 +169,16 @@ describe('Real-Repo 30-Run Full-Lifecycle Regression Fixes', () => {
       const validation = validateChangeSpec(db, paths, task.id);
       expect(validation.passed).toBe(true);
 
+      // Post-claim disk tampering must cause validateChangeSpec to block with spec-unsynced
+      claimTask(db, paths, config, { taskId: task.id, actor: 'dev-auth', force: true });
+      const changeFile = path.join(paths.changesDir, `${task.id}.md`);
+      fs.appendFileSync(changeFile, '\n<!-- tampered post-claim -->\n', 'utf8');
+      const tamperedVal = validateChangeSpec(db, paths, task.id);
+      expect(tamperedVal.passed).toBe(false);
+      expect(
+        tamperedVal.issues.some((i) => i.ruleId === 'spec-unsynced' && i.severity === 'block'),
+      ).toBe(true);
+
       // Force archive to verify exact merge semantics
       archiveTask(db, paths, config, task.id, 'merger', true);
       const specAfter = fs.readFileSync(path.join(paths.specsDir, 'auth.md'), 'utf8');

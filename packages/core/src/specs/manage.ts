@@ -509,11 +509,18 @@ export function validateChangeSpec(
   }
 
   if (dirty) {
+    const isLockedPostClaim =
+      existingTask &&
+      ['claimed', 'in_progress', 'rework', 'gated', 'reviewing', 'verifying'].includes(
+        existingTask.status,
+      );
     issues.push({
       gate: 'spec',
       ruleId: 'spec-unsynced',
-      severity: 'warn',
-      message: `Spec file on disk differs from SQLite projection. Run 'lt spec sync ${taskId}' before claiming/gating.`,
+      severity: isLockedPostClaim ? 'block' : 'warn',
+      message: isLockedPostClaim
+        ? `Locked spec on disk was modified after claim. Architect must review and run 'lt spec sync ${taskId} --role architect'.`
+        : `Spec file on disk differs from SQLite projection. Run 'lt spec sync ${taskId}' before claiming/gating.`,
       file: relPath,
     });
   }
