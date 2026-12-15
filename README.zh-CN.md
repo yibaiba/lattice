@@ -164,6 +164,14 @@ lt ui
 - **规则包自动扫描 & 外置可插拔 Skills**：`lt pack scan|list|apply|add <path|url>`（支持按当前项目代码自动推导规则包或导入外部 `.yaml`）、`lt skill list|add <path|url>|remove <name>`（一键安装/同步跨端外部技能）
 - **模型质量 & 成本 ROI 遥测雷达 & 交互式战情室**：`lt stats --by-model`（按模型族统计拦截、幻觉、Tokens 与美元成本）、`lt ui`（页面一键切 Mode、配 Route、Preview/Run Wave、实时 SSE、行级 Diff 评论打回与 Worker 日志流）
 
+## 可靠性基准
+
+运行 `pnpm build` 后，用 `pnpm --silent bench:reliability` 测试长历史场景。加上 `--active` 可改测 1 万个任务中 1,000 个已认领的场景。两种模式都使用临时 Git 仓库，向标准输出写入 JSON。
+
+默认模式对 1 万和 10 万事件各执行三次完整重建。查看 `metrics["rebuild-100000"].passes` 可了解每个阶段的实际耗时和进程 CPU 时间，单位均为毫秒。每轮先在内存校验，再清空投影、写入 SQLite、恢复租约并提交。每轮结束后核对六张表的数据摘要，校验时间单独排除。建议在同一台机器上比较多轮中位数，三次样本不足以判断尾延迟。
+
+`startup-empty-node` 和 `startup-bundle-import` 分别单独测量空 Node 进程和模块导入，`hook-cold` 测量完整 CLI 调用。
+
 ## 开源协议
 
 MIT

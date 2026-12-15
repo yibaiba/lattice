@@ -19,15 +19,10 @@ import {
   validateChangeSpec,
   type SpecValidationResult,
 } from '../specs/index.js';
+import { otherReservations, selectActiveTask, timedClaims } from '../store/active.js';
 import { saveLesson } from '../memory/index.js';
 import { checkGateInputs } from '../gates/inputs.js';
-import {
-  eventTransaction,
-  tasksWithStatus,
-  appendEvent,
-  getTaskById,
-  listAllTasks,
-} from '../store/index.js';
+import { eventTransaction, appendEvent, getTaskById, listAllTasks } from '../store/index.js';
 import {
   getCurrentBranch,
   getHeadSha,
@@ -81,6 +76,30 @@ export interface ClaimTaskParams {
   force?: boolean;
 }
 
+function checkDependencies(db: DatabaseSync, paths: RepoPaths, task: TaskRecord) {
+  if (!task.dependsOn.length) return;
+  const dependencies = listWorkflowTasks(db, paths, task.dependsOn);
+  const byId = new Map(dependencies.map((dep) => [dep.id, dep]));
+  const target = getMergeTargetBranch(paths);
+  const blocking = task.dependsOn.filter((id) => !dependencySatisfied(byId.get(id), target));
+  if (blocking.length) {
+    throw new Error(
+      `Task ${task.id} is blocked by incomplete dependencies: ${blocking.join(', ')}`,
+    );
+  }
+}
+
+function claimCollisions(db: DatabaseSync, task: TaskRecord) {
+  if (!task.allowGlobs.length) return [];
+  const collisions = [];
+  for (const other of otherReservations(db, ACTIVE_STATUSES, task.id)) {
+    if (globsMightOverlap(task.allowGlobs, other.allowGlobs)) {
+      collisions.push({ taskId: other.id, title: other.title, assignee: other.assignee });
+    }
+  }
+  return collisions;
+}
+
 export function claimTask(
   db: DatabaseSync,
   paths: RepoPaths,
@@ -112,31 +131,8 @@ export function claimTask(
       );
     }
 
-    // Check unsatisfied dependencies
-    const all = listWorkflowTasks(db, paths);
-    const byId = new Map(all.map((t) => [t.id, t]));
-    const targetBranch = getMergeTargetBranch(paths);
-    const blocking = task.dependsOn.filter((depId) => {
-      const dep = byId.get(depId);
-      return !dependencySatisfied(dep, targetBranch);
-    });
-    if (blocking.length > 0 && !params.force) {
-      throw new Error(
-        `Task ${task.id} is blocked by incomplete dependencies: ${blocking.join(', ')}`,
-      );
-    }
-
-    // Detect overlapping file-scope reservations with other active tasks
-    const fileCollisions: Array<{ taskId: string; title: string; assignee: string | null }> = [];
-    if (task.allowGlobs.length > 0) {
-      for (const other of all) {
-        if (other.id === task.id) continue;
-        if (!ACTIVE_STATUSES.has(other.status)) continue;
-        if (globsMightOverlap(task.allowGlobs, other.allowGlobs)) {
-          fileCollisions.push({ taskId: other.id, title: other.title, assignee: other.assignee });
-        }
-      }
-    }
+    if (!params.force) checkDependencies(db, paths, task);
+    const fileCollisions = claimCollisions(db, task);
 
     const currentBranch = paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : undefined;
     const hasExistingDedicatedWorktree = Boolean(
@@ -363,10 +359,9 @@ export interface StaleClaimInfo {
 }
 
 export function listStaleClaims(db: DatabaseSync, nowMs = Date.now()): StaleClaimInfo[] {
-  const tasks = listAllTasks(db);
+  const tasks = timedClaims(db, ACTIVE_STATUSES);
   const stale: StaleClaimInfo[] = [];
   for (const t of tasks) {
-    if (!ACTIVE_STATUSES.has(t.status)) continue;
     if (!t.claimExpiresAt) continue;
     const expMs = Date.parse(t.claimExpiresAt);
     if (!Number.isFinite(expMs) || expMs > nowMs) continue;
@@ -1029,24 +1024,19 @@ export function resolveActiveTask(
     return getTaskById(db, envId);
   }
 
-  const all = tasksWithStatus(db, ACTIVE_STATUSES);
-  if (all.length === 0) return null;
-
-  const byWorktree = all.find(
-    (t) => t.worktreePath && path.resolve(t.worktreePath) === path.resolve(paths.worktreeRoot),
-  );
-  if (byWorktree) return byWorktree;
-
-  if (paths.isGitRepo) {
-    const branch = getCurrentBranch(paths.worktreeRoot);
-    if (branch !== 'main' && branch !== 'master' && branch !== 'unborn') {
-      const byBranch = all.find((t) => t.branch === branch);
+  return selectActiveTask(db, ACTIVE_STATUSES, (locations) => {
+    const root = path.resolve(paths.worktreeRoot);
+    const byWorktree = locations.find(
+      (t) => t.worktreePath && path.resolve(t.worktreePath) === root,
+    );
+    if (byWorktree) return byWorktree;
+    const branch = paths.isGitRepo ? getCurrentBranch(root) : undefined;
+    if (branch && !['main', 'master', 'unborn'].includes(branch)) {
+      const byBranch = locations.find((t) => t.branch === branch);
       if (byBranch) return byBranch;
     }
-  }
-
-  const byActor = all.find((t) => t.assignee === actor);
-  return byActor ?? null;
+    return locations.find((t) => t.assignee === actor);
+  });
 }
 
 export function assertLease(task: TaskRecord, leaseId: string | null | undefined) {

@@ -6,6 +6,7 @@ import { withFileLock } from '../util/file-lock.js';
 import { sha256 } from '../util/hash.js';
 import { eventId, nowIso } from '../util/id.js';
 import { getMeta, setMeta, withTransaction, openStateDb } from './db.js';
+import { fromRow, projections, rebuild, replay } from './replay.js';
 import { applyEventToDb, type AppendEventInput } from './stream.js';
 const STREAM_HEAD_BYTES = 512;
 
@@ -152,80 +153,6 @@ export function appendEvent(
   });
 }
 
-function fromRow(r: Record<string, unknown>) {
-  return StreamEventSchema.parse({
-    eventId: r.event_id,
-    ts: r.ts,
-    type: r.type,
-    taskId: r.task_id ?? undefined,
-    actor: r.actor,
-    role: r.role,
-    payload: JSON.parse(String(r.payload_json)),
-    origin: JSON.parse(String(r.origin_json)) ?? undefined,
-  });
-}
-function replay(db: DatabaseSync, file: string, data: Buffer, offset = 0) {
-  let count = 0;
-  let line = 1;
-  for (let i = 0; i < offset; i++) if (data[i] === 10) line++;
-  const find = db.prepare('SELECT * FROM events WHERE event_id=?');
-  while (offset < data.length) {
-    const end = data.indexOf(10, offset);
-    try {
-      const raw = new TextDecoder('utf8', { fatal: true }).decode(
-        data.subarray(offset, end < 0 ? data.length : end),
-      );
-      if (raw.trim()) {
-        const evt = StreamEventSchema.parse(JSON.parse(raw));
-        const old = find.get(evt.eventId);
-        if (old && !isDeepStrictEqual(JSON.parse(JSON.stringify(fromRow(old))), evt))
-          throw new Error('Duplicate ID with different content');
-        if (!old) {
-          applyEventToDb(db, evt);
-          count++;
-        }
-      }
-    } catch (cause) {
-      throw new Error(
-        'Invalid or conflicting event at ' + file + ' line ' + line + ' byte ' + offset,
-        { cause },
-      );
-    }
-    if (end < 0) break;
-    offset = end + 1;
-    line++;
-  }
-  return count;
-}
-const projections = [
-  'events',
-  'tasks',
-  'gates',
-  'verdicts',
-  'sessions',
-  'sessions_fts',
-  'lessons',
-  'lessons_fts',
-  'memory_state',
-  'memory_state_history',
-];
-function rebuild(db: DatabaseSync, file: string, data: Buffer) {
-  const shadow = openStateDb(':memory:');
-  try {
-    withTransaction(shadow, () => replay(shadow, file, data));
-  } finally {
-    shadow.close();
-  }
-  db.exec(
-    'CREATE TEMP TABLE saved_ttl AS SELECT id,lease_id,last_heartbeat_at,claim_expires_at FROM tasks WHERE lease_id IS NOT NULL',
-  );
-  for (const name of projections) db.exec('DELETE FROM ' + name);
-  db.exec("DELETE FROM sqlite_sequence WHERE name='memory_state_history'");
-  const count = replay(db, file, data);
-  db.exec(`UPDATE tasks SET last_heartbeat_at=s.last_heartbeat_at, claim_expires_at=s.claim_expires_at FROM saved_ttl s WHERE tasks.id=s.id AND tasks.lease_id=s.lease_id AND tasks.last_heartbeat_at<s.last_heartbeat_at;
- DROP TABLE saved_ttl`);
-  return count;
-}
 export function syncLocked(db: DatabaseSync, file: string, force = false) {
   publish(db, file);
   if (!force && unchanged(db, file)) return skip;
@@ -238,7 +165,7 @@ export function syncLocked(db: DatabaseSync, file: string, force = false) {
     throw new Error('Missing event stream: ' + file);
   return withTransaction(db, () => {
     const full = force || !hash;
-    const replayed = full ? rebuild(db, file, data) : replay(db, file, data, offset);
+    const replayed = full ? rebuild(db, file, data) : replay(db, file, { data, offset });
     recordStreamSyncMeta(db, file, data);
     return { replayed, skipped: false, mode: full ? ('full' as const) : ('incremental' as const) };
   });
@@ -268,7 +195,7 @@ export function inspectStream(
     if (pending(db)) throw new Error('Pending events. Run lt sync.');
     const shadow = openStateDb(':memory:');
     try {
-      const replayed = withTransaction(shadow, () => replay(shadow, file, data));
+      const replayed = withTransaction(shadow, () => replay(shadow, file, { data }));
       for (const table of projections) {
         const cols =
           table === 'tasks' ? '*,NULL AS last_heartbeat_at,NULL AS claim_expires_at' : '*';

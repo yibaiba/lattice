@@ -2,8 +2,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import type { LatticeConfig, Role } from '../schema/index.js';
-import { appendEvent, getTaskById, tasksWithStatus } from '../store/index.js';
+import type { LatticeConfig, Role, TaskStatus } from '../schema/index.js';
+import { otherReservations } from '../store/active.js';
+import { appendEvent, getTaskById } from '../store/index.js';
 import {
   getCurrentBranch,
   isWorkingTreeClean,
@@ -195,6 +196,8 @@ export function cleanManagedWorktree(
   return { removed, skipped };
 }
 
+const EDITING_STATUSES = new Set<TaskStatus>(['claimed', 'in_progress', 'rework']);
+
 /**
  * Checks whether editing `relPath` collides with another active parallel task's `allowGlobs`.
  */
@@ -203,13 +206,8 @@ export function findFileReservationCollision(
   currentTaskId: string | null,
   relPath: string,
 ): { taskId: string; title: string; assignee: string | null } | null {
-  const active = tasksWithStatus(db, new Set(['claimed', 'in_progress', 'rework']));
-  for (const other of active) {
-    if (
-      other.id !== currentTaskId &&
-      other.allowGlobs.length &&
-      matchGlobList(relPath, other.allowGlobs)
-    ) {
+  for (const other of otherReservations(db, EDITING_STATUSES, currentTaskId)) {
+    if (matchGlobList(relPath, other.allowGlobs)) {
       return { taskId: other.id, title: other.title, assignee: other.assignee };
     }
   }

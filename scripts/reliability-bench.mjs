@@ -6,17 +6,20 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { initProject } from '@lattice/adapters';
+import { seedEvents } from './replay-bench.mjs';
 import {
   openStateDb,
-  getTaskById,
+  appendEvent,
+  eventTransaction,
+  claimTask,
+  listStaleClaims,
   resolveRepoPaths,
-  ensureSynced,
-  listAllTasks,
   loadConfig,
   saveConfig,
 } from '@lattice/core';
 import { runHookFast } from '@lattice/core/hook-fast';
 const seed = 20261215;
+const activeBench = process.argv[2] === '--active';
 const report = {
   seed,
   sha: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 10000 }).trim(),
@@ -26,13 +29,15 @@ const report = {
   cores: os.cpus().length,
   memory: os.totalmem(),
   metrics: {},
-  workload: {
-    gitFiles: 10000,
-    tasks: 10000,
-    sessions: 10000,
-    stateEvents: 80000,
-    logLines: 100000,
-  },
+  workload: activeBench
+    ? { gitFiles: 1, tasks: 10000, initialClaims: 1000 }
+    : {
+        gitFiles: 10000,
+        tasks: 10000,
+        sessions: 10000,
+        stateEvents: 80000,
+        logLines: 100000,
+      },
   dirty: !!execFileSync('git', ['status', '--porcelain'], {
     encoding: 'utf8',
     timeout: 10000,
@@ -48,7 +53,7 @@ const measure = (fn) => {
   return now() - t;
 };
 const samples = (n, fn) => Array.from({ length: n }, () => measure(fn));
-function metric(key, ms) {
+function metric(key, ms, details = {}) {
   const sorted = ms.toSorted((a, b) => a - b);
   const q = (p) => sorted[Math.ceil(ms.length * p) - 1];
   const avg = ms.reduce((a, b) => a + b, 0) / ms.length;
@@ -60,7 +65,20 @@ function metric(key, ms) {
     p99: q(0.99),
     opsPerSecond: 1000 / avg,
     rawMs: ms,
+    ...details,
   };
+  if (details.passes) {
+    for (const [i, pass] of details.passes.entries())
+      console.error(
+        key,
+        'round',
+        i + 1,
+        'wall/CPU ms',
+        pass.wallMs.toFixed(2),
+        pass.cpuMs.toFixed(2),
+      );
+    return;
+  }
   console.error(key, 'P50/P95/P99 ms', ...[q(0.5), q(0.95), q(0.99)].map((x) => x.toFixed(2)));
 }
 function contention(dbPath) {
@@ -134,79 +152,103 @@ async function concurrent(paths) {
       (1000 * calls.length) / (now() - start);
   }
 }
-function seedEvents(paths, db) {
-  let cursor = 0;
-  function append(count, make) {
-    const out = [];
-    for (let i = 0; i < count; i++) {
-      const id = cursor++;
-      out.push(
-        JSON.stringify({
-          eventId: 'e' + id,
-          ts: new Date(1700000000000 + id).toISOString(),
-          actor: 'bench',
-          ...make(i),
-        }) + '\n',
-      );
-      if (out.length === 1000) {
-        fs.appendFileSync(paths.streamPath, out.join(''));
-        out.length = 0;
-      }
-    }
-    fs.appendFileSync(paths.streamPath, out.join(''));
+function startupControls() {
+  const probe = fileURLToPath(new URL('./hook-load-bench.mjs', import.meta.url));
+  const empty = [];
+  const imports = [];
+  const options = { timeout: 15000, encoding: 'utf8' };
+  for (let i = 0; i < 50; i++) {
+    empty.push(measure(() => execFileSync(process.execPath, ['-e', ''], options)));
+    const ms = JSON.parse(execFileSync(process.execPath, [probe], options));
+    assert.ok(Number.isFinite(ms) && ms > 0);
+    imports.push(ms);
   }
-  let tasks = 0;
-  for (const size of [100, 1000, 10000]) {
-    append(size - tasks, (i) => ({
-      type: 'task.created',
-      taskId: 'T' + (tasks + i),
-      payload: { id: 'T' + (tasks + i), title: 'Test ' + i, rigor: 'L1' },
-    }));
-    tasks = size;
-    metric('sync-to-' + size, [measure(() => ensureSynced(db, paths.streamPath))]);
-    metric(
-      'lookup-' + size,
-      samples(100, () => assert.ok(getTaskById(db, 'T' + (seed % size)))),
-    );
-    metric(
-      'list-' + size,
-      samples(5, () => assert.equal(listAllTasks(db).length, size)),
-    );
-  }
-  metric('rebuild-10000', [measure(() => ensureSynced(db, paths.streamPath, true))]);
-  append(10000, (i) => ({
-    type: 'memory.session',
-    payload: {
-      session: {
-        id: 's' + i,
-        actor: 'bench',
-        branch: 'main',
-        summary: 'session benchmark token' + i,
-        decisions: [],
-        openLoops: [],
-        nextStep: '',
-        createdAt: '2026-01-01',
-      },
-    },
-  }));
-  append(80000, (i) => ({
-    type: 'memory.state',
-    payload: { topicKey: 'k' + (i % 10000), value: String(i) },
-  }));
-  metric('increment-90000', [
-    measure(() => assert.equal(ensureSynced(db, paths.streamPath).replayed, 90000)),
-  ]);
-  metric('rebuild-100000', [
-    measure(() => assert.equal(ensureSynced(db, paths.streamPath, true).replayed, 100000)),
-  ]);
+  metric('startup-empty-node', empty);
+  metric('startup-bundle-import', imports);
+}
+
+function hookLatency(cwd) {
   metric(
-    'fts-10000',
+    'hook-warm',
+    samples(100, () => {
+      const result = runHookFast({ cwd, event: 'pre_tool', client: 'claude', stdinText: input });
+      assertDecision(result.stdout, 'allow');
+    }),
+  );
+  metric('hook-cold', coldHooks(cwd, 'allow'));
+  startupControls();
+}
+function activeTasks(paths, db) {
+  const { initialClaims } = report.workload;
+  const config = loadConfig(paths);
+  const { streamPath, worktreeRoot } = paths;
+  const claimExpiresAt = new Date(
+    Date.now() + config.budget.defaultClaimTtlSec * 1000,
+  ).toISOString();
+  eventTransaction(db, { streamPath, syncMode: config.syncMode }, () => {
+    for (let i = 0; i < initialClaims; i++) {
+      appendEvent(db, streamPath, config.syncMode, {
+        type: 'task.claimed',
+        taskId: 'T' + i,
+        actor: i === 0 ? 'bench' : 'worker-' + i,
+        payload: { claimExpiresAt, branch: 'feature-' + i },
+      });
+    }
+  });
+  hookLatency(worktreeRoot);
+  const expected = report.metrics['hook-warm'].samples + report.metrics['hook-cold'].samples;
+  assert.equal(
+    db.prepare("SELECT COUNT(*) n FROM hook_events WHERE task_id='T0' AND decision='allow'").get()
+      .n,
+    expected,
+  );
+  assert.equal(
+    db.prepare("SELECT value_int FROM runtime_counters WHERE scope_key='budget:T0'").get()
+      .value_int,
+    expected,
+  );
+  metric(
+    'stale-scan',
+    samples(100, () => assert.equal(listStaleClaims(db).length, 0)),
+  );
+  let next = initialClaims;
+  metric(
+    'claim',
+    samples(100, () => {
+      const taskId = 'T' + next++;
+      const { task } = claimTask(db, paths, config, { taskId, actor: 'worker-' + taskId });
+      assert.equal(task.status, 'in_progress');
+    }),
+  );
+}
+
+async function history(paths, db, git) {
+  const cwd = paths.worktreeRoot;
+  const root = path.dirname(cwd);
+  db.exec(`WITH RECURSIVE lines(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM lines WHERE i<100000)
+    INSERT INTO log_lines_fts(run_id,line_no,text) SELECT 'run-'||(i/100),i,'asset line'||i FROM lines`);
+  metric(
+    'log-search-100000',
     samples(100, () =>
       assert.ok(
-        db.prepare('SELECT id FROM sessions_fts WHERE sessions_fts MATCH ?').get('token7654'),
+        db.prepare('SELECT run_id FROM log_lines_fts WHERE log_lines_fts MATCH ?').get('line45678'),
       ),
     ),
   );
+
+  metric(
+    'status',
+    samples(10, () => git('status', '--short')),
+  );
+  const wt = path.join(root, 'wt');
+  metric('worktree', [measure(() => git('worktree', 'add', '--quiet', '--detach', wt))]);
+  hookLatency(cwd);
+  await concurrent(paths);
+  // Exercise full YAML parsing, glob matching and a real deny decision as well.
+  const config = loadConfig(paths);
+  config.gates.forbiddenPaths.push('**/f[0-9].txt');
+  saveConfig(paths, config);
+  metric('hook-custom-deny', coldHooks(cwd, 'deny'));
 }
 async function bench(root) {
   const cwd = path.join(root, 'repo');
@@ -214,47 +256,17 @@ async function bench(root) {
   process.env.LATTICE_HOME = path.join(root, 'home');
   const git = (...args) => execFileSync('git', args, { cwd, timeout: 60000 });
   git('init', '-b', 'main');
-  for (let i = 0; i < 10000; i++) fs.writeFileSync(path.join(cwd, 'f' + i + '.txt'), String(i));
+  for (let i = 0; i < report.workload.gitFiles; i++)
+    fs.writeFileSync(path.join(cwd, 'f' + i + '.txt'), String(i));
   git('add', '.');
   git('-c', 'user.name=bench', '-c', 'user.email=bench@example.org', 'commit', '-qm', 'base');
   initProject({ cwd, actor: 'bench', targets: ['claude'], syncMode: 'git' });
   const paths = resolveRepoPaths(cwd);
   const db = openStateDb(paths.stateDbPath);
   try {
-    seedEvents(paths, db);
-    db.exec(`WITH RECURSIVE lines(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM lines WHERE i<100000)
-    INSERT INTO log_lines_fts(run_id,line_no,text) SELECT 'run-'||(i/100),i,'asset line'||i FROM lines`);
-    metric(
-      'log-search-100000',
-      samples(100, () =>
-        assert.ok(
-          db
-            .prepare('SELECT run_id FROM log_lines_fts WHERE log_lines_fts MATCH ?')
-            .get('line45678'),
-        ),
-      ),
-    );
-
-    metric(
-      'status',
-      samples(10, () => git('status', '--short')),
-    );
-    const wt = path.join(root, 'wt');
-    metric('worktree', [measure(() => git('worktree', 'add', '--quiet', '--detach', wt))]);
-    metric(
-      'hook-warm',
-      samples(100, () => {
-        const result = runHookFast({ cwd, event: 'pre_tool', client: 'claude', stdinText: input });
-        assertDecision(result.stdout, 'allow');
-      }),
-    );
-    metric('hook-cold', coldHooks(cwd, 'allow'));
-    await concurrent(paths);
-    // Exercise full YAML parsing, glob matching and a real deny decision as well.
-    const config = loadConfig(paths);
-    config.gates.forbiddenPaths.push('**/f[0-9].txt');
-    saveConfig(paths, config);
-    metric('hook-custom-deny', coldHooks(cwd, 'deny'));
+    seedEvents(db, paths.streamPath, { seed, activeBench, samples, metric });
+    if (activeBench) activeTasks(paths, db);
+    else await history(paths, db, git);
     const count = db.prepare('SELECT COUNT(*) AS n FROM hook_events').get().n;
     const expected = Object.entries(report.metrics)
       .filter(([name]) => name.startsWith('hook-'))

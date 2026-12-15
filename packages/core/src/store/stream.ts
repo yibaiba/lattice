@@ -33,7 +33,7 @@ export interface AppendEventInput {
 /**
  * Applies a single stream event deterministically into SQLite projection tables + FTS5.
  */
-export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
+export function applyEventToDb(db: Pick<DatabaseSync, 'prepare'>, evt: StreamEvent): void {
   const inserted = db
     .prepare(
       `INSERT OR IGNORE INTO events(event_id, ts, type, task_id, actor, role, payload_json,origin_json)
@@ -601,6 +601,14 @@ export function getTaskById(db: DatabaseSync, id: string): TaskRecord | null {
   const row = db.prepare(`${taskProjection} WHERE id = ?`).get(id) as
     Record<string, unknown> | undefined;
   return row ? rowToTask(row) : null;
+}
+
+export function tasksByIds(db: DatabaseSync, ids: readonly string[]): TaskRecord[] {
+  if (!ids.length) return [];
+  return db
+    .prepare(`${taskProjection} WHERE id IN (SELECT value FROM json_each(?))`)
+    .all(JSON.stringify(ids))
+    .map(rowToTask);
 }
 
 export function listAllTasks(db: DatabaseSync): TaskRecord[] {

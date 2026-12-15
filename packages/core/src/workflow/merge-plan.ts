@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { isHarnessScaffoldPath } from '../gates/boundary.js';
 import type { TaskRecord, TaskStatus } from '../schema/index.js';
-import { getTaskById, listAllTasks } from '../store/index.js';
+import { getTaskById, listAllTasks, tasksByIds } from '../store/index.js';
 import {
   findUnignoredBuildArtifactPaths,
   getCurrentBranch,
@@ -47,8 +47,12 @@ export function isIntegrated(paths: RepoPaths, task: TaskRecord): boolean {
 }
 
 // Historic archive events have no integration flag. Resolve them against Git without rewriting the stream.
-export function listWorkflowTasks(db: DatabaseSync, paths?: RepoPaths): TaskRecord[] {
-  const tasks = listAllTasks(db);
+export function listWorkflowTasks(
+  db: DatabaseSync,
+  paths?: RepoPaths,
+  ids?: readonly string[],
+): TaskRecord[] {
+  const tasks = ids ? tasksByIds(db, ids) : listAllTasks(db);
   if (!paths) return tasks;
   return tasks.map((t) =>
     t.status === 'archived' && t.integrated === undefined

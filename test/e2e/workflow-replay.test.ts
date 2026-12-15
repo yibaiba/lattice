@@ -142,6 +142,10 @@ it.each([true, false])(
       expect(runRepoDoctor(replay, paths).find((c) => c.name === 'task-integration')?.ok).toBe(
         merged,
       );
+      const claim = () =>
+        claimTask(replay, { ...paths, streamPath: legacy }, config, { actor, taskId: 'B' });
+      if (merged) expect(claim().task.assignee).toBe(actor);
+      else expect(claim).toThrow(/incomplete dependencies: A/);
     } finally {
       replay.close();
     }
