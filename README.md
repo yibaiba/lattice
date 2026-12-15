@@ -1,19 +1,71 @@
 # Lattice
 
+[![Node](https://img.shields.io/badge/node-%3E%3D22.13-339933?logo=node.js&logoColor=white)](https://nodejs.org)
+[![Default Footprint](<https://img.shields.io/badge/default%20context-~180%20tokens%20(zero%20MCP)-0969da>)](#supported-clients--languages)
+[![Clients](https://img.shields.io/badge/clients-7%20supported-1f2328)](#supported-clients--languages)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+
 **English** | [简体中文](./README.zh-CN.md)
 
-Lattice is a local-first engineering harness, shared memory layer, and task orchestrator for AI coding agents. Written in pure TypeScript on Node.js's built-in `node:sqlite`, it requires no background daemon, Python runtime, or native SQLite build step.
+**A unified local guardrail, shared memory, and parallel workflow layer for Claude Code, Codex CLI, Gemini CLI, Cursor, Pi, Antigravity, and OpenCode.**
 
-It provides a shared local state store and lifecycle hooks across Claude Code, Codex CLI, Gemini CLI, Cursor, Pi, Antigravity, and OpenCode. By default, Lattice operates through hooks, CLI commands, and minimal skills without injecting MCP tool schemas; MCP remains opt-in.
+Written in pure TypeScript on Node.js's built-in `node:sqlite`, Lattice runs with no background daemon, no Python runtime, and no native SQLite compilation. It defaults to lightweight hooks, CLI commands, and on-demand skills without injecting MCP tool schemas; MCP remains opt-in.
+
+| Default Context Overhead     | Warm Hook Latency   | Client & Language Coverage       | Concurrency Stress                  |
+| :--------------------------- | :------------------ | :------------------------------- | :---------------------------------- |
+| **`~180 tokens`** (zero-MCP) | **`1.78 ms`** (P50) | **`7` clients / `11` languages** | **`100 / 100`** claim rounds passed |
+
+![Lattice War Room local dashboard](./docs/assets/war-room.png)
+_Local War Room (`lt ui`): multi-repo overview, wave DAG queue, adaptive mode & model routing, inline diff review, and intent brief (zero external dependencies, loopback-only)._
+
+---
+
+## Comparison
+
+| Dimension            | Raw AI Agents     | Prompt / MCP-Heavy Frameworks        | **Lattice**                                                          |
+| :------------------- | :---------------- | :----------------------------------- | :------------------------------------------------------------------- |
+| **Context Overhead** | 0                 | 2,000–10,000+ tokens (cache churn)   | **~180 tokens default** (zero MCP; opt-in `--with-mcp` for 11 tools) |
+| **Enforcement**      | Manual review     | Prompt reminders, easily bypassed    | **Real-time hooks + deterministic gate + worktree mutation probe**   |
+| **Shared Memory**    | Siloed per client | Manual Markdown files, goes stale    | **Shared local SQLite across 7 clients**, lessons graduate to rules  |
+| **Model Adaptation** | None              | Static rules across all models       | **`auto/quiet/strict` adaptive profile** + L1/L2 & Ollama routing    |
+| **Git Footprint**    | None              | Dozens of prompt templates & indexes | **3 tracked paths**: `.lattice/{lattice.yaml, specs/, stream.jsonl}` |
+
+---
+
+## In Action
+
+Real CLI output from `lt blast`, `lt wave plan`, and `lt gate --mutate` on a TypeScript/Node service:
+
+```text
+$ lt blast src/auth/token.mjs#verifyToken
+Blast Radius for src/auth/token.mjs#verifyToken (depth=2, impacted=3)
+  [hop 1] src/auth/session.mjs <- src/auth/token.mjs (import: verifyToken, issueToken)
+  [hop 1] src/routes/login.mjs <- src/auth/token.mjs (import: verifyToken)
+  [hop 1/test] test/token.test.mjs <- src/auth/token.mjs (import: verifyToken, issueToken)
+  Specs: auth
+  Suggested allow: src/auth/session.mjs, src/auth/token.mjs, src/routes/login.mjs, test/token.test.mjs
+
+$ lt wave plan
+Wave 1 (2 parallel task(s)):
+  ▶ AUTH-ROTATE [L2/ready] Rotate refresh tokens atomically
+  ▶ AUTH-RATELIMIT [L1/ready] Add login rate limiter
+Wave 2 (1 parallel task(s)):
+  · AUTH-AUDIT [L1/ready] Record auth audit trail deps=[AUTH-ROTATE]
+
+$ lt gate AUTH-ROTATE --mutate
+PASS gate gate-fe73e714 (2558ms, 0 issue(s), 0 escape(s))
+  Mutation Probe: 1/1 killed (100% kill score, sandbox=worktree)
+```
+
+---
 
 ## Features
 
-- **Real-time hooks and deterministic gates**: Enforces edit-time guardrails and runs typecheck, tests, secret scans, placeholder/skipped-test detection, and symbol import checks via `lt gate`. Supports isolated diff mutation testing (`--mutate`) to catch weak tests.
+- **Real-time hooks and deterministic gates**: Enforces edit-time guardrails and runs typecheck, tests, secret scans, placeholder/skipped-test detection, and symbol import checks via `lt gate`. Supports isolated diff mutation testing (`--mutate`) to verify test effectiveness.
 - **Cross-client memory and rule graduation**: All 7 clients share one local SQLite store. Record durable project facts (`lt mem set`) and error-triggered lessons (`lt mem lesson`) that surface automatically on matching errors or file paths, and promote recurring lessons into deterministic `.lattice/lattice.yaml` rules (`lt mem graduate`).
 - **Code intelligence and scoped tasks**: Polyglot symbol indexing and impact tracing (`lt map`, `lt blast`) with `tsconfig` path-alias and monorepo support, plus `--from-blast` task creation to auto-populate allowed paths and context slices.
 - **Model routing and parallel execution**: Configure L1/L2 worker and reviewer models once via `lt route` (including local Ollama models), then run `lt wave` to execute independent tasks in isolated Git worktrees, run cross-model review, and merge sequentially through `lt merge-queue`.
 - **Adaptive strictness**: `lt mode` supports `auto`, `quiet`, and `strict`. In `auto` mode, capable frontier models receive minimal intervention while smaller/local models or repeated failures automatically increase verification strictness, with a baseline safety floor on high-risk paths.
-- **Local Web UI**: Zero-dependency loopback dashboard (`lt ui`) for inspecting tasks, diffs, verdicts, model routing, and live worker logs.
 
 ## Requirements & Installation
 

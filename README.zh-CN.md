@@ -1,19 +1,71 @@
 # Lattice
 
+[![Node](https://img.shields.io/badge/node-%3E%3D22.13-339933?logo=node.js&logoColor=white)](https://nodejs.org)
+[![Default Footprint](<https://img.shields.io/badge/default%20context-~180%20tokens%20(zero%20MCP)-0969da>)](#支持的客户端与语言)
+[![Clients](https://img.shields.io/badge/clients-7%20supported-1f2328)](#支持的客户端与语言)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+
 [English](./README.md) | **简体中文**
 
-Lattice 是一个面向 AI 编程工具的本地工程护栏、共享记忆与任务编排 CLI。它使用纯 TypeScript 编写，基于 Node.js 内置的 `node:sqlite` 运行，无需后台常驻服务，也无需 Python 或原生编译依赖。
+**为 Claude Code、Codex CLI、Gemini CLI、Cursor、Pi、Antigravity 和 OpenCode 提供统一的本地门禁、跨端记忆与多任务编排层。**
 
-Lattice 为 Claude Code、Codex CLI、Gemini CLI、Cursor、Pi、Antigravity 和 OpenCode 提供统一的本地状态层与生命周期 Hook，默认不注入 MCP 工具定义，仅在需要时按需启用。
+Lattice 使用纯 TypeScript 编写，基于 Node.js 内置 `node:sqlite` 运行，无需后台常驻进程、Python 环境或原生 SQLite 编译。默认采用 Hook + CLI + 按需技能运行，不注入冗余 MCP 工具定义，仅在需要时显式开启。
 
-## 主要特性
+| 默认上下文开销                   | Hook 热路径延迟      | 多端与语言支持             | 并发可靠性验证                 |
+| :------------------------------- | :------------------- | :------------------------- | :----------------------------- |
+| **`~180 tokens`**（零 MCP 默认） | **`1.78 ms`**（P50） | **`7` 客户端 / `11` 语言** | **`100 / 100`** 并发认领零冲突 |
 
-- **实时编辑校验与确定性门禁**：在文件修改前后执行规则拦截；`lt gate` 统一执行类型检查、测试、密钥扫描、占位符/跳过测试检测与符号导入校验，支持 `--mutate` 隔离变异测试以验证测试有效性。
-- **跨客户端共享记忆与规则沉淀**：7 个客户端共用同一份本地 SQLite 数据库。支持记录项目事实（`lt mem set`）与历史错误经验（`lt mem lesson`），在匹配报错或文件路径时自动提示，高频经验可转为 `.lattice/lattice.yaml` 里的确定性规则（`lt mem graduate`）。
+![Lattice War Room 本地控制台](./docs/assets/war-room.png)
+_`lt ui` 本地控制台：多仓库状态、任务 DAG 波次、模式与路由切换、行级 Diff 审查与意图简报（零外部依赖，仅监听本机回环地址）。_
+
+---
+
+## 方案对比
+
+| 维度           | 直接使用 AI 工具   | 重提示词 / 重 MCP 框架         | **Lattice**                                                          |
+| :------------- | :----------------- | :----------------------------- | :------------------------------------------------------------------- |
+| **上下文开销** | 0                  | 数千至上万 tokens（破坏缓存）  | **默认约 180 tokens**（零 MCP，按需 `--with-mcp` 开启 11 工具）      |
+| **代码约束**   | 依赖人工抽查       | 依赖 Prompt 提醒，易被忽略     | **实时 Hook 拦截 + 确定性门禁 + Worktree 隔离变异测试**              |
+| **跨端记忆**   | 各工具会话互相隔离 | 依赖手写 Markdown，易过期      | **7 端共享本地 SQLite**，历史错误自动提示并可升格为硬规则            |
+| **模型适配**   | 无                 | 同一套规则约束所有模型         | **`auto/quiet/strict` 自适应分级** + 云端与本地 Ollama 分流          |
+| **Git 侵入面** | 无                 | 数十个提示词模板与冲突索引文件 | **仅 3 项受控路径**：`.lattice/{lattice.yaml, specs/, stream.jsonl}` |
+
+---
+
+## 实际运行示例
+
+以下是 `lt blast`、`lt wave plan` 与 `lt gate --mutate` 在真实仓库中的终端输出：
+
+```text
+$ lt blast src/auth/token.mjs#verifyToken
+Blast Radius for src/auth/token.mjs#verifyToken (depth=2, impacted=3)
+  [hop 1] src/auth/session.mjs <- src/auth/token.mjs (import: verifyToken, issueToken)
+  [hop 1] src/routes/login.mjs <- src/auth/token.mjs (import: verifyToken)
+  [hop 1/test] test/token.test.mjs <- src/auth/token.mjs (import: verifyToken, issueToken)
+  Specs: auth
+  Suggested allow: src/auth/session.mjs, src/auth/token.mjs, src/routes/login.mjs, test/token.test.mjs
+
+$ lt wave plan
+Wave 1 (2 parallel task(s)):
+  ▶ AUTH-ROTATE [L2/ready] Rotate refresh tokens atomically
+  ▶ AUTH-RATELIMIT [L1/ready] Add login rate limiter
+Wave 2 (1 parallel task(s)):
+  · AUTH-AUDIT [L1/ready] Record auth audit trail deps=[AUTH-ROTATE]
+
+$ lt gate AUTH-ROTATE --mutate
+PASS gate gate-fe73e714 (2558ms, 0 issue(s), 0 escape(s))
+  Mutation Probe: 1/1 killed (100% kill score, sandbox=worktree)
+```
+
+---
+
+## 核心能力
+
+- **实时校验与确定性门禁**：在文件修改前后执行规则拦截；`lt gate` 统一执行类型检查、测试、密钥扫描、占位符/跳过测试检测与符号导入校验，支持 `--mutate` 隔离变异测试以验证测试有效性。
+- **跨客户端共享记忆与规则沉淀**：7 个客户端共用同一份本地 SQLite 数据库。支持记录项目事实（`lt mem set`）与历史错误经验（`lt mem lesson`），在匹配报错或文件路径时自动注入提示，高频经验可转为 `.lattice/lattice.yaml` 中的确定性规则（`lt mem graduate`）。
 - **代码影响面分析与作用域任务**：内置多语言代码索引与依赖追踪（`lt map` / `lt blast`），支持 `tsconfig` 路径别名与 Monorepo，可基于影响面自动生成任务范围（`--from-blast`）。
-- **多任务并行调度与模型路由**：通过 `lt route` 配置不同难度任务使用的模型（支持云端 CLI 与本地 Ollama），使用 `lt wave` 在独立 Git Worktree 中并行执行任务、跨模型审查并按依赖顺序通过 `lt merge-queue` 串行合并。
-- **自适应严格度**：`lt mode` 支持 `auto`、`quiet`、`strict` 三种模式。默认 `auto` 模式下，高能力模型保持最小干扰，本地小模型或连续失败时自动提升校验强度，高危路径保持基础检查。
-- **本地 Web 控制台**：内置零依赖本地界面（`lt ui`），提供任务状态、Diff 审阅、审批、模型路由配置与实时日志查看。
+- **多任务并行调度与模型路由**：通过 `lt route` 一次配置不同复杂度任务使用的模型（支持云端 CLI 与本地 Ollama），使用 `lt wave` 在独立 Git Worktree 中并行执行任务、跨模型审查并按依赖顺序通过 `lt merge-queue` 串行合并。
+- **自适应严格度**：`lt mode` 支持 `auto`、`quiet`、`strict` 三种模式。默认 `auto` 模式下，高能力模型保持最小干扰，本地小模型或连续失败时自动收紧校验，高危路径保持基础检查。
 
 ## 环境要求与安装
 
