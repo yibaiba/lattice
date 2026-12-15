@@ -323,6 +323,24 @@ function collectEffectiveExports(
   return result;
 }
 
+function isValidEsFromClause(kw: 'import' | 'reexport', clause: string): boolean {
+  const c = clause.trim();
+  if (!c) return false;
+  // Valid ES import/export clauses only contain identifiers, `*`, `as`, `type`, commas, braces, and whitespace.
+  if (!/^[A-Za-z0-9_$,*{}\s]+$/.test(c)) return false;
+  if (
+    /^(?:default\s+)?(?:declare\s+)?(?:(?:abstract|async)\s+)?(?:class|function|const|let|var|interface|enum|namespace)\b/.test(
+      c,
+    )
+  ) {
+    return false;
+  }
+  if (kw === 'reexport') {
+    return /^\*(?:\s+as\s+[A-Za-z0-9_$]+)?$/.test(c) || /^\{[\s\S]*\}$/.test(c);
+  }
+  return true;
+}
+
 function extractJsTsSpecifiers(content: string): ExtractedJsSpecifier[] {
   const cleaned = stripJsCommentsPreserveLines(content);
   const found: ExtractedJsSpecifier[] = [];
@@ -344,11 +362,12 @@ function extractJsTsSpecifiers(content: string): ExtractedJsSpecifier[] {
 
   // Full multiline `import ... from '...'` and `export ... from '...'`
   const fromRe =
-    /(?:^|[\n;])\s*(import|export)\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"\n]+)['"]/g;
+    /(?:^|[\n;])\s*(import|export)\s+(?:type\s+)?([A-Za-z0-9_$,*{}\s]+?)\s+from\s+['"]([^'"\n]+)['"]/g;
   let m: RegExpExecArray | null;
   while ((m = fromRe.exec(cleaned)) !== null) {
     const kw = m[1] === 'export' ? 'reexport' : 'import';
-    const clause = m[2] ?? '';
+    const clause = (m[2] ?? '').trim();
+    if (!isValidEsFromClause(kw, clause)) continue;
     const spec = m[3];
     if (spec) {
       push(

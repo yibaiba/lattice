@@ -178,4 +178,28 @@ describe('P4-B: Symbol-Level Anti-Hallucination Probe & Graph Personalized PageR
       db.close();
     }
   });
+
+  it('does not mistake SQL FROM "table" inside template literals for ES re-exports', () => {
+    const repo = makeTempRepo('sql-template-import-probe');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src/shares.ts'),
+      [
+        'const sql = (s: TemplateStringsArray, ...v: unknown[]) => ({ s, v });',
+        'export class ShareAccessService {',
+        '  async joinTeamShares(recipientId: string) {',
+        '    return sql`',
+        '      select t."id"',
+        '      from "connection_team_shares" t',
+        '      where t."owner_id" <> ${recipientId}',
+        '    `;',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const issues = probeFileImports(repo, 'src/shares.ts');
+    expect(issues).toEqual([]);
+  });
 });
