@@ -58,6 +58,8 @@ export const BudgetConfigSchema = z
     maxSessionInjectBytes: z.number().int().positive().default(1600),
     maxVaccineInjectBytes: z.number().int().positive().default(800),
     defaultClaimTtlSec: z.number().int().positive().default(1800),
+    taskScopeFileThreshold: z.number().int().min(0).default(3),
+    taskScopeLineThreshold: z.number().int().min(0).default(120),
   })
   .default({});
 

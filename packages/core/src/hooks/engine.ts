@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { LatticeConfig, LocalIdentity, TaskRecord } from '../schema/index.js';
@@ -95,6 +96,95 @@ const SHELL_TOOL_RE =
 const SUBAGENT_TOOL_RE = /^(?:agent|task|invoke_subagent|subagent)$/i;
 const FEATURE_BRANCH_RE =
   /^(?:feat|feature|fix|bugfix|hotfix|refactor|perf|chore|docs|test|ci|build)\/.+/i;
+const DOC_OR_TEXT_RE = /\.(?:md|mdx|txt|rst)$/i;
+const NON_CORE_SCOPE_RE =
+  /(?:^|\/)(?:__tests__|__mocks__|fixtures|testdata)\/|(?:\.(?:test|spec|stories|fixture)|_test)\.[^./]+$|\.(?:css|scss|sass|less|styl)$/i;
+
+interface UntrackedEditState {
+  files: string[];
+  warned: boolean;
+  checkpointId?: string;
+  preEditSnapshot?: boolean;
+}
+
+function isScopeTrackedSourceFile(relPath: string): boolean {
+  return (
+    !isHarnessScaffoldPath(relPath) &&
+    !DOC_OR_TEXT_RE.test(relPath) &&
+    !NON_CORE_SCOPE_RE.test(relPath)
+  );
+}
+
+function readUntrackedState(db: DatabaseSync, key: string): UntrackedEditState {
+  const prev = getCounter(db, key);
+  if (!prev.text) return { files: [], warned: false };
+  try {
+    const obj = JSON.parse(prev.text) as {
+      files?: unknown;
+      warned?: unknown;
+      checkpointId?: unknown;
+      preEditSnapshot?: unknown;
+    };
+    if (Array.isArray(obj.files)) {
+      return {
+        files: obj.files.filter((x): x is string => typeof x === 'string'),
+        warned: Boolean(obj.warned),
+        checkpointId: typeof obj.checkpointId === 'string' ? obj.checkpointId : undefined,
+        preEditSnapshot: Boolean(obj.preEditSnapshot),
+      };
+    }
+  } catch {
+    // Reset malformed counter safely
+  }
+  return { files: [], warned: false };
+}
+
+function writeUntrackedState(db: DatabaseSync, key: string, state: UntrackedEditState): void {
+  setCounter(db, key, state.files.length, JSON.stringify(state));
+}
+
+function countFileChurnLines(paths: RepoPaths, relPath: string, fallbackContent?: string): number {
+  const absPath = path.resolve(paths.worktreeRoot, relPath);
+  if (paths.isGitRepo) {
+    const numstat = runGit(paths.worktreeRoot, ['diff', '--numstat', 'HEAD', '--', relPath]);
+    if (numstat.ok && numstat.stdout.trim()) {
+      let total = 0;
+      for (const line of numstat.stdout.trim().split(/\r?\n/)) {
+        const [added, deleted] = line.split('\t');
+        const a = Number.parseInt(added ?? '', 10);
+        const d = Number.parseInt(deleted ?? '', 10);
+        if (Number.isFinite(a)) total += a;
+        if (Number.isFinite(d)) total += d;
+      }
+      if (total > 0) return total;
+    }
+    const tracked = runGit(paths.worktreeRoot, ['ls-files', '--error-unmatch', '--', relPath]);
+    if (!tracked.ok && fs.existsSync(absPath)) {
+      try {
+        const stat = fs.statSync(absPath);
+        if (stat.isFile() && stat.size <= 512 * 1024) {
+          const text = fs.readFileSync(absPath, 'utf8');
+          return text.length === 0 ? 0 : text.split(/\r?\n/).length;
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+    return 0;
+  }
+  if (fs.existsSync(absPath)) {
+    try {
+      const stat = fs.statSync(absPath);
+      if (stat.isFile() && stat.size <= 512 * 1024) {
+        const text = fs.readFileSync(absPath, 'utf8');
+        return text.length === 0 ? 0 : text.split(/\r?\n/).length;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+  return fallbackContent ? fallbackContent.split(/\r?\n/).length : 0;
+}
 
 const DANGEROUS_SHELL_PATTERNS: Array<{ re: RegExp; ruleId: string; reason: string }> = [
   {
@@ -620,6 +710,29 @@ function handlePreTool(
       advisories.push(`[Pitfall Vaccine] ${v.rule}${v.fixPattern ? ` -> ${v.fixPattern}` : ''}`);
     }
 
+    // 7. Silent pre-edit safety checkpoint on first untracked code edit of a session (once per session, ~30ms)
+    // Captures the clean pre-edit tree BEFORE any code mutation lands on disk so `lt rollback` restores cleanly.
+    if (
+      !task &&
+      paths.isGitRepo &&
+      resolvedProfile.mode !== 'quiet' &&
+      !isHarnessScaffoldPath(relPath) &&
+      !DOC_OR_TEXT_RE.test(relPath)
+    ) {
+      const untrackedKey = `untracked_edits:${input.sessionId ?? 'repo'}`;
+      const state = readUntrackedState(db, untrackedKey);
+      if (!state.checkpointId) {
+        try {
+          const ckpt = createCheckpoint(db, paths, { label: 'auto-l0-safety' });
+          state.checkpointId = ckpt.id;
+          state.preEditSnapshot = true;
+          writeUntrackedState(db, untrackedKey, state);
+        } catch {
+          // Non-fatal on unborn/read-only repos
+        }
+      }
+    }
+
     return {
       decision: 'allow',
       additionalContext:
@@ -754,61 +867,54 @@ function handlePostTool({
       } else if (
         resolvedProfile.mode !== 'quiet' &&
         !isHarnessScaffoldPath(relPath) &&
-        !/\.(?:md|mdx|txt)$/i.test(relPath)
+        !DOC_OR_TEXT_RE.test(relPath)
       ) {
-        const prev = getCounter(db, untrackedKey);
-        let parsed: { files: string[]; warned: boolean; checkpointId?: string } = {
-          files: [],
-          warned: false,
-        };
-        if (prev.text) {
-          try {
-            const obj = JSON.parse(prev.text) as {
-              files?: unknown;
-              warned?: unknown;
-              checkpointId?: unknown;
-            };
-            if (Array.isArray(obj.files)) {
-              parsed = {
-                files: obj.files.filter((x): x is string => typeof x === 'string'),
-                warned: Boolean(obj.warned),
-                checkpointId: typeof obj.checkpointId === 'string' ? obj.checkpointId : undefined,
-              };
-            }
-          } catch {
-            // Reset malformed counter safely
-          }
-        }
-        if (!parsed.files.includes(relPath)) {
+        const parsed = readUntrackedState(db, untrackedKey);
+        const isCoreSource = isScopeTrackedSourceFile(relPath);
+        if (isCoreSource && !parsed.files.includes(relPath)) {
           parsed.files.push(relPath);
           if (parsed.files.length > 10) parsed.files = parsed.files.slice(-10);
         }
-        const hitMultiFile = parsed.files.length >= 3;
-        const hitHighRisk = resolvedProfile.risk.highRisk;
-        if ((hitMultiFile || hitHighRisk) && !parsed.warned) {
+
+        const fileThreshold = config.budget.taskScopeFileThreshold;
+        const lineThreshold = config.budget.taskScopeLineThreshold;
+        const hitMultiFile = fileThreshold > 0 && parsed.files.length >= fileThreshold;
+        const hitHighRisk = isCoreSource && resolvedProfile.risk.highRisk;
+        let churnLines = 0;
+        if (!parsed.warned && !hitMultiFile && !hitHighRisk && isCoreSource && lineThreshold > 0) {
+          churnLines = countFileChurnLines(paths, relPath, input.content);
+        }
+        const hitLargeEdit = lineThreshold > 0 && churnLines >= lineThreshold;
+
+        if ((hitMultiFile || hitHighRisk || hitLargeEdit) && !parsed.warned) {
           parsed.warned = true;
           if (paths.isGitRepo && !parsed.checkpointId) {
             try {
               const ckpt = createCheckpoint(db, paths, { label: 'auto-l0-safety' });
               parsed.checkpointId = ckpt.id;
+              parsed.preEditSnapshot = false;
             } catch {
               // Non-fatal on unborn/read-only repos
             }
           }
-          const triggerMsg =
-            hitHighRisk && !hitMultiFile
-              ? resolvedProfile.risk.highRiskPath
-                ? `Touched high-risk path (${relPath}) without an active task.`
-                : `Touched high-blast file (${relPath}, ${resolvedProfile.risk.highBlastCallers} callers) without an active task.`
-              : `Edited ${parsed.files.length} files without an active task (${parsed.files.slice(0, 3).join(', ')}).`;
+          const triggerMsg = hitHighRisk
+            ? resolvedProfile.risk.highRiskPath
+              ? `Touched high-risk path (${relPath}) without an active task.`
+              : `Touched high-blast file (${relPath}, ${resolvedProfile.risk.highBlastCallers} callers) without an active task.`
+            : hitLargeEdit
+              ? `Large edit in ${relPath} (${churnLines} lines changed >= ${lineThreshold}) without an active task.`
+              : `Edited ${parsed.files.length} source files without an active task (${parsed.files.slice(0, 3).join(', ')}).`;
+          const ckptPrefix = parsed.preEditSnapshot
+            ? 'Pre-edit safety snapshot'
+            : 'Safety snapshot saved';
           const ckptMsg = parsed.checkpointId
-            ? ` Safety snapshot saved: ${parsed.checkpointId} (rollback: 'lt rollback ${parsed.checkpointId} --apply').`
+            ? ` ${ckptPrefix}: ${parsed.checkpointId} (rollback: 'lt rollback ${parsed.checkpointId} --apply').`
             : '';
           notices.push(
             `[Task Scope] ${triggerMsg}${ckptMsg} Anchor scope & PR brief anytime via 'lt task create "<title>" --from-diff --claim'.`,
           );
         }
-        setCounter(db, untrackedKey, parsed.files.length, JSON.stringify(parsed));
+        writeUntrackedState(db, untrackedKey, parsed);
       }
       const postRules = evaluateCustomRules(db, config, {
         when: 'post_edit',

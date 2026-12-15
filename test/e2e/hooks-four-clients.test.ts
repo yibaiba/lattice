@@ -12,6 +12,7 @@ import {
   loadConfig,
   openStateDb,
   resolveRepoPaths,
+  rollbackToCheckpoint,
   runHookFast,
   saveConfig,
   saveLesson,
@@ -410,6 +411,149 @@ describe('Unified 4-Client Hook Engine, Doom-Loop Breaker & Cold-Start Latency',
     } finally {
       db.close();
     }
+  });
+
+  it('captures pre-edit safety snapshot in PreToolUse for true rollback, ignores test/style files, triggers on large single-file edits, and respects configurable thresholds', () => {
+    const repo = setupRepo();
+
+    // 1. Test/style files do NOT inflate the 3-file core-source threshold
+    fs.writeFileSync(path.join(repo, 'src/button.tsx'), 'export const Btn = () => null;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/button.css'), '.btn { color: red; }\n', 'utf8');
+    fs.writeFileSync(
+      path.join(repo, 'src/button.test.tsx'),
+      'import { Btn } from "./button"; void Btn;\n',
+      'utf8',
+    );
+    const postBtn = (rel: string, sid: string) =>
+      JSON.parse(
+        runHookFast({
+          event: 'post_tool',
+          client: 'claude',
+          cwd: repo,
+          stdinText: JSON.stringify({
+            session_id: sid,
+            tool_name: 'Write',
+            tool_input: { file_path: rel },
+          }),
+        }).stdout,
+      );
+    expect(
+      postBtn('src/button.tsx', 'ses-style').hookSpecificOutput?.additionalContext ?? '',
+    ).not.toContain('[Task Scope]');
+    expect(
+      postBtn('src/button.css', 'ses-style').hookSpecificOutput?.additionalContext ?? '',
+    ).not.toContain('[Task Scope]');
+    expect(
+      postBtn('src/button.test.tsx', 'ses-style').hookSpecificOutput?.additionalContext ?? '',
+    ).not.toContain('[Task Scope]');
+
+    // 2. PreToolUse captures clean pre-edit snapshot BEFORE file mutation so rollback truly restores original state
+    const cleanRepo = setupRepo();
+    const originalOk = fs.readFileSync(path.join(cleanRepo, 'src/ok.ts'), 'utf8');
+    const preRes = JSON.parse(
+      runHookFast({
+        event: 'pre_tool',
+        client: 'claude',
+        cwd: cleanRepo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-pre-snap',
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/ok.ts', content: 'export const broken = true;\n' },
+        }),
+      }).stdout,
+    );
+    expect(preRes.hookSpecificOutput?.additionalContext ?? '').not.toContain('[Task Scope]');
+
+    // Now mutate tracked file + touch high-risk file
+    fs.writeFileSync(path.join(cleanRepo, 'src/ok.ts'), 'export const broken = true;\n', 'utf8');
+    fs.mkdirSync(path.join(cleanRepo, 'src/auth'), { recursive: true });
+    fs.writeFileSync(path.join(cleanRepo, 'src/auth/guard.ts'), 'export const bad = 1;\n', 'utf8');
+    const postRisk = JSON.parse(
+      runHookFast({
+        event: 'post_tool',
+        client: 'claude',
+        cwd: cleanRepo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-pre-snap',
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/auth/guard.ts' },
+        }),
+      }).stdout,
+    );
+    const riskCtx = postRisk.hookSpecificOutput?.additionalContext ?? '';
+    expect(riskCtx).toContain('Pre-edit safety snapshot:');
+
+    const cleanPaths = resolveRepoPaths(cleanRepo);
+    const cleanDb = openStateDb(cleanPaths.stateDbPath);
+    try {
+      const ckpts = listCheckpoints(cleanDb).filter((c) => c.label === 'auto-l0-safety');
+      expect(ckpts.length).toBe(1);
+      expect(riskCtx).toContain(ckpts[0]!.id);
+      rollbackToCheckpoint(cleanDb, cleanPaths, ckpts[0]!.id, true);
+      expect(fs.readFileSync(path.join(cleanRepo, 'src/ok.ts'), 'utf8')).toBe(originalOk);
+      expect(fs.existsSync(path.join(cleanRepo, 'src/auth/guard.ts'))).toBe(false);
+    } finally {
+      cleanDb.close();
+    }
+
+    // 3. Large single-file edit (>= 120 lines) triggers [Task Scope] even with only 1 file edited
+    const bigRepo = setupRepo();
+    const bigBody = Array.from({ length: 130 }, (_, i) => `export const line${i} = ${i};`).join(
+      '\n',
+    );
+    fs.writeFileSync(path.join(bigRepo, 'src/big.ts'), `${bigBody}\n`, 'utf8');
+    const bigPost = JSON.parse(
+      runHookFast({
+        event: 'post_tool',
+        client: 'claude',
+        cwd: bigRepo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-big',
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/big.ts' },
+        }),
+      }).stdout,
+    );
+    const bigCtx = bigPost.hookSpecificOutput?.additionalContext ?? '';
+    expect(bigCtx).toContain('[Task Scope]');
+    expect(bigCtx).toContain('Large edit in src/big.ts');
+
+    // 4. Configurable thresholds in .lattice/lattice.yaml (e.g., threshold = 2 triggers on 2nd file)
+    const cfgRepo = setupRepo();
+    const cfgPaths = resolveRepoPaths(cfgRepo);
+    const cfg = loadConfig(cfgPaths);
+    cfg.budget.taskScopeFileThreshold = 2;
+    cfg.budget.taskScopeLineThreshold = 0;
+    saveConfig(cfgPaths, cfg);
+
+    fs.writeFileSync(path.join(cfgRepo, 'src/one.ts'), 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(cfgRepo, 'src/two.ts'), 'export const b = 2;\n', 'utf8');
+    const c1 = JSON.parse(
+      runHookFast({
+        event: 'post_tool',
+        client: 'claude',
+        cwd: cfgRepo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-cfg',
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/one.ts' },
+        }),
+      }).stdout,
+    );
+    const c2 = JSON.parse(
+      runHookFast({
+        event: 'post_tool',
+        client: 'claude',
+        cwd: cfgRepo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-cfg',
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/two.ts' },
+        }),
+      }).stdout,
+    );
+    expect(c1.hookSpecificOutput?.additionalContext ?? '').not.toContain('[Task Scope]');
+    expect(c2.hookSpecificOutput?.additionalContext ?? '').toContain('[Task Scope]');
   });
 
   it('executes real CLI fast-path `lt hook` cleanly and fast (in-process engine <20ms, CLI cold-start bounded)', () => {
