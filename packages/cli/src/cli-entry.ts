@@ -43,6 +43,7 @@ import {
   createTask,
   detectPreferredOllamaRunner,
   diffSinceCheckpoint,
+  formatPrDescription,
   ensureSynced,
   finishSessionHandoff,
   forkFromCheckpoint,
@@ -139,6 +140,7 @@ import {
 } from '@lattice/core';
 import { startLatticeMcpStdio } from '@lattice/mcp';
 import { startWarRoomServer } from '@lattice/ui';
+import { renderShellCompletion, type CompletionShell } from './completion.js';
 import { runSelfUpdate, type SelfUpdateResult } from './self-update.js';
 
 function printOut(data: unknown, asJson: boolean, humanText?: string): void {
@@ -203,29 +205,34 @@ export async function runMainCli(argv: string[]): Promise<void> {
           '  next                   Autopilot: show the single highest-priority next action',
           '  status [--all]         Show repo / cross-repo tasks, locks & stale specs',
           '  gate [id|list|add|rm]  7-in-1 deterministic gate (+ manage gate commands)',
-          '  explain [id]           Generate intent-level PR review walkthrough',
+          '  explain [id] [--pr]    Intent-level review brief (or GitHub/GitLab PR body)',
+          '  pr [id] [--out file]   Export PR description with gate, mutation & verdict trail',
           '  ui [--port 4173]       Open zero-dependency local War Room Control Plane',
           '',
-          'Adaptive Harness, Routing & Briefings:',
-          '  mode [auto|quiet|strict]   Toggle local/global AIMD harness strictness',
-          '  route [show|set|add-driver|remove-driver|reset]   Configure L1/L2 & Ollama routing',
-          '  brief [id]                 Generate open-book Surgical Briefing Pack for workers',
-          '',
-          'Specs, Tasks & Orchestration:',
+          'Plan & Spec:',
           '  spec                   init|list|show|sync|validate|ready|blast|stale',
           '  task                   create|list|ready|show|claim|release|cancel|reap|step|transition',
-          '  plan | wave | merge-queue   Batch YAML DAG, parallel waves & serial rebase queue',
-          '  submit | review | verify | archive | ground | handoff | finish',
+          '  ground <id>            Pre-code anti-hallucination check on context refs',
+          '  brief [id]             Generate open-book Surgical Briefing Pack for workers',
           '',
-          'Code Intelligence & Memory:',
-          '  map | slice | blast    Symbol Repo Map, slicing & Monorepo Blast Radius',
+          'Implement & Orchestrate:',
+          '  plan | wave | merge-queue   Batch YAML DAG, parallel waves & serial rebase queue',
+          '  mode [auto|quiet|strict]    Toggle local/global AIMD harness strictness',
+          '  route [show|set|add-driver|remove-driver|reset]   Configure L1/L2 & Ollama routing',
+          '  relay | arena | wt | lock   Cross-model handoff, race, worktrees & TTL locks',
+          '  ckpt | diff | replay | fork | rollback            Invisible Git shadow time-travel',
+          '',
+          'Verify & Ship:',
+          '  submit | review | verify | archive | handoff | finish',
+          '',
+          'Memory & Code Intelligence:',
+          '  map | slice | blast    Symbol Repo Map, slicing & tsconfig/monorepo Blast Radius',
           '  run | log              SQLite FTS5 log sandbox & multi-language digest',
           '  mem                    set|facts|search|timeline|get|export|lesson|graduate|inoculate|compact',
           '',
-          'Time-Travel, Multi-Model & Maintenance:',
-          '  ckpt | diff | replay | fork | rollback   Invisible Git shadow time-travel',
-          '  relay | arena | wt | lock                Cross-model handoff, race & worktrees',
-          '  pack | skill | doctor [--fix] | stats [--by-model] | upgrade | self-update | uninstall | hook | sync | mcp',
+          'Ops & Maintenance:',
+          '  pack | skill | doctor [--fix] | stats [--by-model] | sync | hook | mcp',
+          '  upgrade | self-update | uninstall | completion <zsh|bash|pwsh>',
           '',
           'Run `lt <command> --help` for full options on any command.',
           '',
@@ -2842,6 +2849,11 @@ export async function runMainCli(argv: string[]): Promise<void> {
       'Print verifiable Git commit audit trailers (Lattice-Task/Gate/Spec)',
       false,
     )
+    .option(
+      '--pr',
+      'Format output as a GitHub/GitLab Pull Request description with gate/mutation/verdict trail',
+      false,
+    )
     .action((taskId: string | undefined, opts) => {
       const { paths, config, identity, db } = openCtx(globalCwd());
       try {
@@ -2856,7 +2868,50 @@ export async function runMainCli(argv: string[]): Promise<void> {
           );
           return;
         }
+        if (opts.pr) {
+          const pr = formatPrDescription(brief);
+          printOut(
+            { taskId: brief.taskId, title: pr.title, markdown: pr.markdown },
+            globalJson(),
+            pr.markdown.trimEnd(),
+          );
+          return;
+        }
         printOut(brief, globalJson(), brief.markdown.trimEnd());
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('pr [taskId]')
+    .description(
+      'Export a GitHub/GitLab Pull Request description with spec delta, gate, mutation & verdict audit trail',
+    )
+    .option('--out <file>', 'Write PR Markdown body to a file (for `gh pr create --body-file`)')
+    .action((taskId: string | undefined, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const id = taskId ?? resolveActiveTask(db, paths, identity.actor)?.id;
+        if (!id) throw new Error('No taskId specified and no active task found.');
+        const brief = buildTaskExplainBrief(db, paths, config, id);
+        const pr = formatPrDescription(brief);
+        if (typeof opts.out === 'string' && opts.out.trim()) {
+          const target = path.resolve(globalCwd(), opts.out.trim());
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.writeFileSync(target, pr.markdown, 'utf8');
+          printOut(
+            { taskId: brief.taskId, title: pr.title, file: target, markdown: pr.markdown },
+            globalJson(),
+            `Wrote PR description for ${brief.taskId} to ${target}`,
+          );
+          return;
+        }
+        printOut(
+          { taskId: brief.taskId, title: pr.title, markdown: pr.markdown },
+          globalJson(),
+          pr.markdown.trimEnd(),
+        );
       } finally {
         db.close();
       }
@@ -3491,6 +3546,25 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .description('Start stdio MCP server (11 tools + 3 resources)')
     .action(async () => {
       await startLatticeMcpStdio(globalCwd());
+    });
+
+  program
+    .command('completion <shell>')
+    .description('Generate shell tab-completion script (zsh | bash | pwsh)')
+    .action((shellRaw: string) => {
+      const norm = shellRaw.trim().toLowerCase();
+      const shell: CompletionShell =
+        norm === 'zsh' || norm === 'bash' || norm === 'pwsh'
+          ? norm
+          : norm === 'powershell'
+            ? 'pwsh'
+            : (() => {
+                throw new Error(
+                  `Unsupported shell '${shellRaw}'. Expected one of: zsh, bash, pwsh.`,
+                );
+              })();
+      const script = renderShellCompletion(shell);
+      printOut({ shell, script }, globalJson(), script.trimEnd());
     });
 
   await program.parseAsync(argv);

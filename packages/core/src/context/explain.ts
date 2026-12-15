@@ -179,6 +179,129 @@ export interface ExplainBrief {
   downstreamWarnings: GateIssue[];
   auditTrailers: string[];
   markdown: string;
+  prMarkdown: string;
+}
+
+/**
+ * Formats an `ExplainBrief` into a ready-to-paste GitHub/GitLab Pull Request description
+ * containing Summary, OpenSpec Delta, Gate & Mutation Evidence, Verdict Audit Trail,
+ * Human Review Focus, and collapsible file/commit details.
+ */
+export function formatPrDescription(brief: Omit<ExplainBrief, 'prMarkdown'>): {
+  title: string;
+  markdown: string;
+} {
+  const lines: string[] = [];
+  lines.push('## Summary');
+  lines.push(
+    `- **Task**: \`${brief.taskId}\` (${brief.rigor}${brief.domain ? ` / ${brief.domain}` : ''}) — ${brief.title}`,
+  );
+  if (brief.goal && brief.goal !== brief.title) {
+    lines.push(`- **Goal**: ${brief.goal}`);
+  }
+  lines.push('');
+
+  if (
+    brief.requirements.added.length > 0 ||
+    brief.requirements.modified.length > 0 ||
+    brief.requirements.removed.length > 0
+  ) {
+    lines.push('## Spec Delta');
+    for (const r of brief.requirements.added) lines.push(`- **ADDED** ${r}`);
+    for (const r of brief.requirements.modified) lines.push(`- **MODIFIED** ${r}`);
+    for (const r of brief.requirements.removed) lines.push(`- **REMOVED** \`${r}\``);
+    lines.push('');
+  }
+
+  lines.push('## Verification & Audit Trail');
+  if (brief.latestGate) {
+    const g = brief.latestGate;
+    const mutSuffix = g.mutation
+      ? ` | Mutation Kill: **${g.mutation.killScore}%** (${g.mutation.killedCount}/${g.mutation.testedCount})`
+      : '';
+    lines.push(
+      `- **Deterministic Gate**: ${g.passed ? 'PASS' : 'FAIL'} (\`${g.id}\` @ \`${g.headSha.slice(0, 8)}\`, ${g.issues.length} issue(s), ${g.escapes.length} escape(s)${mutSuffix})`,
+    );
+    for (const ac of g.acResults) {
+      lines.push(
+        `  - [${ac.passed ? 'x' : ' '}] \`${ac.acId}\` (${ac.mode}${ac.logRunId ? `, log \`${ac.logRunId}\`` : ''})`,
+      );
+    }
+  } else {
+    lines.push('- **Deterministic Gate**: *(not run yet)*');
+  }
+  if (brief.tddProof.satisfied) {
+    lines.push(
+      `- **TDD Red → Green Proof**: verified (\`${brief.tddProof.redRunId}\` → \`${brief.tddProof.greenRunId}\`)`,
+    );
+  }
+  if (brief.verdicts.length > 0) {
+    lines.push('');
+    lines.push('| Stage | Decision | Reviewer | Model | Summary |');
+    lines.push('| --- | --- | --- | --- | --- |');
+    for (const v of brief.verdicts.slice(0, 8)) {
+      const safeSummary = (v.summary || '—').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+      lines.push(
+        `| ${v.kind} | **${v.decision.toUpperCase()}** | \`${v.actor}\` | ${v.modelFamily} | ${safeSummary} |`,
+      );
+    }
+  }
+  lines.push('');
+
+  const attention: string[] = [];
+  if (brief.latestGate) {
+    for (const esc of brief.latestGate.escapes) {
+      attention.push(
+        `Escape \`// lattice-allow ${esc.ruleId}\` at \`${esc.file}:${esc.line}\`: ${esc.reason}`,
+      );
+    }
+  }
+  if (brief.bypassCount > 0) {
+    attention.push(`Emergency bypass \`LATTICE_BYPASS=1\` used ${brief.bypassCount} time(s).`);
+  }
+  for (const w of brief.downstreamWarnings) {
+    attention.push(`Downstream Blast Warning: ${w.message}`);
+  }
+  if (attention.length > 0) {
+    lines.push('## Human Review Focus');
+    for (const a of attention) lines.push(`- ${a}`);
+    lines.push('');
+  }
+
+  if (brief.touchedFiles.length > 0 || brief.commits.length > 0) {
+    const collapsible = brief.touchedFiles.length > 8;
+    lines.push('## Changes');
+    if (collapsible) {
+      lines.push(
+        `<details><summary>Touched Files (${brief.touchedFiles.length}) & Commits (${brief.commits.length})</summary>\n`,
+      );
+    }
+    if (brief.touchedFiles.length > 0) {
+      for (const f of brief.touchedFiles.slice(0, 40)) lines.push(`- \`${f}\``);
+      if (brief.touchedFiles.length > 40) {
+        lines.push(`- *...and ${brief.touchedFiles.length - 40} more file(s)*`);
+      }
+    }
+    if (brief.commits.length > 0) {
+      lines.push('');
+      for (const c of brief.commits.slice(0, 15)) lines.push(`- \`${c}\``);
+    }
+    if (collapsible) {
+      lines.push('\n</details>');
+    }
+    lines.push('');
+  }
+
+  if (brief.auditTrailers.length > 0) {
+    lines.push('<!-- Lattice Audit Trailers');
+    for (const tr of brief.auditTrailers) lines.push(tr);
+    lines.push('-->');
+  }
+
+  return {
+    title: `${brief.title} (${brief.taskId})`,
+    markdown: lines.join('\n').trim() + '\n',
+  };
 }
 
 function extractGoalFromBody(body: string): string {
@@ -367,7 +490,7 @@ export function buildTaskExplainBrief(
     auditTrailers.push(`Lattice-TDD: ${tddProof.redRunId}->${tddProof.greenRunId}`);
   }
 
-  return {
+  const baseBrief: Omit<ExplainBrief, 'prMarkdown'> = {
     taskId: task.id,
     title: task.title,
     rigor: task.rigor,
@@ -384,5 +507,9 @@ export function buildTaskExplainBrief(
     downstreamWarnings,
     auditTrailers,
     markdown: md.join('\n').trim() + '\n',
+  };
+  return {
+    ...baseBrief,
+    prMarkdown: formatPrDescription(baseBrief).markdown,
   };
 }

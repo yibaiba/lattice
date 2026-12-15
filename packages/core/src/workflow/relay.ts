@@ -90,6 +90,7 @@ export function resolveRelayDriver(
   prompt: string,
   config?: LatticeConfig,
   paths?: RepoPaths,
+  mode?: RelayMode,
 ): RelayCommandSpec {
   const custom =
     config?.relay?.drivers?.[target] ?? loadRoutingConfig(paths).routing.drivers?.[target];
@@ -105,6 +106,7 @@ export function resolveRelayDriver(
       profile: custom.profile,
     };
   }
+  const needsWrite = mode === 'implement' || mode === 'resolve_conflict';
   switch (target) {
     case 'claude':
       return {
@@ -113,13 +115,26 @@ export function resolveRelayDriver(
         modelFamily: 'claude',
         profile: 'frontier',
       };
-    case 'codex':
+    case 'codex': {
+      const codexArgs = ['exec', '--ephemeral', '-s', needsWrite ? 'workspace-write' : 'read-only'];
+      // In linked git worktrees, allow Codex workspace-write sandbox to access shared mainRepoRoot `.git` commondir & `.lattice/`
+      if (
+        needsWrite &&
+        paths?.isGitRepo &&
+        paths.mainRepoRoot &&
+        paths.worktreeRoot &&
+        path.resolve(paths.mainRepoRoot) !== path.resolve(paths.worktreeRoot)
+      ) {
+        codexArgs.push('--add-dir', paths.mainRepoRoot);
+      }
+      codexArgs.push('--', prompt);
       return {
         command: 'codex',
-        args: ['exec', prompt],
+        args: codexArgs,
         modelFamily: 'openai',
         profile: 'frontier',
       };
+    }
     case 'gemini':
       return {
         command: 'gemini',
@@ -128,7 +143,14 @@ export function resolveRelayDriver(
         profile: 'balanced',
       };
     case 'pi':
-      return { command: 'pi', args: ['-p', prompt], modelFamily: 'other', profile: 'balanced' };
+      return {
+        command: 'pi',
+        args: needsWrite
+          ? ['-p', '--no-session', '--', prompt]
+          : ['-p', '--no-session', '--tools', 'read,grep,find,ls', '--', prompt],
+        modelFamily: 'other',
+        profile: 'balanced',
+      };
     case 'opencode':
       return {
         command: 'opencode',
@@ -444,8 +466,9 @@ function invokeHeadlessAgent(
   commandOverride?: string,
   extraEnv?: Record<string, string>,
   paths?: RepoPaths,
+  mode?: RelayMode,
 ): { exitCode: number; output: string; durationMs: number; modelFamily: ModelFamily } {
-  const driver = resolveRelayDriver(target, prompt, config, paths);
+  const driver = resolveRelayDriver(target, prompt, config, paths, mode);
   const envOverride = process.env[`LATTICE_RELAY_CMD_${target.toUpperCase()}`];
   const shellCmd = commandOverride?.trim() || envOverride?.trim() || null;
 
@@ -470,7 +493,7 @@ function invokeHeadlessAgent(
     : spawnSync(execSpec.file, execSpec.args, {
         cwd,
         encoding: 'utf8',
-        stdio: ['pipe', 'pipe', 'pipe'],
+        stdio: ['ignore', 'pipe', 'pipe'],
         timeout: timeoutSec * 1000,
         maxBuffer: 10 * 1024 * 1024,
         env,
@@ -495,8 +518,9 @@ function invokeHeadlessAgentAsync(
   extraEnv?: Record<string, string>,
   onOutputChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void,
   paths?: RepoPaths,
+  mode?: RelayMode,
 ): Promise<{ exitCode: number; output: string; durationMs: number; modelFamily: ModelFamily }> {
-  const driver = resolveRelayDriver(target, prompt, config, paths);
+  const driver = resolveRelayDriver(target, prompt, config, paths, mode);
   const envOverride = process.env[`LATTICE_RELAY_CMD_${target.toUpperCase()}`];
   const shellCmd = commandOverride?.trim() || envOverride?.trim() || null;
   const start = Date.now();
@@ -513,7 +537,7 @@ function invokeHeadlessAgentAsync(
     const execSpec = buildPlatformExec(driver.command, driver.args);
     const child = shellCmd
       ? spawn(shellCmd, { cwd, shell: true, stdio: ['pipe', 'pipe', 'pipe'], env })
-      : spawn(execSpec.file, execSpec.args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
+      : spawn(execSpec.file, execSpec.args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env });
 
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
@@ -681,14 +705,14 @@ export async function runCrossModelRelayAsync(
   config: LatticeConfig,
   opts: RunRelayOptions,
 ): Promise<RelayResult> {
-  const driverProbe = resolveRelayDriver(opts.target, '', config, paths);
+  const driverProbe = resolveRelayDriver(opts.target, '', config, paths, opts.mode);
   const effectiveProfile = opts.profile ?? driverProbe.profile;
   const prompt = buildRelayPrompt(db, paths, config, opts.taskId, opts.mode, {
     profile: effectiveProfile,
     repairFeedback: opts.repairFeedback,
     conflictContext: opts.conflictContext,
   });
-  const driver = resolveRelayDriver(opts.target, prompt, config, paths);
+  const driver = resolveRelayDriver(opts.target, prompt, config, paths, opts.mode);
 
   if (opts.dryRun) {
     return {
@@ -718,6 +742,7 @@ export async function runCrossModelRelayAsync(
     },
     opts.onOutputChunk,
     paths,
+    opts.mode,
   );
 
   return finalizeRelayOutcome(db, paths, config, opts, prompt, execRes);
@@ -734,14 +759,14 @@ export function runCrossModelRelay(
   config: LatticeConfig,
   opts: RunRelayOptions,
 ): RelayResult {
-  const driverProbe = resolveRelayDriver(opts.target, '', config, paths);
+  const driverProbe = resolveRelayDriver(opts.target, '', config, paths, opts.mode);
   const effectiveProfile = opts.profile ?? driverProbe.profile;
   const prompt = buildRelayPrompt(db, paths, config, opts.taskId, opts.mode, {
     profile: effectiveProfile,
     repairFeedback: opts.repairFeedback,
     conflictContext: opts.conflictContext,
   });
-  const driver = resolveRelayDriver(opts.target, prompt, config, paths);
+  const driver = resolveRelayDriver(opts.target, prompt, config, paths, opts.mode);
 
   if (opts.dryRun) {
     return {
@@ -770,6 +795,7 @@ export function runCrossModelRelay(
       ...(opts.extraEnv ?? {}),
     },
     paths,
+    opts.mode,
   );
 
   return finalizeRelayOutcome(db, paths, config, opts, prompt, execRes);

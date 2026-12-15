@@ -7,6 +7,7 @@ export interface TsPathMapping {
   suffix: string;
   targets: string[];
   baseDirAbs: string;
+  configDirAbs: string;
 }
 
 export interface WorkspacePackageInfo {
@@ -20,7 +21,8 @@ export interface RepoResolveContext {
   repoRootAbs: string;
   workspaces: Map<string, WorkspacePackageInfo>;
   rootTsPaths: TsPathMapping[];
-  tsPathsCache: Map<string, TsPathMapping[]>;
+  rootBaseUrls: string[];
+  tsPathsCache: Map<string, { paths: TsPathMapping[]; baseUrls: string[] }>;
 }
 
 /**
@@ -80,20 +82,62 @@ export function stripJsoncComments(raw: string): string {
   return out.replace(/,\s*([}\]])/g, '$1');
 }
 
-function parseTsconfigPathsFromFile(tsconfigPath: string): TsPathMapping[] {
-  if (!fs.existsSync(tsconfigPath)) return [];
+const TS_JS_CONFIG_NAMES = [
+  'tsconfig.json',
+  'tsconfig.app.json',
+  'tsconfig.web.json',
+  'tsconfig.base.json',
+  'jsconfig.json',
+] as const;
+
+interface ParsedTsConfigInfo {
+  paths: TsPathMapping[];
+  baseUrls: string[];
+}
+
+function resolveTsconfigRefPath(fromDirAbs: string, ref: string): string | null {
+  if (!ref.startsWith('.')) return null;
+  const raw = path.resolve(fromDirAbs, ref);
+  if (fs.existsSync(raw) && fs.statSync(raw).isFile()) return raw;
+  if (fs.existsSync(raw) && fs.statSync(raw).isDirectory()) {
+    const nested = path.join(raw, 'tsconfig.json');
+    if (fs.existsSync(nested) && fs.statSync(nested).isFile()) return nested;
+  }
+  const withJson = raw.endsWith('.json') ? raw : `${raw}.json`;
+  if (fs.existsSync(withJson) && fs.statSync(withJson).isFile()) return withJson;
+  return null;
+}
+
+function parseTsconfigPathsFromFile(
+  tsconfigPath: string,
+  visited = new Set<string>(),
+): ParsedTsConfigInfo {
+  if (!fs.existsSync(tsconfigPath)) return { paths: [], baseUrls: [] };
+  const canonical = path.resolve(tsconfigPath);
+  if (visited.has(canonical)) return { paths: [], baseUrls: [] };
+  visited.add(canonical);
+
   try {
-    const raw = fs.readFileSync(tsconfigPath, 'utf8');
+    const raw = fs.readFileSync(canonical, 'utf8');
     const parsed = JSON.parse(stripJsoncComments(raw)) as {
-      extends?: string;
+      extends?: string | string[];
+      references?: Array<{ path?: string }>;
       compilerOptions?: {
         baseUrl?: string;
         paths?: Record<string, string[]>;
       };
     };
 
-    const dirAbs = path.dirname(tsconfigPath);
+    const dirAbs = path.dirname(canonical);
     const mappings: TsPathMapping[] = [];
+    const baseUrls: string[] = [];
+
+    if (
+      typeof parsed.compilerOptions?.baseUrl === 'string' &&
+      parsed.compilerOptions.baseUrl.trim()
+    ) {
+      baseUrls.push(path.resolve(dirAbs, parsed.compilerOptions.baseUrl.trim()));
+    }
 
     if (parsed.compilerOptions?.paths) {
       const baseDirAbs = parsed.compilerOptions.baseUrl
@@ -108,6 +152,7 @@ function parseTsconfigPathsFromFile(tsconfigPath: string): TsPathMapping[] {
             suffix: pattern.slice(starIdx + 1),
             targets,
             baseDirAbs,
+            configDirAbs: dirAbs,
           });
         } else {
           mappings.push({
@@ -115,25 +160,59 @@ function parseTsconfigPathsFromFile(tsconfigPath: string): TsPathMapping[] {
             suffix: '',
             targets,
             baseDirAbs,
+            configDirAbs: dirAbs,
           });
         }
       }
     }
 
-    if (typeof parsed.extends === 'string' && parsed.extends.startsWith('.')) {
-      const extPath = path.resolve(
-        dirAbs,
-        parsed.extends.endsWith('.json') ? parsed.extends : `${parsed.extends}.json`,
-      );
-      if (extPath !== tsconfigPath && fs.existsSync(extPath)) {
-        mappings.push(...parseTsconfigPathsFromFile(extPath));
+    // Follow `extends` (string or TS 5.0+ string[])
+    const extendsList = Array.isArray(parsed.extends)
+      ? parsed.extends
+      : typeof parsed.extends === 'string'
+        ? [parsed.extends]
+        : [];
+    for (const ext of extendsList) {
+      if (typeof ext !== 'string') continue;
+      const extPath = resolveTsconfigRefPath(dirAbs, ext);
+      if (extPath) {
+        const sub = parseTsconfigPathsFromFile(extPath, visited);
+        mappings.push(...sub.paths);
+        baseUrls.push(...sub.baseUrls);
       }
     }
 
-    return mappings;
+    // Follow Vite/Vue/React project `references` (e.g. `tsconfig.app.json`) in same directory
+    if (Array.isArray(parsed.references)) {
+      for (const ref of parsed.references) {
+        if (typeof ref?.path !== 'string') continue;
+        const refPath = resolveTsconfigRefPath(dirAbs, ref.path);
+        if (refPath && path.dirname(refPath) === dirAbs) {
+          const sub = parseTsconfigPathsFromFile(refPath, visited);
+          mappings.push(...sub.paths);
+          baseUrls.push(...sub.baseUrls);
+        }
+      }
+    }
+
+    return { paths: mappings, baseUrls: [...new Set(baseUrls)] };
   } catch {
-    return [];
+    return { paths: [], baseUrls: [] };
   }
+}
+
+function collectTsConfigInDir(dirAbs: string): ParsedTsConfigInfo {
+  const visited = new Set<string>();
+  const paths: TsPathMapping[] = [];
+  const baseUrls: string[] = [];
+  for (const name of TS_JS_CONFIG_NAMES) {
+    const filePath = path.join(dirAbs, name);
+    if (!fs.existsSync(filePath)) continue;
+    const sub = parseTsconfigPathsFromFile(filePath, visited);
+    paths.push(...sub.paths);
+    baseUrls.push(...sub.baseUrls);
+  }
+  return { paths, baseUrls: [...new Set(baseUrls)] };
 }
 
 function resolveFileCandidateAbs(baseAbs: string): string | null {
@@ -215,35 +294,44 @@ export function buildRepoResolveContext(repoRoot: string): RepoResolveContext {
     }
   }
 
-  const rootTsPaths = [
-    ...parseTsconfigPathsFromFile(path.join(repoRootAbs, 'tsconfig.json')),
-    ...parseTsconfigPathsFromFile(path.join(repoRootAbs, 'tsconfig.base.json')),
-  ];
+  const rootConfig = collectTsConfigInDir(repoRootAbs);
 
   return {
     repoRootAbs,
     workspaces,
-    rootTsPaths,
+    rootTsPaths: rootConfig.paths,
+    rootBaseUrls: rootConfig.baseUrls,
     tsPathsCache: new Map(),
   };
 }
 
-function getTsPathsForDir(ctx: RepoResolveContext, fromDirAbs: string): TsPathMapping[] {
+function getTsConfigForDir(
+  ctx: RepoResolveContext,
+  fromDirAbs: string,
+): { paths: TsPathMapping[]; baseUrls: string[] } {
   const cached = ctx.tsPathsCache.get(fromDirAbs);
   if (cached) return cached;
 
-  const collected: TsPathMapping[] = [];
+  const collectedPaths: TsPathMapping[] = [];
+  const collectedBaseUrls: string[] = [];
   let cur = fromDirAbs;
   while (true) {
-    const tsPath = path.join(cur, 'tsconfig.json');
-    if (cur !== ctx.repoRootAbs && fs.existsSync(tsPath)) {
-      collected.push(...parseTsconfigPathsFromFile(tsPath));
-      break;
+    if (cur !== ctx.repoRootAbs) {
+      const hasConfig = TS_JS_CONFIG_NAMES.some((n) => fs.existsSync(path.join(cur, n)));
+      if (hasConfig) {
+        const local = collectTsConfigInDir(cur);
+        collectedPaths.push(...local.paths);
+        collectedBaseUrls.push(...local.baseUrls);
+        break;
+      }
     }
     if (cur === ctx.repoRootAbs || path.dirname(cur) === cur) break;
     cur = path.dirname(cur);
   }
-  const merged = [...collected, ...ctx.rootTsPaths];
+  const merged = {
+    paths: [...collectedPaths, ...ctx.rootTsPaths],
+    baseUrls: [...new Set([...collectedBaseUrls, ...ctx.rootBaseUrls])],
+  };
   ctx.tsPathsCache.set(fromDirAbs, merged);
   return merged;
 }
@@ -321,16 +409,22 @@ export function resolveModuleSpecifier(
       return { resolvedRelPath: null, kind: 'relative', matchedAlias: false };
     }
 
-    // 2. tsconfig.json `paths` alias
-    const tsPaths = getTsPathsForDir(ctx, fromDirAbs);
-    for (const m of tsPaths) {
+    // 2. tsconfig/jsconfig `paths` alias (try all matching mappings before reporting missing)
+    const tsCfg = getTsConfigForDir(ctx, fromDirAbs);
+    let matchedAnyAlias = false;
+    for (const m of tsCfg.paths) {
       const isWildcard = m.targets.some((t) => t.includes('*'));
       if (isWildcard) {
         if (cleaned.startsWith(m.prefix) && cleaned.endsWith(m.suffix)) {
+          matchedAnyAlias = true;
           const captured = cleaned.slice(m.prefix.length, cleaned.length - m.suffix.length);
           for (const tpl of m.targets) {
             const relTarget = tpl.replace('*', captured);
-            const targetAbs = resolveFileCandidateAbs(path.resolve(m.baseDirAbs, relTarget));
+            const targetAbs =
+              resolveFileCandidateAbs(path.resolve(m.baseDirAbs, relTarget)) ??
+              (m.configDirAbs !== m.baseDirAbs
+                ? resolveFileCandidateAbs(path.resolve(m.configDirAbs, relTarget))
+                : null);
             if (targetAbs && targetAbs.startsWith(ctx.repoRootAbs)) {
               return {
                 resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, targetAbs)),
@@ -339,11 +433,15 @@ export function resolveModuleSpecifier(
               };
             }
           }
-          return { resolvedRelPath: null, kind: 'ts-alias', matchedAlias: true };
         }
       } else if (cleaned === m.prefix) {
+        matchedAnyAlias = true;
         for (const tpl of m.targets) {
-          const targetAbs = resolveFileCandidateAbs(path.resolve(m.baseDirAbs, tpl));
+          const targetAbs =
+            resolveFileCandidateAbs(path.resolve(m.baseDirAbs, tpl)) ??
+            (m.configDirAbs !== m.baseDirAbs
+              ? resolveFileCandidateAbs(path.resolve(m.configDirAbs, tpl))
+              : null);
           if (targetAbs && targetAbs.startsWith(ctx.repoRootAbs)) {
             return {
               resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, targetAbs)),
@@ -352,8 +450,10 @@ export function resolveModuleSpecifier(
             };
           }
         }
-        return { resolvedRelPath: null, kind: 'ts-alias', matchedAlias: true };
       }
+    }
+    if (matchedAnyAlias) {
+      return { resolvedRelPath: null, kind: 'ts-alias', matchedAlias: true };
     }
 
     // 3. Monorepo workspace package (exact root or subpath like `@lattice/core/hook-fast`)
@@ -387,6 +487,20 @@ export function resolveModuleSpecifier(
           kind: 'workspace',
           matchedAlias: true,
         };
+      }
+    }
+
+    // 4. Bare `compilerOptions.baseUrl` local module resolution (e.g. `baseUrl: "src"` -> `components/Button`)
+    if (!cleaned.startsWith('node:') && !cleaned.startsWith('#')) {
+      for (const baseDirAbs of tsCfg.baseUrls) {
+        const targetAbs = resolveFileCandidateAbs(path.resolve(baseDirAbs, cleaned));
+        if (targetAbs && targetAbs.startsWith(ctx.repoRootAbs)) {
+          return {
+            resolvedRelPath: normalizeRelPath(path.relative(ctx.repoRootAbs, targetAbs)),
+            kind: 'ts-alias',
+            matchedAlias: true,
+          };
+        }
       }
     }
 

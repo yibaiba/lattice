@@ -1146,6 +1146,47 @@ export function renderWarRoomHtml(): string {
                   },
                 })]
               : []),
+            ...(!['archived', 'cancelled'].includes(detail.task.status)
+              ? [el('button', {
+                  type: 'button',
+                  className: 'btn bad',
+                  text: 'Cancel Task',
+                  onClick: async () => {
+                    const reason = window.prompt('Reason for cancelling ' + taskId + ' (optional):', '');
+                    if (reason === null) return;
+                    try {
+                      await apiPost('/api/CancelTask', {
+                        repo: state.repo,
+                        taskId,
+                        reason: reason.trim() || 'Cancelled via War Room',
+                        force: true,
+                      });
+                      showToast('Cancelled ' + taskId);
+                      await loadSnapshot();
+                      await selectTask(taskId);
+                    } catch (e) { showToast('Error: ' + e.message); }
+                  },
+                })]
+              : []),
+            el('button', {
+              type: 'button',
+              className: 'btn',
+              text: 'Copy PR Summary',
+              onClick: async () => {
+                const md = (detail.explain && (detail.explain.prMarkdown || detail.explain.markdown)) || '';
+                if (!md) { showToast('No PR summary available'); return; }
+                try {
+                  if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(md);
+                    showToast('Copied PR Markdown for ' + taskId);
+                  } else {
+                    window.prompt('Copy PR Markdown:', md);
+                  }
+                } catch {
+                  window.prompt('Copy PR Markdown:', md);
+                }
+              },
+            }),
           ]),
           draftBar,
           workerLogPre,
