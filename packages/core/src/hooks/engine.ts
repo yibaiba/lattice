@@ -740,8 +740,41 @@ function handlePostTool({
         // Non-fatal
       }
       // Mark cached gate stale on edit
+      const untrackedKey = `untracked_edits:${input.sessionId ?? 'repo'}`;
       if (task) {
         db.prepare('UPDATE tasks SET last_gate_passed = 0 WHERE id = ?').run(task.id);
+        setCounter(db, untrackedKey, 0, '');
+      } else if (
+        resolvedProfile.mode !== 'quiet' &&
+        !isHarnessScaffoldPath(relPath) &&
+        !/\.(?:md|mdx|txt)$/i.test(relPath)
+      ) {
+        const prev = getCounter(db, untrackedKey);
+        let parsed: { files: string[]; warned: boolean } = { files: [], warned: false };
+        if (prev.text) {
+          try {
+            const obj = JSON.parse(prev.text) as { files?: unknown; warned?: unknown };
+            if (Array.isArray(obj.files)) {
+              parsed = {
+                files: obj.files.filter((x): x is string => typeof x === 'string'),
+                warned: Boolean(obj.warned),
+              };
+            }
+          } catch {
+            // Reset malformed counter safely
+          }
+        }
+        if (!parsed.files.includes(relPath)) {
+          parsed.files.push(relPath);
+          if (parsed.files.length > 10) parsed.files = parsed.files.slice(-10);
+        }
+        if (parsed.files.length >= 3 && !parsed.warned) {
+          parsed.warned = true;
+          notices.push(
+            `[Task Scope] Edited ${parsed.files.length} files without an active task (${parsed.files.slice(0, 3).join(', ')}). For features or multi-file changes, create a scoped L1 task via 'lt task create' for checkpoints, boundary checks, and PR summaries.`,
+          );
+        }
+        setCounter(db, untrackedKey, parsed.files.length, JSON.stringify(parsed));
       }
       const postRules = evaluateCustomRules(db, config, {
         when: 'post_edit',

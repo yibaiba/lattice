@@ -13,6 +13,7 @@ const CLI_AGENTS_MD_SNIPPET = `${LATTICE_MARKER_START}
 
 This repository uses **Lattice** (progressive CLI + real-time Hooks + 3 Skills; zero always-on MCP overhead).
 - Ground before editing: \`lt map [query]\` / \`lt slice <file#symbol>\` / \`lt blast <file#symbol>\`.
+- Task sizing: tiny 1–2 file fixes stay L0; for new features, refactors, or 3+ file changes, load \`lattice-spec\` to create/claim an L1 task before coding.
 - Autopilot & work queue: \`lt next\` / \`lt task ready\` / \`lt status\`.
 - Follow micro-steps, never leave stubs/TODOs/skipped or fake tests, and pass \`lt gate <id>\` before submitting.
 - On repeated identical errors, stop blind edits: run \`lt mem search <query>\` / \`lt diff\` / \`lt rollback\`.
@@ -24,6 +25,7 @@ const MCP_AGENTS_MD_SNIPPET = `${LATTICE_MARKER_START}
 
 This repository uses **Lattice** for deterministic gates, memory, and multi-agent coordination.
 - Inspect real code before guessing: \`lt map\` / \`lt slice <file#symbol>\` (or MCP \`ground\`).
+- Task sizing: tiny 1–2 file fixes stay L0; for new features, refactors, or 3+ file changes, load \`lattice-spec\` to create/claim an L1 task before coding.
 - Check ready/active work: \`lt next\` / \`lt task ready\` / \`lt status\` (or MCP \`task\`).
 - Follow micro-steps, never leave stubs/TODOs/skipped or tautological tests, and pass \`lt gate <id>\` before finishing.
 - On repeated identical errors, stop blind edits and use \`lt mem search\` / \`lt diff\` / \`lt rollback\`.

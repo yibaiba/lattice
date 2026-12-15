@@ -295,6 +295,34 @@ describe('Unified 4-Client Hook Engine, Doom-Loop Breaker & Cold-Start Latency',
     dbStats.close();
   });
 
+  it('emits a one-shot [Task Scope] reminder after editing 3+ code files without an active task', () => {
+    const repo = setupRepo();
+    for (const name of ['a.ts', 'b.ts', 'c.ts', 'd.ts']) {
+      fs.writeFileSync(path.join(repo, 'src', name), `export const v = '${name}';\n`, 'utf8');
+    }
+    const postEdit = (rel: string) =>
+      runHookFast({
+        event: 'post_tool',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-untracked-1',
+          tool_name: 'Write',
+          tool_input: { file_path: rel },
+        }),
+      });
+
+    const r1 = JSON.parse(postEdit('src/a.ts').stdout);
+    const r2 = JSON.parse(postEdit('src/b.ts').stdout);
+    const r3 = JSON.parse(postEdit('src/c.ts').stdout);
+    const r4 = JSON.parse(postEdit('src/d.ts').stdout);
+
+    expect(r1.hookSpecificOutput?.additionalContext ?? '').not.toContain('[Task Scope]');
+    expect(r2.hookSpecificOutput?.additionalContext ?? '').not.toContain('[Task Scope]');
+    expect(r3.hookSpecificOutput?.additionalContext ?? '').toContain('[Task Scope]');
+    expect(r4.hookSpecificOutput?.additionalContext ?? '').not.toContain('[Task Scope]');
+  });
+
   it('executes real CLI fast-path `lt hook` cleanly and fast (in-process engine <20ms, CLI cold-start bounded)', () => {
     const repo = setupRepo();
     // 1. Measure real CLI process invocation

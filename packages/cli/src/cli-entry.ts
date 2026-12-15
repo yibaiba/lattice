@@ -2957,7 +2957,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
               : rows
                   .map(
                     (r) =>
-                      `${r.modelFamily.padEnd(8)} hooks=${r.totalHookEvents} blocked=${r.blockedCount} halluc=${r.hallucinationCount} lazy=${r.antiLazinessCount} tasks=${r.tasksHandled} avgRejects=${r.avgRejectRounds} tok=${r.inputTokens + r.outputTokens} cost=$${r.totalCostUsd.toFixed(4)}`,
+                      `${r.modelFamily.padEnd(8)} hooks=${r.totalHookEvents} blocked=${r.blockedCount} halluc=${r.hallucinationCount} lazy=${r.antiLazinessCount} saved=${Math.round(r.savedLogBytes / 1024)}KB tasks=${r.tasksHandled} avgRejects=${r.avgRejectRounds} tok=${r.inputTokens + r.outputTokens} cost=$${r.totalCostUsd.toFixed(4)}`,
                   )
                   .join('\n'),
           );

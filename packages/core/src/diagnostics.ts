@@ -70,6 +70,7 @@ export interface ModelTelemetryEntry {
   hallucinationCount: number;
   antiLazinessCount: number;
   bypassedCount: number;
+  savedLogBytes: number;
   tasksHandled: number;
   avgRejectRounds: number;
   inputTokens: number;
@@ -206,7 +207,8 @@ export function getModelTelemetryStats(db: DatabaseSync): ModelTelemetryEntry[] 
          SUM(CASE WHEN decision IN ('deny', 'block') THEN 1 ELSE 0 END) AS blocked,
          SUM(CASE WHEN rule_id LIKE '%hallucination%' OR rule_id LIKE '%import%' OR detail LIKE '%Hallucination%' THEN 1 ELSE 0 END) AS halluc,
          SUM(CASE WHEN rule_id LIKE 'no-%' OR detail LIKE '%Anti-Laziness%' THEN 1 ELSE 0 END) AS lazy,
-         SUM(CASE WHEN bypassed = 1 THEN 1 ELSE 0 END) AS bypassed
+         SUM(CASE WHEN bypassed = 1 THEN 1 ELSE 0 END) AS bypassed,
+         SUM(saved_bytes) AS saved_bytes
        FROM hook_events
        GROUP BY model_family`,
     )
@@ -217,6 +219,7 @@ export function getModelTelemetryStats(db: DatabaseSync): ModelTelemetryEntry[] 
     halluc: number | null;
     lazy: number | null;
     bypassed: number | null;
+    saved_bytes: number | null;
   }>;
 
   const taskRows = db
@@ -242,6 +245,7 @@ export function getModelTelemetryStats(db: DatabaseSync): ModelTelemetryEntry[] 
         hallucinationCount: 0,
         antiLazinessCount: 0,
         bypassedCount: 0,
+        savedLogBytes: 0,
         tasksHandled: 0,
         avgRejectRounds: 0,
         inputTokens: 0,
@@ -261,6 +265,7 @@ export function getModelTelemetryStats(db: DatabaseSync): ModelTelemetryEntry[] 
     e.hallucinationCount = Number(r.halluc ?? 0);
     e.antiLazinessCount = Number(r.lazy ?? 0);
     e.bypassedCount = Number(r.bypassed ?? 0);
+    e.savedLogBytes = Number(r.saved_bytes ?? 0);
   }
   for (const r of taskRows) {
     const e = ensure(r.model_family || 'other');
