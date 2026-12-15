@@ -164,6 +164,59 @@ describe('5 Ergonomic Upgrades: gate CLI, --from-blast, task cancel, polyglot sc
     expect(created.json.context.common).toContain('src/api/login.ts');
   });
 
+  it('2b) retroactively scopes & claims already-started edits via `lt task create --from-diff --claim` (both dirty working tree and feature branch merge-base)', () => {
+    const repo = makeTempDir('lt-ergo-from-diff-');
+    initGitRepo(repo, {
+      'src/a.ts': 'export const a = 1;\n',
+      'src/b.ts': 'export const b = 2;\n',
+    });
+    initProject({ cwd: repo, targets: ['claude'] });
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init lattice']);
+    const mainHead = git(repo, ['rev-parse', 'HEAD']);
+
+    // Clean tree rejects --from-diff clearly
+    const cleanRes = spawnSync(
+      process.execPath,
+      [BIN_JS, '--cwd', repo, 'task', 'create', 'No changes', '--from-diff'],
+      { encoding: 'utf8' },
+    );
+    expect(cleanRes.status).not.toBe(0);
+    expect(`${cleanRes.stdout}${cleanRes.stderr}`).toContain('no changed files');
+
+    // Switch to a feature branch, make 1 commit + 1 untracked file, then retroactively scope & claim
+    git(repo, ['checkout', '-b', 'feat/retro-scope']);
+    fs.writeFileSync(path.join(repo, 'src/a.ts'), 'export const a = 2;\n', 'utf8');
+    git(repo, ['add', 'src/a.ts']);
+    git(repo, ['commit', '-m', 'update a']);
+    fs.writeFileSync(path.join(repo, 'src/c.ts'), 'export const c = 3;\n', 'utf8');
+
+    const created = runCliJson<{
+      id: string;
+      status: string;
+      baseSha: string;
+      allowGlobs: string[];
+      steps: Array<{ id: string; title: string }>;
+      context: { common: string[] };
+    }>(repo, ['task', 'create', 'Retroactively track share fix', '--from-diff', '--claim']);
+    expect(created.status).toBe(0);
+    expect(created.json.status).toBe('in_progress');
+    expect(created.json.baseSha).toBe(mainHead);
+    expect(created.json.allowGlobs).toEqual(['src/a.ts', 'src/c.ts']);
+    expect(created.json.context.common).toEqual(['src/a.ts', 'src/c.ts']);
+    expect(created.json.steps.length).toBe(1);
+
+    // Spec validates cleanly right out of the box
+    const valRes = runCliJson<{ passed: boolean; summary: { blocks: number } }>(repo, [
+      'spec',
+      'validate',
+      created.json.id,
+    ]);
+    expect(valRes.status).toBe(0);
+    expect(valRes.json.passed).toBe(true);
+    expect(valRes.json.summary.blocks).toBe(0);
+  });
+
   it('3) cancels tasks cleanly via `lt task cancel`, excluding them from waves and lt next while blocking cancelled dependents', () => {
     const repo = makeTempDir('lt-ergo-cancel-');
     initGitRepo(repo, { 'src/app.ts': 'export const ok = 1;\n' });

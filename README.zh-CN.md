@@ -155,6 +155,10 @@ lt blast src/auth/token.ts#verifyToken
 # 基于影响面自动填充允许修改路径与上下文切片
 lt task create "Add refresh token rotation" --from-blast src/auth/token.ts#verifyToken
 lt task claim <taskId>
+
+# 或者先写代码、后补任务：从当前 Git diff 一键反推边界并领取任务
+lt task create "Fix share race condition" --from-diff --claim
+
 lt gate <taskId> --mutate
 ```
 

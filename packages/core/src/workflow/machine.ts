@@ -44,7 +44,12 @@ import { validateTaskDag } from './dag.js';
 const ACTIVE_STATUSES = new Set<TaskStatus>(['claimed', 'in_progress', 'rework', 'gated']);
 const DRAFT_EDITABLE_STATUSES = new Set<TaskStatus>(['draft', 'open', 'ready']);
 
-export { createTask, type CreateTaskParams } from './creation.js';
+export {
+  collectDiffTaskSeed,
+  createTask,
+  type CreateTaskParams,
+  type DiffTaskSeed,
+} from './creation.js';
 
 export function getReadyTasks(
   db: DatabaseSync,

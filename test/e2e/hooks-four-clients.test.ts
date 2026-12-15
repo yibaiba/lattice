@@ -8,6 +8,7 @@ import {
   claimTask,
   createTask,
   getRepoStats,
+  listCheckpoints,
   loadConfig,
   openStateDb,
   resolveRepoPaths,
@@ -295,7 +296,7 @@ describe('Unified 4-Client Hook Engine, Doom-Loop Breaker & Cold-Start Latency',
     dbStats.close();
   });
 
-  it('emits a one-shot [Task Scope] reminder after editing 3+ code files without an active task', () => {
+  it('emits a one-shot [Task Scope] reminder + auto-l0-safety checkpoint after editing 3+ code files without an active task', () => {
     const repo = setupRepo();
     for (const name of ['a.ts', 'b.ts', 'c.ts', 'd.ts']) {
       fs.writeFileSync(path.join(repo, 'src', name), `export const v = '${name}';\n`, 'utf8');
@@ -319,8 +320,96 @@ describe('Unified 4-Client Hook Engine, Doom-Loop Breaker & Cold-Start Latency',
 
     expect(r1.hookSpecificOutput?.additionalContext ?? '').not.toContain('[Task Scope]');
     expect(r2.hookSpecificOutput?.additionalContext ?? '').not.toContain('[Task Scope]');
-    expect(r3.hookSpecificOutput?.additionalContext ?? '').toContain('[Task Scope]');
+    const r3Ctx = r3.hookSpecificOutput?.additionalContext ?? '';
+    expect(r3Ctx).toContain('[Task Scope]');
+    expect(r3Ctx).toContain('Safety snapshot saved:');
+    expect(r3Ctx).toContain('--from-diff --claim');
     expect(r4.hookSpecificOutput?.additionalContext ?? '').not.toContain('[Task Scope]');
+
+    // Exactly one auto-l0-safety checkpoint persisted in SQLite
+    const paths = resolveRepoPaths(repo);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      const ckpts = listCheckpoints(db).filter((c) => c.label === 'auto-l0-safety');
+      expect(ckpts.length).toBe(1);
+      expect(r3Ctx).toContain(ckpts[0]!.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('triggers one-shot safety checkpoint immediately on first untracked edit to a high-risk path and emits BranchHint on feature branches', () => {
+    const repo = setupRepo();
+
+    // 1. On default branch (main/master), SessionStart does not emit BranchHint
+    const startMain = JSON.parse(
+      runHookFast({
+        event: 'session_start',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({ session_id: 'ses-branch-main' }),
+      }).stdout,
+    );
+    expect(startMain.hookSpecificOutput?.additionalContext ?? '').not.toContain('BranchHint:');
+
+    // 2. Switch to a feature branch -> SessionStart emits BranchHint suggesting --from-diff
+    git(repo, ['checkout', '-b', 'feat/payment-guard']);
+    const startFeat = JSON.parse(
+      runHookFast({
+        event: 'session_start',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({ session_id: 'ses-branch-feat' }),
+      }).stdout,
+    );
+    const featCtx = startFeat.hookSpecificOutput?.additionalContext ?? '';
+    expect(featCtx).toContain("BranchHint: On feature branch 'feat/payment-guard'");
+    expect(featCtx).toContain('--from-diff --claim');
+
+    // 3. First untracked edit to a high-risk path triggers safety checkpoint immediately
+    fs.mkdirSync(path.join(repo, 'src/auth'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src/auth/payment.ts'), 'export const pay = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/auth/other.ts'), 'export const ok = 2;\n', 'utf8');
+
+    const r1 = JSON.parse(
+      runHookFast({
+        event: 'post_tool',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-risk-1',
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/auth/payment.ts' },
+        }),
+      }).stdout,
+    );
+    const r2 = JSON.parse(
+      runHookFast({
+        event: 'post_tool',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-risk-1',
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/auth/other.ts' },
+        }),
+      }).stdout,
+    );
+
+    const r1Ctx = r1.hookSpecificOutput?.additionalContext ?? '';
+    expect(r1Ctx).toContain('[Task Scope]');
+    expect(r1Ctx).toContain('high-risk path (src/auth/payment.ts)');
+    expect(r1Ctx).toContain('Safety snapshot saved:');
+    expect(r2.hookSpecificOutput?.additionalContext ?? '').not.toContain('[Task Scope]');
+
+    const paths = resolveRepoPaths(repo);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      const ckpts = listCheckpoints(db).filter((c) => c.label === 'auto-l0-safety');
+      expect(ckpts.length).toBe(1);
+    } finally {
+      db.close();
+    }
   });
 
   it('executes real CLI fast-path `lt hook` cleanly and fast (in-process engine <20ms, CLI cold-start bounded)', () => {

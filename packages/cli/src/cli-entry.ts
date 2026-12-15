@@ -31,6 +31,7 @@ import {
   checkStaleSpecs,
   claimTask,
   cleanManagedWorktree,
+  collectDiffTaskSeed,
   collectRepoMapSeedFiles,
   commandExistsOnPath,
   compactMemory,
@@ -526,6 +527,11 @@ export async function runMainCli(argv: string[]): Promise<void> {
       'Auto-populate --allow globs and --context-common refs from `lt blast <file#symbol>`',
     )
     .option('--blast-depth <n>', 'BFS hop depth when using --from-blast (1-5)', '2')
+    .option(
+      '--from-diff [baseRef]',
+      'Retroactively scope a task from current git diff & untracked files (optional base ref)',
+    )
+    .option('--claim', 'Immediately claim the created task (L1/open tasks)', false)
     .option('--actor <actor>', 'Creator actor')
     .action((title: string, opts) => {
       const { paths, config, identity, db } = openCtx(globalCwd());
@@ -564,13 +570,33 @@ export async function runMainCli(argv: string[]): Promise<void> {
           );
         }
 
-        const task = createTask(db, paths, config, {
+        let diffNote = '';
+        let diffBaseSha: string | null | undefined;
+        let goal = opts.goal as string | undefined;
+        if (opts.fromDiff) {
+          const explicitBase = typeof opts.fromDiff === 'string' ? opts.fromDiff : undefined;
+          const seed = collectDiffTaskSeed(paths, explicitBase);
+          for (const g of seed.allowGlobs) allowSet.add(g);
+          for (const c of seed.contextRefs) commonSet.add(c);
+          diffBaseSha = seed.baseSha;
+          if (!goal) {
+            goal = `Retroactively scoped from ${seed.files.length} changed file(s) relative to ${seed.baseRef}: ${title}`;
+          }
+          if (steps.length === 0) {
+            steps.push({ id: 'S1', title: `Finalize and verify: ${title}` });
+          }
+          diffNote = `${seed.files.length} file(s) vs ${seed.baseRef} (+${seed.allowGlobs.length} allow, +${seed.contextRefs.length} context)`;
+        }
+
+        const actor = (opts.actor as string | undefined) ?? identity.actor;
+        let task = createTask(db, paths, config, {
           delivery: opts.delivery,
           id: opts.id as string | undefined,
           title,
           rigor: opts.rigor as Rigor | undefined,
           domain: opts.domain as string | undefined,
-          goal: opts.goal as string | undefined,
+          baseSha: diffBaseSha,
+          goal,
           nonGoals: opts.nonGoal as string[] | undefined,
           deltaMarkdown,
           allow: allowSet.size > 0 ? [...allowSet] : undefined,
@@ -585,12 +611,21 @@ export async function runMainCli(argv: string[]): Promise<void> {
             review: opts.contextReview as string[] | undefined,
             debug: opts.contextDebug as string[] | undefined,
           },
-          actor: (opts.actor as string | undefined) ?? identity.actor,
+          actor,
         });
+        let claimedNote = '';
+        if (opts.claim) {
+          task = claimTask(db, paths, config, {
+            taskId: task.id,
+            actor,
+            baseSha: diffBaseSha ?? undefined,
+          }).task;
+          claimedNote = `\n  claimed: @${actor}`;
+        }
         printOut(
           task,
           globalJson(),
-          `Created ${task.id} (${task.rigor}, ${task.status}): ${task.title}${task.specPath ? `\n  spec: ${task.specPath}` : ''}${blastNotes.length > 0 ? `\n  from-blast: ${blastNotes.join('; ')}` : ''}`,
+          `Created ${task.id} (${task.rigor}, ${task.status}): ${task.title}${task.specPath ? `\n  spec: ${task.specPath}` : ''}${blastNotes.length > 0 ? `\n  from-blast: ${blastNotes.join('; ')}` : ''}${diffNote ? `\n  from-diff: ${diffNote}` : ''}${claimedNote}`,
         );
       } finally {
         db.close();

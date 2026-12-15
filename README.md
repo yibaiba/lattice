@@ -155,6 +155,10 @@ lt blast src/auth/token.ts#verifyToken
 # Create a task with allowed paths and context slices populated from blast radius
 lt task create "Add refresh token rotation" --from-blast src/auth/token.ts#verifyToken
 lt task claim <taskId>
+
+# Or retroactively scope & claim an already-started diff (code first, track later)
+lt task create "Fix share race condition" --from-diff --claim
+
 lt gate <taskId> --mutate
 ```
 

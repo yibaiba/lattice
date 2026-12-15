@@ -37,7 +37,7 @@ import {
   type RepoPaths,
 } from '../util/index.js';
 import { getNextStep, heartbeatTask, resolveActiveTask } from '../workflow/index.js';
-import { listCheckpoints } from '../workspace/checkpoint.js';
+import { createCheckpoint, listCheckpoints } from '../workspace/checkpoint.js';
 import { getActiveLease } from '../workspace/lock.js';
 import { findFileReservationCollision } from '../workspace/worktree.js';
 import {
@@ -93,6 +93,8 @@ const WRITE_TOOL_RE =
 const SHELL_TOOL_RE =
   /^(?:bash|shell|run_command|run_shell_command|terminal|execute|powershell|pwsh|run_powershell|cmd)$/i;
 const SUBAGENT_TOOL_RE = /^(?:agent|task|invoke_subagent|subagent)$/i;
+const FEATURE_BRANCH_RE =
+  /^(?:feat|feature|fix|bugfix|hotfix|refactor|perf|chore|docs|test|ci|build)\/.+/i;
 
 const DANGEROUS_SHELL_PATTERNS: Array<{ re: RegExp; ruleId: string; reason: string }> = [
   {
@@ -370,6 +372,11 @@ function handleSessionStart(
     lines.push(
       `Repo: ${path.basename(paths.mainRepoRoot)} | Branch: ${branch || 'n/a'} | No active task`,
     );
+    if (resolvedProfile.mode !== 'quiet' && branch && FEATURE_BRANCH_RE.test(branch)) {
+      lines.push(
+        `BranchHint: On feature branch '${branch}' with no active task — run 'lt task create "<title>" --from-diff --claim' to anchor task scope & PR brief.`,
+      );
+    }
   }
 
   // Inject pinned semantic project facts (bi-temporal current truth)
@@ -750,14 +757,22 @@ function handlePostTool({
         !/\.(?:md|mdx|txt)$/i.test(relPath)
       ) {
         const prev = getCounter(db, untrackedKey);
-        let parsed: { files: string[]; warned: boolean } = { files: [], warned: false };
+        let parsed: { files: string[]; warned: boolean; checkpointId?: string } = {
+          files: [],
+          warned: false,
+        };
         if (prev.text) {
           try {
-            const obj = JSON.parse(prev.text) as { files?: unknown; warned?: unknown };
+            const obj = JSON.parse(prev.text) as {
+              files?: unknown;
+              warned?: unknown;
+              checkpointId?: unknown;
+            };
             if (Array.isArray(obj.files)) {
               parsed = {
                 files: obj.files.filter((x): x is string => typeof x === 'string'),
                 warned: Boolean(obj.warned),
+                checkpointId: typeof obj.checkpointId === 'string' ? obj.checkpointId : undefined,
               };
             }
           } catch {
@@ -768,10 +783,29 @@ function handlePostTool({
           parsed.files.push(relPath);
           if (parsed.files.length > 10) parsed.files = parsed.files.slice(-10);
         }
-        if (parsed.files.length >= 3 && !parsed.warned) {
+        const hitMultiFile = parsed.files.length >= 3;
+        const hitHighRisk = resolvedProfile.risk.highRisk;
+        if ((hitMultiFile || hitHighRisk) && !parsed.warned) {
           parsed.warned = true;
+          if (paths.isGitRepo && !parsed.checkpointId) {
+            try {
+              const ckpt = createCheckpoint(db, paths, { label: 'auto-l0-safety' });
+              parsed.checkpointId = ckpt.id;
+            } catch {
+              // Non-fatal on unborn/read-only repos
+            }
+          }
+          const triggerMsg =
+            hitHighRisk && !hitMultiFile
+              ? resolvedProfile.risk.highRiskPath
+                ? `Touched high-risk path (${relPath}) without an active task.`
+                : `Touched high-blast file (${relPath}, ${resolvedProfile.risk.highBlastCallers} callers) without an active task.`
+              : `Edited ${parsed.files.length} files without an active task (${parsed.files.slice(0, 3).join(', ')}).`;
+          const ckptMsg = parsed.checkpointId
+            ? ` Safety snapshot saved: ${parsed.checkpointId} (rollback: 'lt rollback ${parsed.checkpointId} --apply').`
+            : '';
           notices.push(
-            `[Task Scope] Edited ${parsed.files.length} files without an active task (${parsed.files.slice(0, 3).join(', ')}). For features or multi-file changes, create a scoped L1 task via 'lt task create' for checkpoints, boundary checks, and PR summaries.`,
+            `[Task Scope] ${triggerMsg}${ckptMsg} Anchor scope & PR brief anytime via 'lt task create "<title>" --from-diff --claim'.`,
           );
         }
         setCounter(db, untrackedKey, parsed.files.length, JSON.stringify(parsed));

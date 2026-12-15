@@ -14,11 +14,15 @@ import type {
   TaskStatus,
   TaskStep,
 } from '../schema/index.js';
+import { isHarnessScaffoldPath } from '../gates/boundary.js';
 import { getChangeFilePath, renderChangeDocument } from '../specs/index.js';
 import { appendEvent, getTaskById, listAllTasks } from '../store/index.js';
 import {
+  getCurrentBranch,
+  getDiffFiles,
   getHeadSha,
   normalizeRelPath,
+  runGit,
   shortId,
   withFileLock,
   type RepoPaths,
@@ -34,12 +38,126 @@ export function checkNewId(paths: RepoPaths, id: string): string | null {
 export function withCreationLock<T>(paths: RepoPaths, fn: () => T): T {
   return withFileLock(path.join(paths.localDir, 'create-task.lock'), fn);
 }
+export interface DiffTaskSeed {
+  baseRef: string;
+  baseSha: string | null;
+  files: string[];
+  allowGlobs: string[];
+  contextRefs: string[];
+}
+
+const DEFAULT_BASE_BRANCHES = ['main', 'master', 'origin/main', 'origin/master', 'develop'];
+const LOW_PRIORITY_CONTEXT_RE =
+  /(?:\.(?:test|spec)\.[^.]+$|__tests__\/|(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|go\.sum|Cargo\.lock)$)/i;
+
+/**
+ * Collects changed non-scaffold files (committed ahead of base branch + staged/unstaged + untracked)
+ * so an already-started edit session can be retroactively anchored into a scoped L1/L2 task.
+ */
+export function collectDiffTaskSeed(paths: RepoPaths, explicitBaseRef?: string): DiffTaskSeed {
+  if (!paths.isGitRepo) {
+    throw new Error('--from-diff requires a git repository.');
+  }
+  const cwd = paths.worktreeRoot;
+  const head = getHeadSha(cwd);
+  let baseRef = 'HEAD';
+  let baseSha: string | null = head === 'UNBORN' ? null : head;
+
+  const trimmedExplicit = explicitBaseRef?.trim();
+  if (trimmedExplicit) {
+    const verified = runGit(cwd, [
+      'rev-parse',
+      '--verify',
+      '--end-of-options',
+      `${trimmedExplicit}^{commit}`,
+    ]);
+    if (!verified.ok || !verified.stdout.trim()) {
+      throw new Error(
+        `Cannot resolve --from-diff base '${trimmedExplicit}': ${verified.stderr || verified.stdout}`,
+      );
+    }
+    baseRef = trimmedExplicit;
+    if (head === 'UNBORN' || trimmedExplicit === 'HEAD') {
+      baseSha = verified.stdout.trim();
+    } else {
+      const mb = runGit(cwd, ['merge-base', '--', trimmedExplicit, head]);
+      baseSha = mb.ok && mb.stdout.trim() ? mb.stdout.trim() : verified.stdout.trim();
+    }
+  } else if (head !== 'UNBORN') {
+    const branch = getCurrentBranch(cwd);
+    const isDefaultBranch =
+      !branch ||
+      ['main', 'master', 'develop', 'dev', 'unborn'].includes(branch) ||
+      branch.startsWith('detached-');
+    if (!isDefaultBranch) {
+      for (const candidate of DEFAULT_BASE_BRANCHES) {
+        if (candidate === branch) continue;
+        const verified = runGit(cwd, [
+          'rev-parse',
+          '--verify',
+          '--end-of-options',
+          `${candidate}^{commit}`,
+        ]);
+        if (!verified.ok) continue;
+        const mb = runGit(cwd, ['merge-base', '--', candidate, head]);
+        if (mb.ok && mb.stdout.trim() && mb.stdout.trim() !== head) {
+          baseRef = candidate;
+          baseSha = mb.stdout.trim();
+          break;
+        }
+      }
+    }
+  }
+
+  const files = getDiffFiles(cwd, baseRef).filter((f) => !isHarnessScaffoldPath(f));
+  if (files.length === 0) {
+    throw new Error(`--from-diff found no changed files relative to '${baseRef}'.`);
+  }
+
+  let allowGlobs: string[];
+  if (files.length <= 12) {
+    allowGlobs = [...files];
+  } else {
+    const byDir = new Map<string, string[]>();
+    for (const f of files) {
+      const dir = path.posix.dirname(f);
+      const list = byDir.get(dir) ?? [];
+      list.push(f);
+      byDir.set(dir, list);
+    }
+    const globs = new Set<string>();
+    for (const [dir, dirFiles] of byDir) {
+      if (dir !== '.' && dirFiles.length >= 2) {
+        globs.add(`${dir}/**`);
+      } else {
+        for (const f of dirFiles) globs.add(f);
+      }
+    }
+    allowGlobs = [...globs].sort();
+  }
+
+  const prioritized = [
+    ...files.filter((f) => !LOW_PRIORITY_CONTEXT_RE.test(f)),
+    ...files.filter((f) => LOW_PRIORITY_CONTEXT_RE.test(f)),
+  ];
+  const contextRefs = prioritized.slice(0, 6);
+
+  return {
+    baseRef,
+    baseSha,
+    files,
+    allowGlobs,
+    contextRefs,
+  };
+}
+
 export interface CreateTaskParams {
   delivery?: TaskRecord['delivery'];
   id?: string;
   title: string;
   rigor?: Rigor;
   domain?: string;
+  baseSha?: string | null;
   dependsOn?: string[];
   allow?: string[];
   deny?: string[];
@@ -169,7 +287,12 @@ export function createLocked(
   }
 
   const initialStatus: TaskStatus = rigor === 'L2' ? 'draft' : 'open';
-  const baseSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : null;
+  const baseSha =
+    params.baseSha !== undefined
+      ? params.baseSha
+      : paths.isGitRepo
+        ? getHeadSha(paths.worktreeRoot)
+        : null;
 
   appendEvent(db, paths.streamPath, config.syncMode, {
     type: 'task.created',
