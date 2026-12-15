@@ -703,19 +703,26 @@ export function rowToTask(row: Record<string, unknown>): TaskRecord {
     directPush: Boolean(row.direct_push),
     lastGateSha: row.last_gate_sha ? String(row.last_gate_sha) : null,
     lastGatePassed: Boolean(row.last_gate_passed),
+    ...(row.integrated == null ? {} : { integrated: Boolean(row.integrated) }),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
 }
 
+// Old archives may lack explicit integration evidence. Keep that distinct from false.
+const taskProjection = `SELECT tasks.*, CASE WHEN status='archived' THEN
+  (SELECT json_extract(payload_json, '$.integrated') FROM events
+   WHERE task_id=tasks.id AND type IN ('task.archived','task.transitioned','task.created')
+   ORDER BY rowid DESC LIMIT 1) END AS integrated FROM tasks`;
+
 export function getTaskById(db: DatabaseSync, id: string): TaskRecord | null {
-  const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as
+  const row = db.prepare(`${taskProjection} WHERE id = ?`).get(id) as
     Record<string, unknown> | undefined;
   return row ? rowToTask(row) : null;
 }
 
 export function listAllTasks(db: DatabaseSync): TaskRecord[] {
-  const rows = db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC').all() as Record<
+  const rows = db.prepare(`${taskProjection} ORDER BY updated_at DESC`).all() as Record<
     string,
     unknown
   >[];

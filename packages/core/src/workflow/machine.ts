@@ -7,6 +7,7 @@ import {
   type Role,
   type TaskRecord,
   type TaskStatus,
+  TaskStatusSchema,
   type TaskStep,
   type VerdictFinding,
   type VerdictRecord,
@@ -30,10 +31,9 @@ import {
   type RepoPaths,
 } from '../util/index.js';
 import { checkReviewVersion } from './approval.js';
-import { isAwaitingMerge } from './merge-plan.js';
+import { isIntegrated, dependencySatisfied, getMergeTargetBranch } from './merge-plan.js';
 import { validateTaskDag } from './dag.js';
 
-const COMPLETED_STATUSES = new Set<TaskStatus>(['done', 'merged', 'archived']);
 const ACTIVE_STATUSES = new Set<TaskStatus>(['claimed', 'in_progress', 'rework', 'gated']);
 const DRAFT_EDITABLE_STATUSES = new Set<TaskStatus>(['draft', 'open', 'ready']);
 
@@ -49,9 +49,7 @@ export function filterReadyTasks(all: TaskRecord[], targetBranch?: string): Task
     if (t.status !== 'open' && t.status !== 'ready') return false;
     return t.dependsOn.every((depId) => {
       const dep = byId.get(depId);
-      return dep
-        ? COMPLETED_STATUSES.has(dep.status) && !isAwaitingMerge(dep, targetBranch)
-        : false;
+      return dependencySatisfied(dep, targetBranch);
     });
   });
 }
@@ -105,9 +103,10 @@ export function claimTask(
   // Check unsatisfied dependencies
   const all = listAllTasks(db);
   const byId = new Map(all.map((t) => [t.id, t]));
+  const targetBranch = getMergeTargetBranch(paths);
   const blocking = task.dependsOn.filter((depId) => {
     const dep = byId.get(depId);
-    return !dep || !COMPLETED_STATUSES.has(dep.status);
+    return !dependencySatisfied(dep, targetBranch);
   });
   if (blocking.length > 0 && !params.force) {
     throw new Error(
@@ -439,15 +438,21 @@ export function transitionTask(
   const task = getTaskById(db, taskId);
   if (!task) throw new Error(`Task not found: ${taskId}`);
 
+  TaskStatusSchema.parse(targetStatus);
+  if (targetStatus === 'archived') {
+    archiveTask(db, paths, config, taskId, actor, role === 'admin');
+    return getTaskById(db, taskId)!;
+  }
+  if (task.rigor === 'L2' && ['done', 'merge_ready'].includes(targetStatus)) {
+    throw new Error(`L2 task ${taskId} must pass review and verify before merge.`);
+  }
+  if (targetStatus === 'merged' && !isIntegrated(paths, task)) {
+    throw new Error(`Cannot mark ${taskId} merged before its branch is integrated.`);
+  }
   if (targetStatus === 'ready' && task.rigor === 'L2' && role !== 'architect' && role !== 'admin') {
     throw new Error(`Only architect or admin can mark L2 task ${taskId} as 'ready'.`);
   }
-  if (
-    targetStatus === 'merged' &&
-    task.rigor === 'L2' &&
-    task.status !== 'merge_ready' &&
-    role !== 'admin'
-  ) {
+  if (targetStatus === 'merged' && task.rigor === 'L2' && task.status !== 'merge_ready') {
     throw new Error(
       `L2 task ${taskId} must reach 'merge_ready' (review + verify approved) before 'merged'. Current: ${task.status}`,
     );
@@ -883,6 +888,9 @@ export function archiveTask(
     );
   }
 
+  const integrated = isIntegrated(paths, task);
+  if (!force && !integrated)
+    throw new Error(`Cannot archive ${taskId} before merge. Run 'lt merge-queue'.`);
   const specMerge = mergeAndArchiveChangeSpec(paths, task.id, task.domain);
   appendEvent(db, paths.streamPath, config.syncMode, {
     type: 'task.archived',
@@ -890,6 +898,7 @@ export function archiveTask(
     actor,
     role: 'merger',
     payload: {
+      integrated,
       mergedSpecPath: specMerge.mergedSpecPath,
       added: specMerge.addedCount,
       modified: specMerge.modifiedCount,

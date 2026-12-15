@@ -13,6 +13,7 @@ import {
 import { listAllTasks } from '../store/index.js';
 import type { RepoPaths } from '../util/index.js';
 import { computeExecutionWaves, validateTaskDag, type ExecutionWavePlan } from './dag.js';
+import { getMergeTargetBranch } from './merge-plan.js';
 import { checkNewId, createLocked, withCreationLock } from './creation.js';
 
 export const PlanTaskItemSchema = z.object({
@@ -113,6 +114,8 @@ export function previewTaskPlan(
       title: t.title,
       rigor: t.rigor,
       status: t.status,
+      branch: t.branch,
+      integrated: t.integrated,
       dependsOn: t.dependsOn,
       allowGlobs: t.allowGlobs,
     })),
@@ -152,7 +155,10 @@ export function previewTaskPlan(
     }
   }
 
-  const wavePlan = computeExecutionWaves(combined, { includeDraft: true });
+  const wavePlan = computeExecutionWaves(combined, {
+    includeDraft: true,
+    targetBranch: paths ? getMergeTargetBranch(paths) : undefined,
+  });
   return {
     valid: errors.length === 0 && wavePlan.valid,
     name: plan.name,

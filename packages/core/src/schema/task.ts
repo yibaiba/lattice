@@ -190,6 +190,7 @@ export interface TaskRecord {
   directPush: boolean;
   lastGateSha: string | null;
   lastGatePassed: boolean;
+  integrated?: boolean;
   createdAt: string;
   updatedAt: string;
 }

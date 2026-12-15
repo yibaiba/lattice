@@ -1,8 +1,7 @@
 import type { TaskRecord, TaskStatus } from '../schema/index.js';
 import { globsMightOverlap } from '../util/index.js';
-import { isAwaitingMerge } from './merge-plan.js';
+import { dependencySatisfied, isAwaitingMerge } from './merge-plan.js';
 
-const COMPLETED_STATUSES = new Set<TaskStatus>(['done', 'merged', 'archived']);
 const EXCLUDED_FROM_QUEUE_STATUSES = new Set<TaskStatus>([
   'done',
   'merged',
@@ -16,6 +15,7 @@ export interface DagNodeLike {
   rigor?: string;
   status?: TaskStatus;
   branch?: string | null;
+  integrated?: boolean;
   dependsOn: string[];
   allowGlobs: string[];
 }
@@ -173,9 +173,7 @@ export function computeExecutionWaves(
     allTasks.filter((t) => isAwaitingMerge(t, opts.targetBranch)).map((t) => t.id),
   );
   const completed = new Set<string>(
-    normalized
-      .filter((t) => COMPLETED_STATUSES.has(t.status) && !awaitingMerge.has(t.id))
-      .map((t) => t.id),
+    allTasks.filter((t) => dependencySatisfied(t, opts.targetBranch)).map((t) => t.id),
   );
   const cancelledIds = new Set<string>(
     normalized.filter((t) => t.status === 'cancelled').map((t) => t.id),

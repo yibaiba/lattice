@@ -3,7 +3,14 @@ import type { DatabaseSync } from 'node:sqlite';
 import { approvalIssue, branchHead } from './approval.js';
 import { runDeterministicGate } from '../gates/runner.js';
 import type { LatticeConfig, TaskRecord } from '../schema/index.js';
-import { checkMain, dirtyCode, isFinished, selectMergeTasks } from './merge-plan.js';
+import { getTaskById } from '../store/index.js';
+import {
+  dependencySatisfied,
+  checkMain,
+  dirtyCode,
+  isFinished,
+  selectMergeTasks,
+} from './merge-plan.js';
 import {
   getCurrentBranch,
   getHeadSha,
@@ -129,6 +136,12 @@ function prepareWork(queue: MergeQueue, task: TaskRecord): MergeWork | Outcome {
       detail: `Skipped because upstream dependency '${failedDep}' failed in merge queue.`,
     };
   }
+  const pending = task.dependsOn.find(
+    (id) =>
+      !dependencySatisfied(getTaskById(queue.db, id) ?? undefined, queue.targetBranch) &&
+      !queue.items.some((item) => item.taskId === id && item.status === 'dry_run'),
+  );
+  if (pending) return { status: 'error', detail: `Dependency '${pending}' must be merged first.` };
   if (!isFinished(task)) {
     return {
       status: 'error',

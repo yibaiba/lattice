@@ -815,7 +815,7 @@ export function computeNextAction(
       reason: `Tasks ready to rebase, re-gate, and merge into '${currentBranch}': ${mergeable.map((m) => m.id).join(', ')}.`,
       command: 'lt merge-queue',
       taskId: mergeable[0]!.id,
-      secondaryCommands: ['lt merge-queue --dry-run', `lt archive ${mergeable[0]!.id}`],
+      secondaryCommands: ['lt merge-queue --dry-run'],
     };
   }
 

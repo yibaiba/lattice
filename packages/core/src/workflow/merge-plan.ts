@@ -6,6 +6,7 @@ import {
   findUnignoredBuildArtifactPaths,
   getCurrentBranch,
   isWorkingTreeClean,
+  runGit,
   type RepoPaths,
 } from '../util/index.js';
 
@@ -19,6 +20,29 @@ export function isAwaitingMerge(
 ): boolean {
   if (!targetBranch || !task.branch || task.branch === targetBranch) return false;
   return task.status === 'done' || task.status === 'merge_ready';
+}
+
+type Dependency = { status?: TaskStatus; branch?: string | null; integrated?: boolean };
+export function dependencySatisfied(task: Dependency | undefined, targetBranch?: string): boolean {
+  if (!task) return false;
+  if (task.status === 'archived')
+    return task.integrated ?? (!targetBranch || !task.branch || task.branch === targetBranch);
+  if (task.status === 'merged') return true;
+  return task.status === 'done' && !isAwaitingMerge(task, targetBranch);
+}
+
+export function isIntegrated(paths: RepoPaths, task: TaskRecord): boolean {
+  if (task.status === 'archived' && task.integrated !== undefined) return task.integrated;
+  if (task.status === 'merged') return true;
+  if (!['done', 'merge_ready', 'archived'].includes(task.status)) return false;
+  const target = getMergeTargetBranch(paths);
+  if (!target || !task.branch || task.branch === target) return true;
+  const root = paths.mainRepoRoot;
+  const ref = `refs/heads/${task.branch}`;
+  const branch = runGit(root, ['rev-parse', '--verify', '--end-of-options', ref]);
+  const sha = branch.ok ? branch.stdout : task.headSha;
+  if (!sha || (!branch.ok && sha === task.baseSha)) return false;
+  return runGit(root, ['merge-base', '--is-ancestor', sha, 'HEAD']).ok;
 }
 
 export function isFinished(task: TaskRecord): boolean {

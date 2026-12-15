@@ -246,6 +246,7 @@ console.log('Done ' + taskId);
       claimTask(db, paths, config, {
         taskId: 'C3',
         actor: 'lead',
+        force: true, // Deliberately queue a downstream branch to exercise conflict propagation.
         branch: wt3.branch,
         worktreePath: wt3.path,
       });
