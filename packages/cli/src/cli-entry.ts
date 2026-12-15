@@ -282,33 +282,67 @@ export async function runMainCli(argv: string[]): Promise<void> {
         const preview = scanRepoForRulePack(cwd);
         const cmds = preview.profile.suggestedCommands.map((c) => c.cmd);
         const ruleCount = preview.pack.rules.length;
-        if (cmds.length > 0 || ruleCount > 0 || !gitHooks) {
-          process.stdout.write(
-            `Detected ${preview.profile.ecosystem}${preview.profile.packageManager ? ` (${preview.profile.packageManager})` : ''}${preview.stackTags.length > 0 ? ` [${preview.stackTags.join(', ')}]` : ''}:\n` +
-              `  Gate commands : ${cmds.length > 0 ? cmds.join(', ') : '(none detected)'}\n` +
-              `  Project rules : ${ruleCount} scanned rule(s)${
-                ruleCount > 0
-                  ? ` (${preview.pack.rules
-                      .map((r) => r.id)
-                      .slice(0, 4)
-                      .join(', ')}${ruleCount > 4 ? ', ...' : ''})`
-                  : ''
-              }\n` +
-              `  Git pre-commit: ${gitHooks ? 'enabled' : 'recommended (`lt gate --staged`)'}\n`,
-          );
+        const headlessOnPath = detectInstalledHeadlessClients();
+        const needsRoutePrompt =
+          headlessOnPath.length > 1 && !loadRoutingFile(getGlobalRoutingPath());
+        if (cmds.length > 0 || ruleCount > 0 || !gitHooks || needsRoutePrompt) {
           const rl = createInterface({ input: process.stdin, output: process.stdout });
           try {
-            const ans = (
-              await rl.question(
-                'Apply detected gate commands, project rules, and git pre-commit hook? [Y/n] ',
+            if (cmds.length > 0 || ruleCount > 0 || !gitHooks) {
+              process.stdout.write(
+                `Detected ${preview.profile.ecosystem}${preview.profile.packageManager ? ` (${preview.profile.packageManager})` : ''}${preview.stackTags.length > 0 ? ` [${preview.stackTags.join(', ')}]` : ''}:\n` +
+                  `  Gate commands : ${cmds.length > 0 ? cmds.join(', ') : '(none detected)'}\n` +
+                  `  Project rules : ${ruleCount} scanned rule(s)${
+                    ruleCount > 0
+                      ? ` (${preview.pack.rules
+                          .map((r) => r.id)
+                          .slice(0, 4)
+                          .join(', ')}${ruleCount > 4 ? ', ...' : ''})`
+                      : ''
+                  }\n` +
+                  `  Git pre-commit: ${gitHooks ? 'enabled' : 'recommended (`lt gate --staged`)'}\n`,
+              );
+              const ans = (
+                await rl.question(
+                  'Apply detected gate commands, project rules, and git pre-commit hook? [Y/n] ',
+                )
               )
-            )
-              .trim()
-              .toLowerCase();
-            if (ans === '' || ans === 'y' || ans === 'yes') {
-              auto = true;
-              autoRules = true;
-              gitHooks = true;
+                .trim()
+                .toLowerCase();
+              if (ans === '' || ans === 'y' || ans === 'yes') {
+                auto = true;
+                autoRules = true;
+                gitHooks = true;
+              }
+            }
+            if (needsRoutePrompt) {
+              process.stdout.write(
+                `\nDetected multiple headless CLIs on PATH: ${headlessOnPath.join(', ')}\n`,
+              );
+              const workerAns = (
+                await rl.question(
+                  `Default worker CLI for parallel \`lt wave\` (${headlessOnPath.join('/')}, or Enter to skip): `,
+                )
+              ).trim();
+              if (workerAns) {
+                const otherClis = headlessOnPath.filter((c) => c !== workerAns);
+                const revPromptHint =
+                  otherClis.length > 0 ? `none, or ${otherClis.join('/')}` : 'none';
+                const revAns = (
+                  await rl.question(`L2 cross-model reviewer [${revPromptHint}] (default: none): `)
+                ).trim();
+                const reviewer = !revAns || revAns.toLowerCase() === 'none' ? 'none' : revAns;
+                const globalPath = getGlobalRoutingPath();
+                saveRoutingFile(globalPath, {
+                  defaultWorker: workerAns,
+                  l1Worker: workerAns,
+                  l2Worker: workerAns,
+                  reviewer,
+                });
+                process.stdout.write(
+                  `Saved global route to ${globalPath} (worker=${workerAns}, reviewer=${reviewer})\n\n`,
+                );
+              }
             }
           } finally {
             rl.close();
@@ -340,6 +374,15 @@ export async function runMainCli(argv: string[]): Promise<void> {
       if (res.scannedPack && res.scannedPack.recommendedSkills.length > 0) {
         const rec = res.scannedPack.recommendedSkills[0]!;
         packHint += `\nTip: find external ${rec.stack} skills via \`${rec.searchCmd}\` or install any SKILL.md via \`lt skill add <path-or-url>\``;
+      }
+      const headlessForTip = detectInstalledHeadlessClients();
+      const repoPathsForTip = resolveRepoPaths(cwd);
+      const hasSavedRoute = Boolean(
+        loadRoutingFile(getGlobalRoutingPath()) ||
+        loadRoutingFile(getLocalRoutingPath(repoPathsForTip)),
+      );
+      if (!hasSavedRoute && headlessForTip.length > 1) {
+        packHint += `\nTip: multiple headless CLIs detected on PATH (${headlessForTip.join(', ')}); run \`lt route\` once before using parallel \`lt wave\`.`;
       }
       printOut(
         res,
