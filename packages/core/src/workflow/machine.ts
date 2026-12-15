@@ -29,6 +29,7 @@ import {
   shortId,
   type RepoPaths,
 } from '../util/index.js';
+import { checkReviewVersion } from './approval.js';
 import { isAwaitingMerge } from './merge-plan.js';
 import { validateTaskDag } from './dag.js';
 
@@ -797,7 +798,10 @@ export function recordVerdict(
     );
   }
 
-  const headSha = task.headSha ?? (paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT');
+  const headSha =
+    task.rigor === 'L2' && params.decision === 'approve'
+      ? checkReviewVersion(db, paths, task)
+      : (task.headSha ?? (paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT'));
   const nextRejectCount = params.decision === 'reject' ? task.rejectCount + 1 : task.rejectCount;
   const escalated = params.decision === 'reject' && nextRejectCount >= config.maxRejectRounds;
 

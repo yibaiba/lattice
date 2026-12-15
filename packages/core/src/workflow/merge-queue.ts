@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
+import { approvalIssue, branchHead } from './approval.js';
 import { runDeterministicGate } from '../gates/runner.js';
 import type { LatticeConfig, TaskRecord } from '../schema/index.js';
 import { checkMain, dirtyCode, isFinished, selectMergeTasks } from './merge-plan.js';
@@ -239,11 +240,32 @@ function checkIntegrationState(queue: MergeQueue, work: MergeWork): Outcome | nu
 function finishMerge(queue: MergeQueue, work: MergeWork, conflictResolved?: boolean): Outcome {
   const { task, worktree, branch } = work;
   const root = queue.paths.mainRepoRoot;
+  const candidate = branchHead(root, branch);
+  const stale = approvalIssue(queue.db, task, {
+    root,
+    target: work.base,
+    candidate,
+    resolved: conflictResolved,
+  });
+  if (stale) {
+    transitionTask(queue.db, queue.paths, queue.config, task.id, 'rework', queue.actor, 'merger');
+    return {
+      status: 'error',
+      conflictResolved,
+      detail: `${stale} Re-run gate, submit and review ${task.id}.`,
+    };
+  }
   const failure = integrationGate(queue, work) ?? checkIntegrationState(queue, work);
   if (failure) return { ...failure, conflictResolved };
+  if (branchHead(root, branch) !== candidate) {
+    return {
+      status: 'error',
+      detail: `Branch '${branch}' changed during verification. Retry the merge queue.`,
+    };
+  }
   const args = queue.opts.noFastForward
-    ? ['merge', '--no-ff', '-m', `merge(${task.id}): ${task.title}`, branch]
-    : ['merge', worktree ? '--ff-only' : '--no-edit', branch];
+    ? ['merge', '--no-ff', '-m', `merge(${task.id}): ${task.title}`, candidate]
+    : ['merge', worktree ? '--ff-only' : '--no-edit', candidate];
   const merge = runGit(root, args);
   if (!merge.ok) {
     const abort = runGit(root, ['merge', '--abort']);
