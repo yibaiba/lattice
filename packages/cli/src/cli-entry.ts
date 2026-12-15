@@ -2966,7 +2966,10 @@ export async function runMainCli(argv: string[]): Promise<void> {
 
   arenaCmd
     .command('run <taskId>')
-    .requiredOption('--models <list>', 'Comma-separated targets, e.g. claude,codex')
+    .requiredOption(
+      '--models <models...>',
+      'Candidate targets (comma- or space-separated, e.g. claude,codex or claude codex)',
+    )
     .option('--concurrency <n>', 'Max concurrent candidate worktrees (defaults to all models)')
     .option('--mutate', 'Include diff mutation kill score in ranking', false)
     .option('--test-cmd <cmd>', 'Test command for mutation scoring')
@@ -2975,8 +2978,11 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .action(async (taskId: string, opts) => {
       const { paths, config, db } = openCtx(globalCwd());
       try {
-        const models = String(opts.models)
-          .split(',')
+        const rawModels = Array.isArray(opts.models)
+          ? (opts.models as string[])
+          : [String(opts.models)];
+        const models = rawModels
+          .flatMap((entry) => entry.split(','))
           .map((s) => s.trim())
           .filter(Boolean) as RelayTarget[];
         const res = await runModelArenaAsync(db, paths, config, {

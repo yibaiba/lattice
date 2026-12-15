@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { LatticeConfig, Role } from '../schema/index.js';
-import { getTaskById, listAllTasks } from '../store/index.js';
+import { appendEvent, getTaskById, listAllTasks } from '../store/index.js';
 import {
+  findUnignoredBuildArtifactPaths,
+  getCurrentBranch,
   isWorkingTreeClean,
   matchGlobList,
   nowIso,
@@ -40,7 +42,16 @@ export function createManagedWorktree(
   const role = opts.role ?? 'implementer';
   const task = getTaskById(db, opts.taskId);
   const safeTask = opts.taskId.replace(/[^a-zA-Z0-9._-]/g, '-');
-  const branch = opts.branch ?? task?.branch ?? `feat/${safeTask}`;
+  const mainCurrentBranch = getCurrentBranch(paths.mainRepoRoot);
+  const reusableTaskBranch =
+    task?.branch &&
+    task.branch !== 'HEAD' &&
+    task.branch !== 'unborn' &&
+    (role !== 'implementer' ||
+      (task.branch !== mainCurrentBranch && task.branch !== 'main' && task.branch !== 'master'))
+      ? task.branch
+      : null;
+  const branch = opts.branch ?? reusableTaskBranch ?? `feat/${safeTask}`;
   const baseRef = opts.baseRef ?? 'HEAD';
 
   const wtBaseDir = path.isAbsolute(config.worktreeDir)
@@ -103,11 +114,16 @@ export function createManagedWorktree(
   ).run(realWtPath, opts.taskId, role, branch, opts.actor, createdAt);
 
   if (task && role === 'implementer') {
-    db.prepare('UPDATE tasks SET worktree_path = ?, branch = ? WHERE id = ?').run(
-      realWtPath,
-      branch,
-      task.id,
-    );
+    appendEvent(db, paths.streamPath, config.syncMode, {
+      type: 'task.worktree_bound',
+      taskId: task.id,
+      actor: opts.actor,
+      role,
+      payload: {
+        worktreePath: realWtPath,
+        branch,
+      },
+    });
   }
 
   return {
@@ -201,4 +217,55 @@ export function findFileReservationCollision(
     }
   }
   return null;
+}
+
+/**
+ * Safely auto-commits pending worker edits inside a dedicated isolated worktree (never on mainRepoRoot)
+ * before deterministic gate evaluation. Skips commit if unignored build artifacts exist so hygiene checks catch them.
+ */
+export function autoCommitIsolatedWorktree(
+  wtPath: string,
+  mainRepoRoot: string,
+  message: string,
+): { committed: boolean; skippedReason?: string } {
+  if (path.resolve(wtPath) === path.resolve(mainRepoRoot)) {
+    return { committed: false, skippedReason: 'main_repo_root' };
+  }
+  const clean = isWorkingTreeClean(wtPath);
+  if (clean.clean) {
+    return { committed: false, skippedReason: 'already_clean' };
+  }
+  const unignoredArtifacts = findUnignoredBuildArtifactPaths(clean.dirtyFiles);
+  if (unignoredArtifacts.length > 0) {
+    return {
+      committed: false,
+      skippedReason: `unignored_artifacts:${unignoredArtifacts.join(',')}`,
+    };
+  }
+  const addRes = runGit(wtPath, ['add', '-A']);
+  if (!addRes.ok) {
+    return { committed: false, skippedReason: addRes.stderr || 'git_add_failed' };
+  }
+  // Ensure there is actually something staged after git add -A
+  const diffCached = runGit(wtPath, ['diff', '--cached', '--quiet']);
+  if (diffCached.ok) {
+    return { committed: false, skippedReason: 'nothing_staged' };
+  }
+  const commitRes = runGit(wtPath, ['commit', '-m', message]);
+  if (commitRes.ok) {
+    return { committed: true };
+  }
+  // Fallback identity in minimal CI/container environments without global git user.name/email
+  const fallbackRes = runGit(wtPath, [
+    '-c',
+    'user.name=Lattice Worker',
+    '-c',
+    'user.email=worker@lattice.local',
+    'commit',
+    '-m',
+    message,
+  ]);
+  return fallbackRes.ok
+    ? { committed: true }
+    : { committed: false, skippedReason: fallbackRes.stderr || 'git_commit_failed' };
 }

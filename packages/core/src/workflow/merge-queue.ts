@@ -557,7 +557,11 @@ export async function runMergeQueueAsync(
               relRes.exitCode === 0 &&
               !hasRemainingConflictMarkers(task.worktreePath, conflictFiles)
             ) {
-              const addRes = runGit(task.worktreePath, ['add', '--', ...conflictFiles]);
+              // Stage both resolved conflict files and any companion tracked edits (e.g. updated tests)
+              const addTracked = runGit(task.worktreePath, ['add', '-u']);
+              const addRes = addTracked.ok
+                ? runGit(task.worktreePath, ['add', '--', ...conflictFiles])
+                : addTracked;
               const contRes = addRes.ok
                 ? runGit(task.worktreePath, ['rebase', '--continue'], { GIT_EDITOR: 'true' })
                 : addRes;

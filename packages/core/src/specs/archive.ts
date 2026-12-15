@@ -18,6 +18,20 @@ export interface ParsedDelta {
   removed: string[];
 }
 
+/**
+ * Extracts a normalized lowercase title from either a requirement heading (`### REQ-AUTH-1: Password Login`
+ * or `### Requirement: Password Login`) or a raw requirement title (`Password Login`) so OpenSpec deltas
+ * using title headings match REQ-ID living spec entries deterministically.
+ */
+export function normalizeRequirementTitle(headingOrId: string): string {
+  return headingOrId
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^Requirement:\s*/i, '')
+    .replace(/^REQ-[A-Za-z0-9_-]+(?::\s*|\s+)/i, '')
+    .trim()
+    .toLowerCase();
+}
+
 export function parseReqBlocks(sectionText: string): DeltaBlock[] {
   const blocks: DeltaBlock[] = [];
   const lines = sectionText.split(/\r?\n/);
@@ -49,6 +63,17 @@ export function parseReqBlocks(sectionText: string): DeltaBlock[] {
       current = {
         reqId: rawId,
         heading: title ? `### ${rawId}: ${title}` : `### ${rawId}`,
+        lines: [],
+      };
+      continue;
+    }
+    const namedReqMatch = line.match(/^#{3,4}\s+Requirement:\s*(.+?)\s*$/i);
+    if (namedReqMatch) {
+      flush();
+      const title = (namedReqMatch[1] ?? '').trim();
+      current = {
+        reqId: title,
+        heading: `### Requirement: ${title}`,
         lines: [],
       };
       continue;
@@ -217,14 +242,32 @@ export function mergeAndArchiveChangeSpec(
     const existingReqText = reqSectionMatch?.[2] ?? '';
 
     const reqMap = new Map<string, DeltaBlock>();
+    const titleToKey = new Map<string, string>();
     for (const block of parseReqBlocks(existingReqText)) {
       reqMap.set(block.reqId, block);
+      const normTitle = normalizeRequirementTitle(block.heading);
+      if (normTitle) titleToKey.set(normTitle, block.reqId);
     }
     for (const id of delta.removed) {
-      reqMap.delete(id);
+      const targetKey = reqMap.has(id) ? id : titleToKey.get(normalizeRequirementTitle(id));
+      if (targetKey) {
+        reqMap.delete(targetKey);
+      }
     }
     for (const mod of delta.modified) {
-      reqMap.set(mod.reqId, mod);
+      const targetKey = reqMap.has(mod.reqId)
+        ? mod.reqId
+        : titleToKey.get(normalizeRequirementTitle(mod.reqId));
+      if (targetKey) {
+        const existing = reqMap.get(targetKey);
+        reqMap.set(targetKey, {
+          reqId: targetKey,
+          heading: existing && /^REQ-/i.test(targetKey) ? existing.heading : mod.heading,
+          content: mod.content,
+        });
+      } else {
+        reqMap.set(mod.reqId, mod);
+      }
     }
     for (const add of delta.added) {
       reqMap.set(add.reqId, add);

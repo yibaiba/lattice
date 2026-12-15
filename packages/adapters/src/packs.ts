@@ -159,6 +159,17 @@ export const BUILTIN_RULE_PACKS: Record<string, RulePack> = {
         failClosed: true,
       },
       {
+        id: 'pack-py-no-subprocess-shell',
+        when: 'pre_edit',
+        paths: ['**/*.py'],
+        forbidRegex:
+          '\\bsubprocess\\.(?:run|Popen|call|check_call|check_output)\\s*\\([^)]*shell\\s*=\\s*True',
+        action: 'block',
+        message:
+          'Avoid subprocess with shell=True (command injection risk); pass an explicit argument list.',
+        failClosed: true,
+      },
+      {
         id: 'pack-py-no-breakpoint',
         when: 'pre_edit',
         paths: ['**/*.py'],

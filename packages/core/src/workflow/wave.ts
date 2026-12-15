@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { redactSecrets } from '../gates/boundary.js';
+import { isHarnessScaffoldPath, redactSecrets } from '../gates/boundary.js';
 import { runDeterministicGate } from '../gates/runner.js';
 import { classifyModelToProfile } from '../hooks/profile.js';
 import type {
@@ -16,11 +16,12 @@ import { getTaskById, listAllTasks } from '../store/index.js';
 import {
   getCurrentBranch,
   getHeadSha,
+  isWorkingTreeClean,
   nowIso,
   resolveRepoPaths,
   type RepoPaths,
 } from '../util/index.js';
-import { createManagedWorktree } from '../workspace/worktree.js';
+import { autoCommitIsolatedWorktree, createManagedWorktree } from '../workspace/worktree.js';
 import { computeExecutionWaves, type ExecutionWavePlan } from './dag.js';
 import {
   claimTask,
@@ -222,6 +223,17 @@ export async function runExecutionWave(
   const maxRepairRounds = Math.max(0, opts.maxRepairRounds ?? 2);
   const actor = opts.actor ?? `wave-${opts.target}`;
   const autoCompleteSteps = opts.autoCompleteSteps ?? true;
+
+  // Fail fast BEFORE spawning expensive parallel LLM workers if autoMerge would later abort on a dirty main tree
+  if (autoMerge && !opts.dryRun && paths.isGitRepo) {
+    const mainClean = isWorkingTreeClean(paths.mainRepoRoot);
+    const nonLatticeDirty = mainClean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
+    if (nonLatticeDirty.length > 0) {
+      throw new Error(
+        `Main working tree has uncommitted code changes (${nonLatticeDirty.slice(0, 5).join(', ')}). Commit or stash before running 'lt wave --auto-merge' (or pass --no-merge).`,
+      );
+    }
+  }
 
   const resolveTaskDispatch = (
     rigor: string,
@@ -430,6 +442,9 @@ export async function runExecutionWave(
             timeoutSec: opts.timeoutSec ?? 180,
             commandOverride: opts.commandOverride,
             cwdOverride: item.wtPath,
+            extraEnv: {
+              LATTICE_TARGET: item.target,
+            },
             onOutputChunk: (chunk) => {
               appendWorkerLog(logFile, chunk);
               emitWorker(item.task.id, 'output', 0, chunk.slice(0, 200));
@@ -522,6 +537,17 @@ export async function runExecutionWave(
       let finalOutcome: WaveTaskRunOutcome | null = null;
 
       while (true) {
+        // 0. If the worker left clean uncommitted edits inside its dedicated isolated worktree,
+        // auto-commit them onto the task branch so deterministic gate checks the actual diff
+        // (skips automatically if unignored build artifacts exist or running on mainRepoRoot).
+        if (paths.isGitRepo) {
+          autoCommitIsolatedWorktree(
+            item.wtPath,
+            paths.mainRepoRoot,
+            `feat(${item.task.id}): wave ${waveNum} ${repairAttempts > 0 ? `repair ${repairAttempts}` : 'implementation'}`,
+          );
+        }
+
         // 1. Deterministic Gate inside the worker worktree
         if (item.task.rigor !== 'L0') {
           gateReport = runDeterministicGate(db, item.wtControlPaths, config, {
@@ -556,6 +582,9 @@ export async function runExecutionWave(
                 timeoutSec: opts.timeoutSec ?? 180,
                 commandOverride: opts.commandOverride,
                 cwdOverride: item.wtPath,
+                extraEnv: {
+                  LATTICE_TARGET: item.target,
+                },
                 repairFeedback: feedback,
                 onOutputChunk: (chunk) => {
                   appendWorkerLog(logFile, chunk);

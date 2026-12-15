@@ -138,6 +138,24 @@ export function applyEventToDb(db: DatabaseSync, evt: StreamEvent): void {
       break;
     }
 
+    case 'task.worktree_bound': {
+      const id = String(evt.taskId ?? p.id ?? '');
+      if (!id) return;
+      db.prepare(
+        `UPDATE tasks SET
+           worktree_path = COALESCE(?, worktree_path),
+           branch = COALESCE(?, branch),
+           updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        typeof p.worktreePath === 'string' ? p.worktreePath : null,
+        typeof p.branch === 'string' ? p.branch : null,
+        evt.ts,
+        id,
+      );
+      break;
+    }
+
     case 'task.released': {
       const id = String(evt.taskId ?? p.id ?? '');
       if (!id) return;

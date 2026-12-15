@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
@@ -243,14 +244,28 @@ export function claimTask(
     }
   }
 
-  const branch =
-    params.branch ?? (paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : undefined);
+  const currentBranch = paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : undefined;
+  const hasExistingDedicatedWorktree = Boolean(
+    !params.branch &&
+    !params.worktreePath &&
+    paths.worktreeRoot === paths.mainRepoRoot &&
+    task.worktreePath &&
+    path.resolve(task.worktreePath) !== path.resolve(paths.mainRepoRoot) &&
+    fs.existsSync(task.worktreePath) &&
+    task.branch &&
+    task.branch !== currentBranch &&
+    task.branch !== 'main' &&
+    task.branch !== 'master',
+  );
+  const branch = params.branch ?? (hasExistingDedicatedWorktree ? task.branch! : currentBranch);
+  const effectiveWorktreePath =
+    params.worktreePath ?? (hasExistingDedicatedWorktree ? task.worktreePath! : paths.worktreeRoot);
   const isFreshFirstClaim =
     (task.status === 'open' || task.status === 'ready') &&
     !task.lastImplementer &&
     !task.lastGateSha &&
     task.steps.every((s) => !s.done);
-  const currentHeadSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : undefined;
+  const currentHeadSha = paths.isGitRepo ? getHeadSha(effectiveWorktreePath) : undefined;
   const baseSha =
     params.baseSha ?? (isFreshFirstClaim ? currentHeadSha : task.baseSha) ?? currentHeadSha;
   const ttlSec = params.ttlSec ?? config.budget.defaultClaimTtlSec;
@@ -266,7 +281,7 @@ export function claimTask(
       modelFamily: params.modelFamily ?? 'other',
       claimExpiresAt,
       branch,
-      worktreePath: params.worktreePath ?? paths.worktreeRoot,
+      worktreePath: effectiveWorktreePath,
       baseSha,
       specHash: task.specHash,
     },

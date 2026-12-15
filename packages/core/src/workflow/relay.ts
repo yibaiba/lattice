@@ -28,7 +28,11 @@ import {
   type RepoPaths,
 } from '../util/index.js';
 import { listCheckpoints } from '../workspace/checkpoint.js';
-import { cleanManagedWorktree, createManagedWorktree } from '../workspace/worktree.js';
+import {
+  autoCommitIsolatedWorktree,
+  cleanManagedWorktree,
+  createManagedWorktree,
+} from '../workspace/worktree.js';
 import { recordVerdict } from './machine.js';
 
 export type RelayTarget = 'claude' | 'codex' | 'gemini' | 'pi' | 'opencode' | (string & {});
@@ -829,6 +833,13 @@ function scoreArenaCandidate(
   opts: { mutate?: boolean; testCommand?: string },
 ): ArenaCandidateScore {
   const wtPaths = resolveRepoPaths(wtPath);
+  if (wtPaths.isGitRepo) {
+    autoCommitIsolatedWorktree(
+      wtPath,
+      wtPaths.mainRepoRoot,
+      `feat(${task.id}): arena candidate ${safeName}`,
+    );
+  }
   const gateReport = runDeterministicGate(db, wtPaths, config, {
     taskId: task.id,
     baseRef,
@@ -933,6 +944,11 @@ export async function runModelArenaAsync(
         timeoutSec: opts.timeoutSec ?? 180,
         commandOverride: item.cand.commandOverride,
         cwdOverride: item.wtPath,
+        extraEnv: {
+          LATTICE_TARGET: item.cand.target,
+          LATTICE_ARENA_TARGET: item.cand.target,
+          LATTICE_ARENA_CANDIDATE: item.safeName,
+        },
       });
       relayMap.set(item.safeName, res);
     }

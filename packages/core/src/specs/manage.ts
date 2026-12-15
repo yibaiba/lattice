@@ -20,6 +20,7 @@ import {
   type RepoPaths,
 } from '../util/index.js';
 import {
+  normalizeRequirementTitle,
   parseDeltaFromBody,
   parseReqBlocks,
   type DeltaBlock,
@@ -692,11 +693,16 @@ export function validateChangeSpec(
       const parsedLiving = parseFrontmatter<Record<string, unknown>>(
         fs.readFileSync(livingPath, 'utf8'),
       );
-      const existingReqIds = new Set(
-        extractLivingRequirements(parsedLiving.body).map((r) => r.reqId),
+      const existingReqs = extractLivingRequirements(parsedLiving.body);
+      const existingReqIds = new Set(existingReqs.map((r) => r.reqId));
+      const existingReqTitles = new Set(
+        existingReqs.map((r) => normalizeRequirementTitle(r.heading)).filter(Boolean),
       );
+      const hasExistingReq = (idOrTitle: string) =>
+        existingReqIds.has(idOrTitle) ||
+        existingReqTitles.has(normalizeRequirementTitle(idOrTitle));
       for (const mod of delta.modified) {
-        if (!existingReqIds.has(mod.reqId)) {
+        if (!hasExistingReq(mod.reqId)) {
           issues.push({
             gate: 'spec',
             ruleId: 'spec-delta-unknown-req',
@@ -707,7 +713,7 @@ export function validateChangeSpec(
         }
       }
       for (const remId of delta.removed) {
-        if (!existingReqIds.has(remId)) {
+        if (!hasExistingReq(remId)) {
           issues.push({
             gate: 'spec',
             ruleId: 'spec-delta-unknown-req',
