@@ -12,7 +12,7 @@ import {
   runGit,
   type RepoPaths,
 } from '../util/index.js';
-import { cleanManagedWorktree } from '../workspace/worktree.js';
+import { cleanManagedWorktree, createManagedWorktree } from '../workspace/worktree.js';
 import { archiveTask, transitionTask } from './machine.js';
 import { abortConflict, rebaseTask, resolveConflict, type RebaseConflict } from './merge-rebase.js';
 import type { RelayTarget } from './relay.js';
@@ -146,7 +146,36 @@ function prepareWork(queue: MergeQueue, task: TaskRecord): MergeWork | Outcome {
   }
   const worktree =
     worktreePath && worktreePath !== root && fs.existsSync(worktreePath) ? worktreePath : null;
+  if (worktree) {
+    const actual = resolveRepoPaths(worktree);
+    if (
+      !actual.isLinkedWorktree ||
+      actual.mainRepoRoot !== root ||
+      actual.worktreeRoot !== worktree
+    )
+      return { status: 'error', detail: `Expected a linked worktree of ${root} at ${worktree}.` };
+  }
   return { task, branch, worktree, base: getHeadSha(root) };
+}
+
+function restoreTree(queue: MergeQueue, work: MergeWork): MergeWork {
+  const { db, paths, config, actor } = queue;
+  const old = work.task.worktreePath;
+  if (old && !fs.existsSync(old)) {
+    // A manually removed directory can still reserve the branch in Git.
+    const list = runGit(paths.mainRepoRoot, ['worktree', 'list', '--porcelain', '-z']);
+    if (!list.ok) throw new Error(list.stderr);
+    if (list.stdout.split('\0').includes(`worktree ${old}`)) {
+      const removed = runGit(paths.mainRepoRoot, ['worktree', 'remove', '--', old]);
+      if (!removed.ok) throw new Error(removed.stderr);
+    }
+  }
+  const wt = createManagedWorktree(db, paths, config, {
+    actor,
+    taskId: work.task.id,
+    branch: work.branch,
+  });
+  return { ...work, worktree: wt.path };
 }
 
 function startMerge(
@@ -156,12 +185,14 @@ function startMerge(
 ): Outcome | { work: MergeWork; conflict: RebaseConflict } {
   const work = prepareWork(queue, task);
   if ('status' in work) return work;
+  const needsGate = !queue.opts.skipGate && task.rigor !== 'L0';
   const { worktree, branch } = work;
   if (queue.opts.dryRun) {
     const steps = [
-      worktree && 'rebase',
-      worktree && resolver && `resolve conflicts with ${resolver}`,
-      worktree && !queue.opts.skipGate && task.rigor !== 'L0' && 're-run gate',
+      !worktree && needsGate && 'restore worktree',
+      (worktree || needsGate) && 'rebase',
+      (worktree || needsGate) && resolver && `resolve conflicts with ${resolver}`,
+      needsGate && 're-run gate',
       'merge',
     ].filter(Boolean);
     return {
@@ -169,6 +200,23 @@ function startMerge(
       detail: `Would ${steps.join(', ')} '${branch}' into '${queue.targetBranch}'.`,
     };
   }
+  try {
+    const prepared = !worktree && needsGate ? restoreTree(queue, work) : work;
+    return integrate(queue, prepared, resolver);
+  } catch (err) {
+    return {
+      status: 'error',
+      detail: `Cannot integrate '${branch}': ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+function integrate(
+  queue: MergeQueue,
+  work: MergeWork,
+  resolver?: RelayTarget,
+): ReturnType<typeof startMerge> {
+  const { worktree, branch } = work;
   if (!worktree) return finishMerge(queue, work);
   const dirty = dirtyCode(worktree);
   if (dirty.length) {
@@ -184,7 +232,8 @@ function startMerge(
 }
 
 function integrationGate(queue: MergeQueue, work: MergeWork): Outcome | null {
-  if (!work.worktree || queue.opts.skipGate || work.task.rigor === 'L0') return null;
+  if (queue.opts.skipGate || work.task.rigor === 'L0') return null;
+  if (!work.worktree) return { status: 'error', detail: 'Missing integration worktree.' };
   try {
     const paths = controlPlanePathsForWorktree(queue.paths, resolveRepoPaths(work.worktree));
     const gate = runDeterministicGate(queue.db, paths, queue.config, {
