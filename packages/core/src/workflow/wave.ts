@@ -12,7 +12,7 @@ import type {
   TaskRecord,
   VerdictFinding,
 } from '../schema/index.js';
-import { getTaskById, listAllTasks } from '../store/index.js';
+import { getTaskById } from '../store/index.js';
 import {
   getCurrentBranch,
   getHeadSha,
@@ -33,7 +33,12 @@ import {
   type StaleClaimInfo,
 } from './machine.js';
 import { controlPlanePathsForWorktree } from './worktree-paths.js';
-import { getMergeTargetBranch, runMergeQueue, type MergeQueueReport } from './merge-queue.js';
+import {
+  listWorkflowTasks,
+  getMergeTargetBranch,
+  runMergeQueue,
+  type MergeQueueReport,
+} from './merge-queue.js';
 import {
   resolveRelayDriver,
   runCrossModelRelayAsync,
@@ -198,8 +203,9 @@ function idleReason(plan: ExecutionWavePlan): string {
 export function planExecutionWaves(
   db: DatabaseSync,
   opts: WavePlanOptions = {},
+  paths?: RepoPaths,
 ): ExecutionWavePlan {
-  return computeExecutionWaves(listAllTasks(db), opts);
+  return computeExecutionWaves(listWorkflowTasks(db, paths), opts);
 }
 
 /**
@@ -275,11 +281,15 @@ export async function runExecutionWave(
   let stoppedReason = 'all_done';
 
   for (let waveNum = 1; waveNum <= maxWaves; waveNum++) {
-    const wavePlan = planExecutionWaves(db, {
-      targetBranch,
-      includeDraft: false,
-      maxConcurrency: concurrency,
-    });
+    const wavePlan = planExecutionWaves(
+      db,
+      {
+        targetBranch,
+        includeDraft: false,
+        maxConcurrency: concurrency,
+      },
+      paths,
+    );
 
     if (!wavePlan.valid) {
       stoppedReason = `dag_cycle: ${wavePlan.cycles.map((c) => c.join(' -> ')).join('; ')}`;
@@ -939,7 +949,7 @@ export async function runExecutionWave(
     }
   }
 
-  const finalPlan = planExecutionWaves(db, { includeDraft: true, targetBranch });
+  const finalPlan = planExecutionWaves(db, { includeDraft: true, targetBranch }, paths);
   if (wavesExecuted.some((w) => w.mergeReport?.failedCount)) {
     stoppedReason = 'merge_failed';
   } else if (

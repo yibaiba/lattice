@@ -36,6 +36,7 @@ export function isIntegrated(paths: RepoPaths, task: TaskRecord): boolean {
   if (task.status === 'merged') return true;
   if (!['done', 'merge_ready', 'archived'].includes(task.status)) return false;
   const target = getMergeTargetBranch(paths);
+  if (task.status === 'archived' && target && !task.headSha) return false;
   if (!target || !task.branch || task.branch === target) return true;
   const root = paths.mainRepoRoot;
   const ref = `refs/heads/${task.branch}`;
@@ -43,6 +44,17 @@ export function isIntegrated(paths: RepoPaths, task: TaskRecord): boolean {
   const sha = branch.ok ? branch.stdout : task.headSha;
   if (!sha || (!branch.ok && sha === task.baseSha)) return false;
   return runGit(root, ['merge-base', '--is-ancestor', sha, 'HEAD']).ok;
+}
+
+// Historic archive events have no integration flag. Resolve them against Git without rewriting the stream.
+export function listWorkflowTasks(db: DatabaseSync, paths?: RepoPaths): TaskRecord[] {
+  const tasks = listAllTasks(db);
+  if (!paths) return tasks;
+  return tasks.map((t) =>
+    t.status === 'archived' && t.integrated === undefined
+      ? { ...t, integrated: isIntegrated(paths, t) }
+      : t,
+  );
 }
 
 export function isFinished(task: TaskRecord): boolean {

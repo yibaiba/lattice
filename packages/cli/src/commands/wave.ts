@@ -154,15 +154,24 @@ export function registerWave(program: Command, { globalJson, globalCwd }: CliGlo
     .option('--exclude-draft', 'Exclude draft L2 tasks from wave planning', false)
     .action((rawOpts, cmd) => {
       const opts = mergeWaveRunOpts(rawOpts, cmd);
-      const { db, paths } = openCtx(globalCwd());
+      const { db, paths, config, identity } = openCtx(globalCwd());
       try {
-        const wp = planExecutionWaves(db, {
-          includeDraft: !opts.excludeDraft,
-          targetBranch: getMergeTargetBranch(paths),
-          maxConcurrency: opts.concurrency
-            ? Number.parseInt(String(opts.concurrency), 10)
-            : undefined,
-        });
+        const wp = planExecutionWaves(
+          db,
+          {
+            includeDraft: !opts.excludeDraft,
+            targetBranch: getMergeTargetBranch(paths),
+            maxConcurrency: opts.concurrency
+              ? Number.parseInt(String(opts.concurrency), 10)
+              : resolveEffectiveRoute(
+                  paths,
+                  config,
+                  detectInstalledClients({ repoRoot: paths.mainRepoRoot }),
+                  { localIdentityMode: identity.mode },
+                ).concurrency,
+          },
+          paths,
+        );
         printOut(wp, globalJson(), formatWavePlanHuman(wp));
         if (!wp.valid) process.exitCode = 1;
       } finally {

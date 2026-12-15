@@ -3,9 +3,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import { approvalIssue, branchHead } from './approval.js';
 import { runDeterministicGate } from '../gates/runner.js';
 import type { LatticeConfig, TaskRecord } from '../schema/index.js';
-import { getTaskById } from '../store/index.js';
+import { appendEvent, getTaskById } from '../store/index.js';
 import {
   dependencySatisfied,
+  isIntegrated,
   checkMain,
   dirtyCode,
   isFinished,
@@ -25,7 +26,7 @@ import { abortConflict, rebaseTask, resolveConflict, type RebaseConflict } from 
 import type { RelayTarget } from './relay.js';
 import { controlPlanePathsForWorktree } from './worktree-paths.js';
 
-export { getMergeTargetBranch, listMergeableTasks } from './merge-plan.js';
+export { listWorkflowTasks, getMergeTargetBranch, listMergeableTasks } from './merge-plan.js';
 
 const DIRTY_PATH_PREVIEW = 4;
 
@@ -126,6 +127,12 @@ function report(queue: MergeQueue): MergeQueueReport {
   };
 }
 
+function upstreamReady(queue: MergeQueue, id: string): boolean {
+  if (queue.items.some((item) => item.taskId === id && item.status === 'dry_run')) return true;
+  const dep = getTaskById(queue.db, id);
+  if (dep?.status === 'archived') return isIntegrated(queue.paths, dep);
+  return dependencySatisfied(dep ?? undefined, queue.targetBranch);
+}
 function prepareWork(queue: MergeQueue, task: TaskRecord): MergeWork | Outcome {
   const { branch, worktreePath } = task;
   const root = queue.paths.mainRepoRoot;
@@ -136,11 +143,7 @@ function prepareWork(queue: MergeQueue, task: TaskRecord): MergeWork | Outcome {
       detail: `Skipped because upstream dependency '${failedDep}' failed in merge queue.`,
     };
   }
-  const pending = task.dependsOn.find(
-    (id) =>
-      !dependencySatisfied(getTaskById(queue.db, id) ?? undefined, queue.targetBranch) &&
-      !queue.items.some((item) => item.taskId === id && item.status === 'dry_run'),
-  );
+  const pending = task.dependsOn.find((id) => !upstreamReady(queue, id));
   if (pending) return { status: 'error', detail: `Dependency '${pending}' must be merged first.` };
   if (!isFinished(task)) {
     return {
@@ -319,6 +322,13 @@ function finishMerge(queue: MergeQueue, work: MergeWork, conflictResolved?: bool
   }
   const failure = integrationGate(queue, work) ?? checkIntegrationState(queue, work);
   if (failure) return { ...failure, conflictResolved };
+  const latest = getTaskById(queue.db, task.id);
+  if (!latest || latest.status !== task.status || latest.branch !== branch) {
+    return {
+      status: 'error',
+      detail: `Task ${task.id} changed during verification. Check its status before merging.`,
+    };
+  }
   if (branchHead(root, branch) !== candidate) {
     return {
       status: 'error',
@@ -340,7 +350,7 @@ function finishMerge(queue: MergeQueue, work: MergeWork, conflictResolved?: bool
   }
   const mergedCommitSha = getHeadSha(root);
   try {
-    finalizeTask(queue, work);
+    finalizeTask(queue, work, mergedCommitSha);
   } catch (err) {
     return {
       status: 'error',
@@ -357,10 +367,17 @@ function finishMerge(queue: MergeQueue, work: MergeWork, conflictResolved?: bool
   };
 }
 
-function finalizeTask(queue: MergeQueue, work: MergeWork): void {
+function finalizeTask(queue: MergeQueue, work: MergeWork, mergedCommitSha: string): void {
   const { db, paths, config, actor } = queue;
   const { task, worktree, branch } = work;
-  transitionTask(db, paths, config, task.id, 'merged', actor, 'merger');
+  // The queue checked the candidate against the pre-merge base. Persist the actual target commit.
+  appendEvent(db, paths.streamPath, config.syncMode, {
+    type: 'task.transitioned',
+    taskId: task.id,
+    actor,
+    role: 'merger',
+    payload: { status: 'merged', headSha: mergedCommitSha },
+  });
   if (task.rigor !== 'L0' && task.specPath) archiveTask(db, paths, config, task.id, actor, true);
   if (queue.opts.cleanup === false) return;
   if (worktree) {

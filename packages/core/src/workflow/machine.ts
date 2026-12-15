@@ -30,8 +30,14 @@ import {
   shortId,
   type RepoPaths,
 } from '../util/index.js';
-import { checkReviewVersion } from './approval.js';
-import { isIntegrated, dependencySatisfied, getMergeTargetBranch } from './merge-plan.js';
+import { approvalIssue, branchHead, checkReviewVersion } from './approval.js';
+import {
+  isAwaitingMerge,
+  listWorkflowTasks,
+  isIntegrated,
+  dependencySatisfied,
+  getMergeTargetBranch,
+} from './merge-plan.js';
 import { validateTaskDag } from './dag.js';
 
 const ACTIVE_STATUSES = new Set<TaskStatus>(['claimed', 'in_progress', 'rework', 'gated']);
@@ -39,8 +45,12 @@ const DRAFT_EDITABLE_STATUSES = new Set<TaskStatus>(['draft', 'open', 'ready']);
 
 export { createTask, type CreateTaskParams } from './creation.js';
 
-export function getReadyTasks(db: DatabaseSync, targetBranch?: string): TaskRecord[] {
-  return filterReadyTasks(listAllTasks(db), targetBranch);
+export function getReadyTasks(
+  db: DatabaseSync,
+  targetBranch?: string,
+  paths?: RepoPaths,
+): TaskRecord[] {
+  return filterReadyTasks(listWorkflowTasks(db, paths), targetBranch);
 }
 
 export function filterReadyTasks(all: TaskRecord[], targetBranch?: string): TaskRecord[] {
@@ -101,7 +111,7 @@ export function claimTask(
   }
 
   // Check unsatisfied dependencies
-  const all = listAllTasks(db);
+  const all = listWorkflowTasks(db, paths);
   const byId = new Map(all.map((t) => [t.id, t]));
   const targetBranch = getMergeTargetBranch(paths);
   const blocking = task.dependsOn.filter((depId) => {
@@ -446,6 +456,13 @@ export function transitionTask(
   if (task.rigor === 'L2' && ['done', 'merge_ready'].includes(targetStatus)) {
     throw new Error(`L2 task ${taskId} must pass review and verify before merge.`);
   }
+  if (
+    targetStatus === 'done' &&
+    task.rigor === 'L1' &&
+    !isAwaitingMerge({ ...task, status: 'done' }, getMergeTargetBranch(paths))
+  ) {
+    return submitTask(db, paths, config, { taskId, actor });
+  }
   if (targetStatus === 'merged' && !isIntegrated(paths, task)) {
     throw new Error(`Cannot mark ${taskId} merged before its branch is integrated.`);
   }
@@ -458,6 +475,16 @@ export function transitionTask(
     );
   }
 
+  // Manual transitions have no verified rebase result from the queue.
+  if (targetStatus === 'merged' && task.rigor === 'L2') {
+    const candidate = checkReviewVersion(db, paths, task);
+    const issue = approvalIssue(db, task, {
+      root: paths.mainRepoRoot,
+      target: candidate,
+      candidate,
+    });
+    if (issue) throw new Error(issue);
+  }
   const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : undefined;
   appendEvent(db, paths.streamPath, config.syncMode, {
     type: 'task.transitioned',
@@ -888,7 +915,16 @@ export function archiveTask(
     );
   }
 
-  const integrated = isIntegrated(paths, task);
+  const issue =
+    task.status === 'merge_ready' && paths.isGitRepo && task.branch
+      ? approvalIssue(db, task, {
+          root: paths.mainRepoRoot,
+          target: getHeadSha(paths.mainRepoRoot),
+          candidate: branchHead(paths.mainRepoRoot, task.branch),
+        })
+      : null;
+  if (!force && issue) throw new Error(`${issue} Re-run gate, submit and review ${task.id}.`);
+  const integrated = !issue && isIntegrated(paths, task);
   if (!force && !integrated)
     throw new Error(`Cannot archive ${taskId} before merge. Run 'lt merge-queue'.`);
   const specMerge = mergeAndArchiveChangeSpec(paths, task.id, task.domain);

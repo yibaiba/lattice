@@ -8,7 +8,7 @@ import { approvalProblem, checkoutProblem, recovery, workflowChecks } from './wo
 import { checkGateInputs } from './gates/inputs.js';
 import { checkSpecTamper } from './gates/boundary.js';
 import { checkStaleSpecs } from './specs/index.js';
-import { ensureSynced, listAllTasks, openStateDb } from './store/index.js';
+import { ensureSynced, openStateDb } from './store/index.js';
 import {
   findUnignoredBuildArtifactPaths,
   getCurrentBranch,
@@ -27,7 +27,11 @@ import {
   reapStaleClaims,
   resolveActiveTask,
 } from './workflow/machine.js';
-import { getMergeTargetBranch, listMergeableTasks } from './workflow/merge-queue.js';
+import {
+  listWorkflowTasks,
+  getMergeTargetBranch,
+  listMergeableTasks,
+} from './workflow/merge-queue.js';
 import { listOrphanCheckpointRefs, pruneCheckpoints } from './workspace/checkpoint.js';
 import { listLeases } from './workspace/lock.js';
 import { cleanManagedWorktree, listManagedWorktrees } from './workspace/worktree.js';
@@ -105,7 +109,7 @@ export function getRepoStatus(db: DatabaseSync, paths: RepoPaths): RepoStatusSum
   const config = loadConfig(paths);
   if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
 
-  const tasks = listAllTasks(db);
+  const tasks = listWorkflowTasks(db, paths);
   const activeTasks = tasks.filter(
     (t) =>
       t.status === 'claimed' ||
@@ -514,7 +518,7 @@ export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[]
   });
 
   // Check escalated tasks
-  const tasks = listAllTasks(db);
+  const tasks = listWorkflowTasks(db, paths);
   checks.push(...workflowChecks(db, paths, tasks));
   const escalated = tasks.filter((t) => t.status === 'escalated');
   checks.push({
@@ -669,7 +673,7 @@ export function computeNextAction(
   }
 
   if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
-  const allTasks = listAllTasks(db);
+  const allTasks = listWorkflowTasks(db, paths);
 
   // 1. Escalated tasks require human/architect decision first
   const escalated = allTasks.find((t) => t.status === 'escalated');

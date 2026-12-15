@@ -81,6 +81,7 @@ export function approvalIssue(
     return 'Missing approval for the latest submission.';
   if (ctx.resolved) return 'Rebase conflict resolution requires fresh approval.';
   if (evidence.sha === ctx.candidate) return null;
+  if (ctx.candidate === ctx.target) return 'Code changed since approval.';
   const original = delta(ctx.root, ctx.target, evidence.sha);
   const candidate = delta(ctx.root, ctx.target, ctx.candidate);
   return original === candidate ? null : 'Code changed since approval.';

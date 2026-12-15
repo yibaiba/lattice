@@ -25,7 +25,7 @@ import {
   getTaskCostSummary,
   getWorkerLogPath,
   HarnessModeSchema,
-  listAllTasks,
+  listWorkflowTasks,
   listCheckpoints,
   listLeases,
   listManagedWorktrees,
@@ -239,7 +239,7 @@ function buildSnapshotForRepo(
     const status = getRepoStatus(db, paths);
     const stats = getRepoStats(db, paths);
     const modelTelemetry = getModelTelemetryStats(db);
-    const tasks = listAllTasks(db);
+    const tasks = listWorkflowTasks(db, paths);
     const specs = listSpecs(db, paths);
     const worktrees = listManagedWorktrees(db);
     const leases = listLeases(db);
@@ -393,7 +393,7 @@ export async function startWarRoomServer(opts: {
         const db = openStateDb(paths.stateDbPath);
         try {
           if (config.syncMode === 'git') ensureSynced(db, paths.streamPath);
-          const tasks = listAllTasks(db);
+          const tasks = listWorkflowTasks(db, paths);
           sendJson(res, 200, {
             wavePlan: computeExecutionWaves(tasks, {
               includeDraft: true,

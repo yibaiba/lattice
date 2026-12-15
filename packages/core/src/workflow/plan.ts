@@ -10,10 +10,10 @@ import {
   type Role,
   type TaskRecord,
 } from '../schema/index.js';
-import { listAllTasks } from '../store/index.js';
+
 import type { RepoPaths } from '../util/index.js';
 import { computeExecutionWaves, validateTaskDag, type ExecutionWavePlan } from './dag.js';
-import { getMergeTargetBranch } from './merge-plan.js';
+import { listWorkflowTasks, getMergeTargetBranch } from './merge-plan.js';
 import { checkNewId, createLocked, withCreationLock } from './creation.js';
 
 export const PlanTaskItemSchema = z.object({
@@ -90,7 +90,7 @@ export function previewTaskPlan(
   plan: TaskPlan,
   paths?: RepoPaths,
 ): PlanPreviewResult {
-  const existing = listAllTasks(db);
+  const existing = listWorkflowTasks(db, paths);
   const existingIds = new Set(existing.map((t) => t.id));
   const errors: string[] = [];
   const warnings: string[] = [];

@@ -574,7 +574,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
   taskCmd.command('ready').action(() => {
     const { db, paths } = openCtx(globalCwd());
     try {
-      const ready = getReadyTasks(db, getMergeTargetBranch(paths));
+      const ready = getReadyTasks(db, getMergeTargetBranch(paths), paths);
       printOut(
         ready,
         globalJson(),

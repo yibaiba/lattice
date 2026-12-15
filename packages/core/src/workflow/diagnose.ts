@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { DoctorCheck, NextActionRecommendation } from '../diagnostics.js';
 import { checkSpecTamper } from '../gates/boundary.js';
 import type { TaskRecord } from '../schema/index.js';
-import { getCurrentBranch, resolveRepoPaths, type RepoPaths } from '../util/index.js';
+import { getHeadSha, getCurrentBranch, resolveRepoPaths, type RepoPaths } from '../util/index.js';
 import { approvalIssue, branchHead, checkReviewVersion } from './approval.js';
 import { validateTaskDag } from './dag.js';
 import { isIntegrated } from './merge-plan.js';
@@ -23,7 +23,7 @@ export function approvalProblem(
       const root = paths.mainRepoRoot;
       return approvalIssue(db, task, {
         root,
-        target: 'HEAD',
+        target: getHeadSha(root),
         candidate: branchHead(root, task.branch),
       });
     }

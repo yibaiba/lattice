@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import { initProject } from '@lattice/adapters';
 import {
@@ -629,32 +630,13 @@ Trailing section terminates Delta cleanly.
     const config = loadConfig(paths);
 
     // 1. `lt hook --help` prints Usage help instead of empty fast-path `{}`
-    const hookHelp = spawnSync(process.execPath, [BIN_PATH, 'hook', '--help'], {
-      cwd: repo,
-      encoding: 'utf8',
-    });
-    expect(hookHelp.status).toBe(0);
-    expect(hookHelp.stdout).toContain('Usage: lattice hook');
-
-    // 2. `lt lock renew --holder` and `lt lock release --holder` succeed for non-default holder without --force
-    const acq = spawnSync(
-      process.execPath,
-      [BIN_PATH, '--cwd', repo, 'lock', 'acquire', 'db-mig', '--holder', 'agent-x', '--ttl', '60'],
-      { encoding: 'utf8' },
-    );
-    expect(acq.status).toBe(0);
-    const ren = spawnSync(
-      process.execPath,
-      [BIN_PATH, '--cwd', repo, 'lock', 'renew', 'db-mig', '--holder', 'agent-x', '--ttl', '120'],
-      { encoding: 'utf8' },
-    );
-    expect(ren.status).toBe(0);
-    const rel = spawnSync(
-      process.execPath,
-      [BIN_PATH, '--cwd', repo, 'lock', 'release', 'db-mig', '--holder', 'agent-x'],
-      { encoding: 'utf8' },
-    );
-    expect(rel.status).toBe(0);
+    const runCli = promisify(execFile);
+    const cli = (...args: string[]) =>
+      runCli(process.execPath, [BIN_PATH, ...args], { cwd: repo, timeout: 60000 });
+    expect((await cli('hook', '--help')).stdout).toContain('Usage: lattice hook');
+    await cli('lock', 'acquire', 'db-mig', '--holder', 'agent-x', '--ttl', '60');
+    await cli('lock', 'renew', 'db-mig', '--holder', 'agent-x', '--ttl', '120');
+    await cli('lock', 'release', 'db-mig', '--holder', 'agent-x');
 
     // 3. Linked worktrees share canonical mainRepoRoot/.lattice/stream.jsonl -> never dirty worktree -> merge-queue works cleanly!
     const db = openStateDb(paths.stateDbPath);
@@ -701,35 +683,30 @@ Trailing section terminates Delta cleanly.
     }
 
     // Run real CLI commands from INSIDE each linked worktree!
-    const runInWt = (wtCwd: string, args: string[]) => {
-      const r = spawnSync(process.execPath, [BIN_PATH, ...args], {
-        cwd: wtCwd,
-        encoding: 'utf8',
-      });
-      expect(r.status, `${args.join(' ')} failed: ${r.stderr} ${r.stdout}`).toBe(0);
-    };
+    const runInWt = (cwd: string, args: string[]) =>
+      runCli(process.execPath, [BIN_PATH, ...args], { cwd, timeout: 60000 });
 
-    runInWt(wt1Path, ['task', 'claim', 'T-WT1', '--actor', 'dev-1']);
+    await runInWt(wt1Path, ['task', 'claim', 'T-WT1', '--actor', 'dev-1']);
     fs.writeFileSync(
       path.join(wt1Path, 'src/shared.mjs'),
       "export const ITEMS = ['base', 'alpha'];\n",
     );
     git(wt1Path, ['add', 'src/shared.mjs']);
     git(wt1Path, ['commit', '-m', 'feat: alpha']);
-    runInWt(wt1Path, ['gate', 'T-WT1']);
-    runInWt(wt1Path, ['task', 'step', 'T-WT1', 'S1']);
-    runInWt(wt1Path, ['submit', 'T-WT1', '--actor', 'dev-1']);
+    await runInWt(wt1Path, ['gate', 'T-WT1']);
+    await runInWt(wt1Path, ['task', 'step', 'T-WT1', 'S1']);
+    await runInWt(wt1Path, ['submit', 'T-WT1', '--actor', 'dev-1']);
 
-    runInWt(wt2Path, ['task', 'claim', 'T-WT2', '--actor', 'dev-2']);
+    await runInWt(wt2Path, ['task', 'claim', 'T-WT2', '--actor', 'dev-2']);
     fs.writeFileSync(
       path.join(wt2Path, 'src/shared.mjs'),
       "export const ITEMS = ['base', 'beta'];\n",
     );
     git(wt2Path, ['add', 'src/shared.mjs']);
     git(wt2Path, ['commit', '-m', 'feat: beta']);
-    runInWt(wt2Path, ['gate', 'T-WT2']);
-    runInWt(wt2Path, ['task', 'step', 'T-WT2', 'S1']);
-    runInWt(wt2Path, ['submit', 'T-WT2', '--actor', 'dev-2']);
+    await runInWt(wt2Path, ['gate', 'T-WT2']);
+    await runInWt(wt2Path, ['task', 'step', 'T-WT2', 'S1']);
+    await runInWt(wt2Path, ['submit', 'T-WT2', '--actor', 'dev-2']);
 
     // Neither worktree should have a dirty .lattice/stream.jsonl!
     expect(git(wt1Path, ['status', '--short'])).toBe('');
