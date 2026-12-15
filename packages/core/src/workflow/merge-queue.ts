@@ -6,6 +6,7 @@ import { checkMain, dirtyCode, isFinished, selectMergeTasks } from './merge-plan
 import {
   getCurrentBranch,
   getHeadSha,
+  isWorkingTreeClean,
   resolveRepoPaths,
   runGit,
   type RepoPaths,
@@ -17,6 +18,8 @@ import type { RelayTarget } from './relay.js';
 import { controlPlanePathsForWorktree } from './worktree-paths.js';
 
 export { getMergeTargetBranch, listMergeableTasks } from './merge-plan.js';
+
+const DIRTY_PATH_PREVIEW = 4;
 
 export interface MergeQueueOptions {
   taskIds?: string[];
@@ -170,7 +173,7 @@ function startMerge(
   if (dirty.length) {
     return {
       status: 'error',
-      detail: `Worktree has uncommitted changes (${dirty.slice(0, 4).join(', ')}).`,
+      detail: `Worktree has uncommitted changes (${dirty.slice(0, DIRTY_PATH_PREVIEW).join(', ')}).`,
     };
   }
   const rebase = rebaseTask({ worktree, branch, targetBranch: queue.targetBranch });
@@ -207,19 +210,37 @@ function integrationGate(queue: MergeQueue, work: MergeWork): Outcome | null {
   }
 }
 
-function finishMerge(queue: MergeQueue, work: MergeWork, conflictResolved?: boolean): Outcome {
-  const { task, worktree, branch } = work;
+function checkIntegrationState(queue: MergeQueue, work: MergeWork): Outcome | null {
   const root = queue.paths.mainRepoRoot;
-  const failure = integrationGate(queue, work);
-  if (failure) return { ...failure, conflictResolved };
   // The checkout may have changed while the resolver or integration commands ran.
   if (getCurrentBranch(root) !== queue.targetBranch || getHeadSha(root) !== work.base) {
     return {
       status: 'error',
-      conflictResolved,
       detail: `Target '${queue.targetBranch}' changed during integration. Re-run the merge queue.`,
     };
   }
+  if (!work.worktree) return null;
+  const current = getCurrentBranch(work.worktree);
+  if (current !== work.branch) {
+    return {
+      status: 'error',
+      detail: `Expected '${work.branch}' after integration, found '${current}'. Check the task worktree.`,
+    };
+  }
+  if (queue.opts.cleanup === false) return null;
+  const { dirtyFiles } = isWorkingTreeClean(work.worktree);
+  if (!dirtyFiles.length) return null;
+  return {
+    status: 'error',
+    detail: `Cannot clean up worktree with uncommitted changes (${dirtyFiles.slice(0, DIRTY_PATH_PREVIEW).join(', ')}). Commit or stash them, or use --no-cleanup to keep the worktree.`,
+  };
+}
+
+function finishMerge(queue: MergeQueue, work: MergeWork, conflictResolved?: boolean): Outcome {
+  const { task, worktree, branch } = work;
+  const root = queue.paths.mainRepoRoot;
+  const failure = integrationGate(queue, work) ?? checkIntegrationState(queue, work);
+  if (failure) return { ...failure, conflictResolved };
   const args = queue.opts.noFastForward
     ? ['merge', '--no-ff', '-m', `merge(${task.id}): ${task.title}`, branch]
     : ['merge', worktree ? '--ff-only' : '--no-edit', branch];
@@ -259,7 +280,7 @@ function finalizeTask(queue: MergeQueue, work: MergeWork): void {
   if (task.rigor !== 'L0' && task.specPath) archiveTask(db, paths, config, task.id, actor, true);
   if (queue.opts.cleanup === false) return;
   if (worktree) {
-    const { skipped } = cleanManagedWorktree(db, paths, worktree, true);
+    const { skipped } = cleanManagedWorktree(db, paths, worktree);
     if (skipped.length) throw new Error(skipped.join(', '));
   }
   const deleted = runGit(paths.mainRepoRoot, ['branch', '-d', branch]);

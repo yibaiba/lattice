@@ -20,12 +20,12 @@ import { loadLocalIdentity } from '../util/config-io.js';
 import { scanLinesForLaziness } from './anti-laziness.js';
 import {
   checkFileBoundaries,
-  checkSpecTamper,
   isHarnessScaffoldPath,
   scanAddedLinesForSecrets,
 } from './boundary.js';
 import { verifyTaskGrounding } from './ground.js';
 import { probeFileImports } from './import-probe.js';
+import { checkGateInputs } from './inputs.js';
 
 export interface RunGateOptions {
   taskId?: string;
@@ -64,13 +64,20 @@ export function runDeterministicGate(
   const baseRef = opts.baseRef ?? task?.baseSha ?? 'HEAD';
   const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
   const stagedOnly = Boolean(opts.stagedOnly);
+  const fullGate = !stagedOnly && !opts.quick;
+  const requireCleanTree = fullGate && config.gates.requireCleanTree;
 
   const issues: GateIssue[] = [];
   const acResults: AcCheckResult[] = [];
   let mutationSummary: GateMutationSummary | undefined;
 
-  // 1. Spec tamper lock
-  issues.push(...checkSpecTamper(paths, task));
+  // 1. Spec integrity and working tree hygiene
+  const { staged, touchedFiles, dirtyFiles, added, deletedFiles } = collectGateDiff(paths, {
+    headSha,
+    baseRef,
+    stagedOnly,
+  });
+  issues.push(...checkGateInputs(paths, task, { requireCleanTree, dirtyFiles }));
 
   // 2. Grounding check
   if (task) {
@@ -78,27 +85,7 @@ export function runDeterministicGate(
     issues.push(...ground.issues);
   }
 
-  // 3. Collect diff files & added lines
-  const { staged, touchedFiles, dirtyFiles, added, deletedFiles } = collectGateDiff(paths, {
-    headSha,
-    baseRef,
-    stagedOnly,
-  });
-
-  // Working tree cleanliness check (only on full gate, not staged pre-commit)
-  if (!stagedOnly && !opts.quick && config.gates.requireCleanTree && paths.isGitRepo) {
-    const nonLatticeDirty = dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
-    if (nonLatticeDirty.length > 0) {
-      issues.push({
-        gate: 'hygiene',
-        ruleId: 'dirty-working-tree',
-        severity: 'block',
-        message: `Uncommitted changes detected (${nonLatticeDirty.slice(0, 5).join(', ')}). Commit before final gate.`,
-      });
-    }
-  }
-
-  // Flag deleted test files as suspicious unless explicitly allowed
+  // 3. Flag deleted test files as suspicious unless explicitly allowed
   for (const deleted of deletedFiles) {
     if (
       /(?:test|spec)\.[cm]?[jt]sx?$/i.test(deleted) &&
@@ -153,7 +140,7 @@ export function runDeterministicGate(
   }
 
   // 8. Runnable ACs & repo gate commands (skipped in --quick / --staged pre-commit mode)
-  if (!opts.quick && !stagedOnly) {
+  if (fullGate) {
     if (task) {
       for (const ac of task.acs) {
         if (ac.verify) {
@@ -290,6 +277,9 @@ export function runDeterministicGate(
     }
   }
 
+  if (fullGate && !issues.some((i) => i.severity === 'block')) {
+    issues.push(...checkGateInputs(paths, task, { requireCleanTree, expectedHead: headSha }));
+  }
   const passed = !issues.some((i) => i.severity === 'block');
   if (passed) {
     recordAimdClean(db, { taskId: task?.id, weight: 5 });
@@ -309,7 +299,7 @@ export function runDeterministicGate(
     createdAt: nowIso(),
   };
 
-  if (!stagedOnly && !opts.quick) {
+  if (fullGate) {
     appendEvent(db, paths.streamPath, config.syncMode, {
       type: 'task.gated',
       taskId: task?.id,

@@ -36,12 +36,12 @@ function cli(...args: string[]) {
   return spawnSync(process.execPath, [bin, ...args], { cwd: repo, encoding: 'utf8' });
 }
 
-function create(id: string, dependsOn: string[] = []) {
-  return createTask(db, paths, config, { id, title: id, actor, rigor: 'L0', dependsOn });
+function create(id: string, dependsOn: string[] = [], rigor: 'L0' | 'L1' = 'L0') {
+  return createTask(db, paths, config, { id, title: id, actor, rigor, dependsOn });
 }
 
-function branchWithEdit(id: string) {
-  create(id);
+function branchWithEdit(id: string, rigor: 'L0' | 'L1' = 'L0') {
+  create(id, [], rigor);
   const wt = createManagedWorktree(db, paths, config, { taskId: id, actor });
   fs.writeFileSync(path.join(wt.path, 'value.txt'), id + '\n');
   git(wt.path, 'commit', '-am', id);
@@ -186,6 +186,51 @@ describe('Merge queue consistency', () => {
     const report = runMergeQueue(db, paths, config);
     expect(report.failedCount).toBe(1);
     expect(report.items[0]?.detail).toContain('unrelated');
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(before);
+    expect(git(wt.path, 'branch', '--show-current')).toBe('unrelated');
+  });
+
+  it.each([
+    { requireCleanTree: true, cleanup: true, status: 'gate_failed' },
+    { requireCleanTree: false, cleanup: true, status: 'error' },
+    { requireCleanTree: false, cleanup: false, status: 'merged' },
+  ])(
+    'preserves integration edits with requireCleanTree=$requireCleanTree and cleanup=$cleanup',
+    ({ requireCleanTree, cleanup, status }) => {
+      const wt = branchWithEdit('topic', 'L1');
+      transitionTask(db, paths, config, wt.taskId, 'done', actor, 'architect');
+      const before = git(repo, 'rev-parse', 'HEAD');
+      config.gates.requireCleanTree = requireCleanTree;
+      config.gates.commands = [
+        {
+          name: 'generate',
+          cmd: `node -e "require('node:fs').writeFileSync('generated.txt', 'keep me')"`,
+          timeoutSec: 10,
+          requiredFor: ['L1'],
+        },
+      ];
+      const report = runMergeQueue(db, paths, config, { cleanup });
+      expect(report.items[0]?.status).toBe(status);
+      if (status !== 'merged') expect(report.items[0]?.detail).toContain('generated.txt');
+      expect(getTaskById(db, wt.taskId)?.lastGatePassed).toBe(!requireCleanTree);
+      const expectedHead = status === 'merged' ? git(wt.path, 'rev-parse', 'HEAD') : before;
+      expect(git(repo, 'rev-parse', 'HEAD')).toBe(expectedHead);
+      expect(fs.existsSync(path.join(repo, 'generated.txt'))).toBe(false);
+      expect(fs.readFileSync(path.join(wt.path, 'generated.txt'), 'utf8')).toBe('keep me');
+      expect(git(wt.path, 'branch', '--show-current')).toBe(wt.branch);
+    },
+  );
+
+  it('does not clean up a different branch checked out by a gate at the same commit', () => {
+    const wt = branchWithEdit('topic', 'L1');
+    transitionTask(db, paths, config, wt.taskId, 'done', actor, 'architect');
+    const before = git(repo, 'rev-parse', 'HEAD');
+    config.gates.commands = [
+      { name: 'switch', cmd: 'git switch -c unrelated', requiredFor: ['L1'], timeoutSec: 10 },
+    ];
+    const report = runMergeQueue(db, paths, config);
+    expect(report.items[0]?.detail).toContain('unrelated');
+    expect(report.failedCount).toBe(1);
     expect(git(repo, 'rev-parse', 'HEAD')).toBe(before);
     expect(git(wt.path, 'branch', '--show-current')).toBe('unrelated');
   });

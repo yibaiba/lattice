@@ -130,6 +130,68 @@ describe('Gate inputs and task evidence', () => {
     expect(submit().status).toBe('done');
   });
 
+  it.each(['tracked', 'staged', 'untracked'])(
+    'checks %s changes at submit without modifying the index',
+    (kind) => {
+      write('value.txt', 'initial\n');
+      commitInitialFiles();
+      const paths = resolveRepoPaths(repo);
+      const config = loadConfig(paths);
+      const params = { taskId: taskIn(repo).id, actor };
+      expect(gate(params).passed).toBe(true);
+      const file = kind === 'untracked' ? 'new.txt' : 'value.txt';
+      write(file, 'edited\n');
+      if (kind === 'staged') git('add', file);
+      const index = git('ls-files', '--stage');
+      const submit = () => submitTask(db, paths, config, params);
+      expect(submit).toThrow(/uncommitted.*\.txt/i);
+      expect(getTaskById(db, params.taskId)?.status).toBe('gated');
+      expect(git('ls-files', '--stage')).toBe(index);
+      expect(fs.readFileSync(path.join(repo, file), 'utf8')).toBe('edited\n');
+      config.gates.requireCleanTree = false;
+      expect(submit().status).toBe('done');
+    },
+  );
+
+  it('does not certify a different HEAD checked out by a successful gate command', () => {
+    commitInitialFiles();
+    write('value.txt', 'initial\n');
+    git('add', 'value.txt');
+    git('commit', '-m', 'add value');
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    const taskId = taskIn(repo).id;
+    const before = git('rev-parse', 'HEAD');
+    config.gates.commands = [
+      { name: 'switch', cmd: 'git switch --detach HEAD~1', requiredFor: ['L1'], timeoutSec: 10 },
+    ];
+    const report = runDeterministicGate(db, paths, config, { taskId, actor });
+    expect(git('rev-parse', 'HEAD')).not.toBe(before);
+    expect(report).toMatchObject({ headSha: before, passed: false });
+    expect(report.issues).toContainEqual(expect.objectContaining({ ruleId: 'gate-head-changed' }));
+    expect(getTaskById(db, taskId)?.lastGatePassed).toBe(false);
+  });
+
+  it('rejects a locked spec edited by a passing verification command', () => {
+    commitInitialFiles();
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    const task = taskIn(repo);
+    config.gates.commands = [
+      {
+        name: 'update-spec',
+        cmd: `node -e "require('node:fs').appendFileSync('${task.specPath}', 'changed')"`,
+        requiredFor: ['L1'],
+        timeoutSec: 10,
+      },
+    ];
+    const report = runDeterministicGate(db, paths, config, { taskId: task.id, actor });
+    expect(report.passed).toBe(false);
+    expect(report.issues.map((issue) => issue.ruleId)).toEqual(['spec-tampered']);
+    expect(getTaskById(db, task.id)?.lastGatePassed).toBe(false);
+    expect(git('for-each-ref', 'refs/lattice/checkpoints/')).toBe('');
+  });
+
   it('checks individual new files even when Git collapses or hides untracked directories', () => {
     commitInitialFiles();
     git('config', 'status.showUntrackedFiles', 'no');
