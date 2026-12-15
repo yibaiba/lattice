@@ -12,6 +12,8 @@ import {
   resolveRepoPaths,
   ensureSynced,
   listAllTasks,
+  loadConfig,
+  saveConfig,
 } from '@lattice/core';
 import { runHookFast } from '@lattice/core/hook-fast';
 const seed = 20261215;
@@ -80,6 +82,19 @@ async function parallel(width, fn) {
   const values = await Promise.all(Array.from({ length: width }, fn));
   return { values, wall: now() - t };
 }
+function assertDecision(stdout, expected) {
+  assert.equal(JSON.parse(stdout).hookSpecificOutput?.permissionDecision, expected);
+}
+function coldHooks(cwd, expected) {
+  return samples(100, () => {
+    const stdout = execFileSync(
+      process.execPath,
+      [cli, 'hook', 'pre_tool', '--client', 'claude', '--cwd', cwd],
+      { input, timeout: 15000, encoding: 'utf8' },
+    );
+    assertDecision(stdout, expected);
+  });
+}
 async function concurrent(paths) {
   const run = promisify(execFile);
   for (const n of [1, 4, 8, 16]) {
@@ -109,7 +124,7 @@ async function concurrent(paths) {
           { timeout: 60000 },
         );
         child.child.stdin.end(input);
-        JSON.parse((await child).stdout);
+        assertDecision((await child).stdout, 'allow');
         return now() - t;
       });
       calls.push(...hooks.values);
@@ -228,23 +243,18 @@ async function bench(root) {
     metric('worktree', [measure(() => git('worktree', 'add', '--quiet', '--detach', wt))]);
     metric(
       'hook-warm',
-      samples(100, () =>
-        runHookFast({ cwd, event: 'pre_tool', client: 'claude', stdinText: input }),
-      ),
+      samples(100, () => {
+        const result = runHookFast({ cwd, event: 'pre_tool', client: 'claude', stdinText: input });
+        assertDecision(result.stdout, 'allow');
+      }),
     );
-    metric(
-      'hook-cold',
-      samples(100, () =>
-        JSON.parse(
-          execFileSync(
-            process.execPath,
-            [cli, 'hook', 'pre_tool', '--client', 'claude', '--cwd', cwd],
-            { input, timeout: 15000, encoding: 'utf8' },
-          ),
-        ),
-      ),
-    );
+    metric('hook-cold', coldHooks(cwd, 'allow'));
     await concurrent(paths);
+    // Exercise full YAML parsing, glob matching and a real deny decision as well.
+    const config = loadConfig(paths);
+    config.gates.forbiddenPaths.push('**/f[0-9].txt');
+    saveConfig(paths, config);
+    metric('hook-custom-deny', coldHooks(cwd, 'deny'));
     const count = db.prepare('SELECT COUNT(*) AS n FROM hook_events').get().n;
     const expected = Object.entries(report.metrics)
       .filter(([name]) => name.startsWith('hook-'))

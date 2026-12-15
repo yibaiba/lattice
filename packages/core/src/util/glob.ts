@@ -11,6 +11,13 @@ function matchSingleGlob(target: string, pattern: string): boolean {
   if (normPat.length > 0 && !/[*?[\]{}]/.test(normPat) && target.startsWith(`${normPat}/`)) {
     return true;
   }
+  // A simple globstar segment cannot match a path missing its literal text.
+  // Leave alternation, character classes and other advanced globs to picomatch.
+  const simple = /^\*\*\/(?:\(([A-Za-z0-9_-]+)\*?\)|\*?([A-Za-z0-9_.-]+)\*?)(?:\/\*\*)?$/.exec(
+    pattern,
+  );
+  const literal = simple?.[1] ?? simple?.[2];
+  if (literal && !target.includes(literal)) return false;
   if (picomatch.isMatch(target, pattern, { dot: true })) return true;
   // Support literal parentheses in directory names (e.g. Next.js `app/(auth)/**`, `src/my app (v2)/**`)
   if (/[()]/.test(pattern)) {
@@ -29,20 +36,14 @@ function matchSingleGlob(target: string, pattern: string): boolean {
 export function matchGlobList(relPath: string, patterns: string[]): boolean {
   if (patterns.length === 0) return false;
   const target = normalizeRelPath(relPath);
-  let matched = false;
-  for (const raw of patterns) {
-    const pattern = raw.trim();
+  // The last matching pattern decides, including re-inclusion after negation.
+  for (let i = patterns.length - 1; i >= 0; i--) {
+    const pattern = patterns[i]!.trim();
     if (!pattern) continue;
-    if (pattern.startsWith('!')) {
-      const inner = pattern.slice(1);
-      if (matchSingleGlob(target, inner)) {
-        matched = false;
-      }
-    } else if (matchSingleGlob(target, pattern)) {
-      matched = true;
-    }
+    const negative = pattern.startsWith('!');
+    if (matchSingleGlob(target, negative ? pattern.slice(1) : pattern)) return !negative;
   }
-  return matched;
+  return false;
 }
 
 export function globsMightOverlap(a: string[], b: string[]): boolean {

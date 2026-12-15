@@ -131,10 +131,16 @@ function capTextBytes(text: string, maxBytes: number): string {
   return truncateUtf8Bytes(text, maxBytes, '\n...[capped]');
 }
 
-function toRepoRelative(repoRoot: string, rawFile?: string): string | undefined {
-  if (!rawFile) return undefined;
-  return resolvePathWithinRepo(repoRoot, rawFile).relPath;
-}
+type ToolContext = {
+  db: DatabaseSync;
+  paths: RepoPaths;
+  config: LatticeConfig;
+  task: TaskRecord | null;
+  input: NormalizedHookInput;
+  resolvedProfile: ResolvedProfile;
+  t0: number;
+  file: ReturnType<typeof resolvePathWithinRepo> | undefined;
+};
 
 function getCounter(db: DatabaseSync, key: string): { count: number; text: string } {
   const row = db
@@ -150,6 +156,19 @@ function setCounter(db: DatabaseSync, key: string, count: number, text = ''): vo
     `INSERT OR REPLACE INTO runtime_counters(scope_key, value_int, value_text, updated_at)
      VALUES (?, ?, ?, ?)`,
   ).run(key, count, text, nowIso());
+}
+
+function incrementBudget(db: DatabaseSync, taskId: string): number {
+  const row = db
+    .prepare(
+      `INSERT INTO runtime_counters(scope_key, value_int, updated_at)
+     VALUES (?, 1, ?) ON CONFLICT(scope_key) DO UPDATE
+     SET value_int=value_int+1, updated_at=excluded.updated_at
+     RETURNING value_int`,
+    )
+    .get('budget:' + taskId, nowIso());
+  if (!row) throw new Error('Could not record tool usage for ' + taskId);
+  return Number(row.value_int);
 }
 
 function recordFlightEvent(
@@ -223,16 +242,17 @@ export function evaluateHookEvent(
   }
 
   const task: TaskRecord | null = resolveActiveTask(db, paths, identity.actor);
-  const relPathHint = input.filePath
-    ? toRepoRelative(paths.worktreeRoot, input.filePath)
+  const file = input.filePath
+    ? resolvePathWithinRepo(paths.worktreeRoot, input.filePath)
     : undefined;
   const resolvedProfile = resolveEffectiveProfile(db, paths, config, identity, task, {
     client: input.client,
     sessionId: input.sessionId,
     modelId: input.modelId,
     transcriptPath: input.transcriptPath,
-    relPaths: relPathHint ? [relPathHint] : [],
+    relPaths: file?.relPath ? [file.relPath] : [],
   });
+  const context = { db, paths, config, task, input, resolvedProfile, t0, file };
   let result: HookDecision;
 
   switch (input.event) {
@@ -243,10 +263,10 @@ export function evaluateHookEvent(
       result = handlePreInvocation(db, task, t0);
       break;
     case 'pre_tool':
-      result = handlePreTool(db, paths, config, identity, task, input, resolvedProfile, t0);
+      result = handlePreTool(context, identity);
       break;
     case 'post_tool':
-      result = handlePostTool(db, paths, config, task, input, resolvedProfile, t0);
+      result = handlePostTool(context);
       break;
     case 'subagent_start':
       result = handleSubagentStart(db, paths, config, task, input, t0);
@@ -402,14 +422,8 @@ function handleSessionStart(
 }
 
 function handlePreTool(
-  db: DatabaseSync,
-  paths: RepoPaths,
-  config: LatticeConfig,
+  { db, paths, config, task, input, resolvedProfile, t0, file }: ToolContext,
   identity: LocalIdentity,
-  task: TaskRecord | null,
-  input: NormalizedHookInput,
-  resolvedProfile: ResolvedProfile,
-  t0: number,
 ): HookDecision {
   const tool = input.toolName ?? '';
 
@@ -426,10 +440,7 @@ function handlePreTool(
         false,
         process.env.LATTICE_LEASE_ID ?? task.leaseId,
       );
-    const budgetKey = `budget:${task.id}`;
-    const cur = getCounter(db, budgetKey);
-    const nextCount = cur.count + 1;
-    setCounter(db, budgetKey, nextCount);
+    const nextCount = incrementBudget(db, task.id);
     if (nextCount > config.budget.maxToolCallsPerTask) {
       return applyBypassIfNeeded({
         decision: 'deny',
@@ -447,11 +458,8 @@ function handlePreTool(
 
   // Write / Edit real-time guardrails
   if (WRITE_TOOL_RE.test(tool) || input.filePath) {
-    if (!input.filePath) {
-      return { decision: 'allow', latencyMs: performance.now() - t0 };
-    }
-    const resolvedPath = resolvePathWithinRepo(paths.worktreeRoot, input.filePath);
-    if (resolvedPath.escapedViaSymlink) {
+    if (!file) return { decision: 'allow', latencyMs: performance.now() - t0 };
+    if (file.escapedViaSymlink) {
       recordAimdStrike(db, {
         taskId: task?.id,
         sessionId: input.sessionId,
@@ -462,13 +470,13 @@ function handlePreTool(
         {
           decision: 'deny',
           ruleId: 'symlink-repo-escape',
-          reason: `Blocked editing '${input.filePath}' because it resolves via symlink outside repository root (${resolvedPath.realPath}).`,
+          reason: `Blocked editing '${input.filePath}' because it resolves via symlink outside repository root (${file.realPath}).`,
           latencyMs: performance.now() - t0,
         },
         true,
       );
     }
-    const relPath = resolvedPath.relPath;
+    const relPath = file.relPath;
     if (!relPath) {
       return { decision: 'allow', latencyMs: performance.now() - t0 };
     }
@@ -689,25 +697,23 @@ function handlePreTool(
   return { decision: 'allow', latencyMs: performance.now() - t0 };
 }
 
-function handlePostTool(
-  db: DatabaseSync,
-  paths: RepoPaths,
-  config: LatticeConfig,
-  task: TaskRecord | null,
-  input: NormalizedHookInput,
-  resolvedProfile: ResolvedProfile,
-  t0: number,
-): HookDecision {
+function handlePostTool({
+  db,
+  paths,
+  config,
+  task,
+  input,
+  resolvedProfile,
+  t0,
+  file,
+}: ToolContext): HookDecision {
   const tool = input.toolName ?? '';
   const notices: string[] = [];
   let savedBytes = 0;
 
   // Post-Edit: <5ms sub-second anti-hallucination import probe + incremental symbol refresh
   if (WRITE_TOOL_RE.test(tool) || input.filePath) {
-    const resolvedPost = input.filePath
-      ? resolvePathWithinRepo(paths.worktreeRoot, input.filePath)
-      : null;
-    const relPath = resolvedPost?.withinRepo ? resolvedPost.relPath : undefined;
+    const relPath = file?.withinRepo ? file.relPath : undefined;
     if (relPath) {
       const importIssues = probeFileImports(paths.worktreeRoot, relPath);
       if (importIssues.length > 0) {

@@ -422,11 +422,10 @@ export function resolveEffectiveProfile(
 
   // Resolve active mode (env > explicit repo local.yaml > global routing.yaml > auto)
   const envMode = process.env.LATTICE_MODE?.trim().toLowerCase();
-  const routingMode = loadRoutingConfig(paths).routing.mode;
   const mode: HarnessMode =
     envMode === 'quiet' || envMode === 'strict' || envMode === 'auto'
       ? envMode
-      : (identity.mode ?? routingMode ?? 'auto');
+      : (identity.mode ?? loadRoutingConfig(paths).routing.mode ?? 'auto');
 
   // Layer 1: Explicit env profile override (used by `lt wave` / `lt relay` per-worker isolation)
   const envProfile = normalizeProfileAlias(process.env.LATTICE_PROFILE);

@@ -110,9 +110,8 @@ function findGitEntryFast(startDir: string): {
  * runtime SQLite DB and personal identity file (fixing Trellis #587 and #667).
  */
 export function resolveRepoPaths(startDir: string = process.cwd()): RepoPaths {
-  const resolvedStart = fs.existsSync(startDir)
-    ? fs.realpathSync(startDir)
-    : path.resolve(startDir);
+  const startExists = fs.existsSync(startDir);
+  const resolvedStart = startExists ? fs.realpathSync(startDir) : path.resolve(startDir);
   const fast = findGitEntryFast(resolvedStart);
 
   if (!fast) {
@@ -134,10 +133,10 @@ export function resolveRepoPaths(startDir: string = process.cwd()): RepoPaths {
     };
   }
 
-  const worktreeRoot = fs.realpathSync(fast.worktreeRoot);
-  const mainRepoRoot = fs.existsSync(fast.mainRepoRoot)
-    ? fs.realpathSync(fast.mainRepoRoot)
-    : fast.mainRepoRoot;
+  // A missing start directory could not be canonicalized before the walk.
+  // Linked commondir paths are already resolved by findGitEntryFast.
+  const worktreeRoot = startExists ? fast.worktreeRoot : fs.realpathSync(fast.worktreeRoot);
+  const mainRepoRoot = fast.mainRepoRoot === fast.worktreeRoot ? worktreeRoot : fast.mainRepoRoot;
   const isLinkedWorktree = worktreeRoot !== mainRepoRoot;
   // Share the single canonical `.lattice` control-plane (stream.jsonl + specs) in `mainRepoRoot`
   // for linked worktrees so running `lt` inside a worktree never dirties `WT/.lattice/stream.jsonl`

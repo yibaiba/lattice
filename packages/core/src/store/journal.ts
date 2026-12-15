@@ -35,12 +35,17 @@ function bytes(file: string) {
 }
 function unchanged(db: DatabaseSync, file: string) {
   const st = fs.statSync(file, { throwIfNoEntry: false });
-  return (
-    getMeta(db, 'stream_digest') !== null &&
-    String(st?.size ?? 0) === getMeta(db, 'stream_offset') &&
-    String(st?.mtimeMs ?? 0) === getMeta(db, 'stream_mtime') &&
-    String(st?.ctimeMs ?? 0) === getMeta(db, 'stream_ctime')
-  );
+  // Check publication and cursor in a single SQLite snapshot, including on the Hook path.
+  return !!db
+    .prepare(
+      `SELECT 1 WHERE
+    NOT EXISTS (SELECT 1 FROM event_outbox)
+    AND EXISTS (SELECT 1 FROM meta WHERE key='stream_digest')
+    AND (SELECT value FROM meta WHERE key='stream_offset')=?
+    AND (SELECT value FROM meta WHERE key='stream_mtime')=?
+    AND (SELECT value FROM meta WHERE key='stream_ctime')=?`,
+    )
+    .get(String(st?.size ?? 0), String(st?.mtimeMs ?? 0), String(st?.ctimeMs ?? 0));
 }
 export function recordStreamSyncMeta(db: DatabaseSync, file: string, data = bytes(file)) {
   const st = fs.statSync(file, { throwIfNoEntry: false });
@@ -239,7 +244,7 @@ export function syncLocked(db: DatabaseSync, file: string, force = false) {
   });
 }
 export function ensureSynced(db: DatabaseSync, file: string, force = false) {
-  if (!force && !pending(db) && unchanged(db, file)) return skip;
+  if (!force && unchanged(db, file)) return skip;
   return withFileLock(getStreamLockPath(file), () => syncLocked(db, file, force));
 }
 export function inspectStream(

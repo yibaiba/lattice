@@ -1,7 +1,5 @@
-import crypto from 'node:crypto';
-
 export function sha256(input: string | Buffer): string {
-  return crypto.createHash('sha256').update(input).digest('hex');
+  return process.getBuiltinModule('node:crypto').createHash('sha256').update(input).digest('hex');
 }
 
 export function shortHash(input: string | Buffer): string {
