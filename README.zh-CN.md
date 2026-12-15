@@ -248,6 +248,15 @@ lt mode strict    # 启用完整门禁与变异检测
 └── brain.sqlite        # 跨仓库经验库
 ```
 
+### 已有配置无损兼容
+
+在已经存在 `AGENTS.md` 或客户端配置的团队仓库中启用 Lattice，不会覆盖原有内容：
+
+- **`AGENTS.md`**：仅在末尾追加 `<!-- lattice:start --> ... <!-- lattice:end -->` 标记块（7 行），不改动原有文本；`lt uninstall` 会精准移除该标记块并完整还原原文件。
+- **已有技能与插件**：Lattice 仅写入独立命名空间（`lattice-spec` / `lattice-dev` / `lattice-audit` 与 `.agents/plugins/lattice/`），不触碰仓库中其他技能或插件。
+- **客户端与 Git Hook 配置**：对 `.codex/`、`.claude/`、`.gemini/` 与 `.git/hooks/pre-commit` 采用增量合并，卸载时仅摘除 Lattice 写入的条目。
+- **本地隔离模式**：如不希望将事件流纳入仓库 Git，初始化时可指定 `lt init --auto --sync-mode local`，并先用 `--dry-run` 预览所有变更路径。
+
 ## 维护与卸载
 
 ```bash

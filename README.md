@@ -248,6 +248,15 @@ User-level directory (shared across repositories):
 └── brain.sqlite        # Cross-repository lessons store
 ```
 
+### Compatibility With Existing Configs
+
+Enabling Lattice in an existing repository preserves all pre-existing agent and editor configurations:
+
+- **`AGENTS.md`**: Appends a 7-line `<!-- lattice:start --> ... <!-- lattice:end -->` block without touching existing content. `lt uninstall` removes only that block and restores the original file.
+- **Existing skills and plugins**: Installed under isolated namespaces (`lattice-spec`, `lattice-dev`, `lattice-audit`, and `.agents/plugins/lattice/`) without modifying other skills or plugins.
+- **Client and Git hook configs**: Incrementally merged into `.codex/`, `.claude/`, `.gemini/`, and `.git/hooks/pre-commit`; `lt uninstall` strips only Lattice-managed entries.
+- **Local-only event stream**: Pass `lt init --auto --sync-mode local` to keep `stream.jsonl` untracked in Git, and use `--dry-run` first to preview every planned change.
+
 ## Maintenance & Uninstall
 
 ```bash
