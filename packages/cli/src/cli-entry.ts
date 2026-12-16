@@ -22,6 +22,7 @@ import {
   acquireLease,
   applyRuleGraduations,
   archiveTask,
+  bootstrapLivingSpecs,
   buildHandoffPacket,
   buildPresetDriver,
   buildSurgicalBrief,
@@ -1331,6 +1332,32 @@ export async function runMainCli(argv: string[]): Promise<void> {
           globalJson(),
           `${res.created ? 'Created' : 'Existing'} living spec ${res.relPath} (${res.requirementCount} req(s), verified@${res.verifiedAtSha.slice(0, 8)})${placeholderTip}`,
         );
+      } finally {
+        db.close();
+      }
+    });
+
+  specCmd
+    .command('bootstrap')
+    .description(
+      'Deterministically seed code-grounded Living Specs for top hotspot modules from the Repo Map (zero placeholders)',
+    )
+    .option('--max <n>', 'Maximum number of core module specs to create (1-10)', '3')
+    .option('--overwrite', 'Overwrite existing living spec files', false)
+    .action((opts) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const maxDomains = Number.parseInt(String(opts.max ?? '3'), 10);
+        const res = bootstrapLivingSpecs(db, paths, {
+          maxDomains: Number.isFinite(maxDomains) ? maxDomains : 3,
+          overwrite: Boolean(opts.overwrite),
+        });
+        const lines: string[] = [
+          `Bootstrapped ${res.created.length} living spec(s) from ${res.scannedFiles} indexed file(s)${res.skipped.length > 0 ? ` (${res.skipped.length} existing skipped)` : ''}`,
+          ...res.created.map((s) => `  + ${s.relPath} (domain: ${s.domain})`),
+          ...res.skipped.map((s) => `  = ${s.relPath} (already exists)`),
+        ];
+        printOut(res, globalJson(), lines.join('\n'));
       } finally {
         db.close();
       }

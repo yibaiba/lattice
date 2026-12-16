@@ -67,7 +67,7 @@ const SUBCOMMANDS: Readonly<Record<string, readonly string[]>> = {
     'step',
     'transition',
   ],
-  spec: ['init', 'list', 'show', 'sync', 'validate', 'ready', 'blast', 'stale'],
+  spec: ['init', 'bootstrap', 'list', 'show', 'sync', 'validate', 'ready', 'blast', 'stale'],
   gate: ['list', 'add', 'rm'],
   plan: ['preview', 'apply'],
   wave: ['plan', 'run', 'status', 'resume', 'cancel'],

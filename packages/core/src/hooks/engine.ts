@@ -504,8 +504,9 @@ function handleSessionStart(
     }
   }
 
-  // Surface stale living specs warning
-  const stale = checkStaleSpecs(db, paths).filter((s) => s.stale);
+  // Surface stale living specs warning, or a one-shot bootstrap hint when no Living Specs exist yet
+  const allLiving = checkStaleSpecs(db, paths);
+  const stale = allLiving.filter((s) => s.stale);
   if (stale.length > 0) {
     lines.push(
       `StaleSpecs: ${stale
@@ -513,6 +514,19 @@ function handleSessionStart(
         .map((s) => `${s.domain}(+${s.commitsSinceVerified})`)
         .join(', ')}`,
     );
+  } else if (!task && allLiving.length === 0 && resolvedProfile.mode !== 'quiet') {
+    const hintKey = 'spec_bootstrap_hint:repo';
+    const shown = getCounter(db, hintKey);
+    if (shown.count === 0) {
+      const indexedRow = db.prepare('SELECT COUNT(*) AS cnt FROM repo_files').get() as
+        { cnt: number } | undefined;
+      if ((indexedRow?.cnt ?? 0) >= 3) {
+        setCounter(db, hintKey, 1, 'shown');
+        lines.push(
+          `SpecHint: No Living Specs yet — run 'lt spec bootstrap' to seed code-grounded module specs in .lattice/specs/.`,
+        );
+      }
+    }
   }
 
   const useCompactInject =
@@ -1166,8 +1180,8 @@ function collectRecentCuredCommands(db: DatabaseSync, taskId?: string): string[]
       if (r.exit_code !== 0) {
         failedCmds.add(cmd);
       } else if (failedCmds.has(cmd)) {
-        if (!seenCured.has(cmd)) {
-          seenCured.add(cmd);
+        if (!seenCured.has(displayCmd)) {
+          seenCured.add(displayCmd);
           cured.push(`Fixed failing command: ${displayCmd}`);
         }
         failedCmds.delete(cmd);

@@ -482,8 +482,21 @@ Add deterministic token rotation and retire the legacy session cookie flow.
     git(repo, ['add', '.']);
     git(repo, ['commit', '-m', 'init lattice']);
 
-    // 1. Living Spec initialized without ::body flags placeholder in init output, validateChangeSpec, and doctor
-    const initDefaultOut = execFileSync(
+    // 1a. `lt spec bootstrap` seeds clean, code-grounded Living Specs with real symbols & zero placeholders
+    const bootOut = execFileSync(
+      process.execPath,
+      [BIN_PATH, '--cwd', repo, 'spec', 'bootstrap', '--max', '2'],
+      { encoding: 'utf8' },
+    );
+    expect(bootOut).toContain('Bootstrapped');
+    expect(bootOut).toContain('.lattice/specs/mod.md');
+    const bootContent = fs.readFileSync(path.join(repo, '.lattice/specs/mod.md'), 'utf8');
+    expect(bootContent).toContain('## Key Modules & Symbols');
+    expect(bootContent).toContain('runMod');
+    expect(bootContent).not.toContain('Given** precondition');
+
+    // 1b. `lt spec init` never injects fake Given precondition boilerplate on its own
+    const initCleanOut = execFileSync(
       process.execPath,
       [
         BIN_PATH,
@@ -492,6 +505,7 @@ Add deterministic token rotation and retire the legacy session cookie flow.
         'spec',
         'init',
         'mod',
+        '--overwrite',
         '--tracks',
         'src/mod/**',
         '--req',
@@ -499,12 +513,37 @@ Add deterministic token rotation and retire the legacy session cookie flow.
       ],
       { encoding: 'utf8' },
     );
-    expect(initDefaultOut).toContain('default Given/When/Then placeholders');
+    expect(initCleanOut).not.toContain('placeholders');
 
     const paths = resolveRepoPaths(repo);
     const config = loadConfig(paths);
     const db = openStateDb(paths.stateDbPath);
     try {
+      expect(runRepoDoctor(db, paths).find((c) => c.name === 'living-specs')?.ok).toBe(true);
+
+      // 1c. Legacy/manual template placeholders in a Living Spec are still detected by validateChangeSpec and doctor
+      fs.writeFileSync(
+        path.join(repo, '.lattice/specs/mod.md'),
+        [
+          '---',
+          'domain: mod',
+          'tracks:',
+          '  - src/mod/**',
+          'verifiedAtSha: HEAD',
+          'staleThresholdCommits: 10',
+          '---',
+          '# mod Specification',
+          '',
+          '## Requirements',
+          '',
+          '### REQ-MOD-01: Deterministic output',
+          '- **Given** precondition',
+          '- **When** action occurs',
+          '- **Then** expected invariant holds',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
       const doctorBefore = runRepoDoctor(db, paths).find((c) => c.name === 'living-specs');
       expect(doctorBefore?.ok).toBe(false);
       expect(doctorBefore?.detail).toContain('REQ-MOD-01');

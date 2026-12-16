@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { queryRepoMap } from '../context/repo-map.js';
 import { verifyTaskGrounding } from '../gates/ground.js';
 import {
   LivingSpecFrontmatterSchema,
@@ -13,6 +14,7 @@ import {
 import { getTaskById } from '../store/stream.js';
 import {
   getHeadSha,
+  matchGlobList,
   normalizeRelPath,
   parseFrontmatter,
   sha256,
@@ -42,7 +44,14 @@ export interface InitLivingSpecOptions {
   tracks?: string[];
   staleThresholdCommits?: number;
   requirements?: InitLivingSpecRequirement[];
+  keyModules?: Array<{ relPath: string; symbols: string[] }>;
   overwrite?: boolean;
+}
+
+export interface BootstrapLivingSpecsResult {
+  created: InitLivingSpecResult[];
+  skipped: InitLivingSpecResult[];
+  scannedFiles: number;
 }
 
 export interface InitLivingSpecResult {
@@ -256,17 +265,52 @@ export function initLivingSpec(
           .map((r, idx) => {
             const reqId =
               r.id?.trim() || `REQ-${domainTag || 'SPEC'}-${String(idx + 1).padStart(2, '0')}`;
+            const cleanTitle = r.title.trim();
             const detail =
               r.body?.trim() ||
-              `- **Given** precondition\n- **When** action occurs\n- **Then** expected invariant holds`;
-            return `### ${reqId}: ${r.title.trim()}\n${detail}`;
+              `- Baseline invariant for ${cleanTitle} (refine with concrete Given/When/Then criteria or via \`lt done\`).`;
+            return `### ${reqId}: ${cleanTitle}\n${detail}`;
           })
           .join('\n\n')
-      : `*(none yet — merge changes via \`lt archive <taskId>\` or add \`### REQ-${domainTag || 'SPEC'}-01: <title>\` blocks)*`;
+      : `*(none yet — enrich with \`### REQ-${domainTag || 'SPEC'}-01: <title>\` invariants or merge changes automatically via \`lt done\` / \`lt archive <taskId>\`)*`;
+
+  let keyModules = opts.keyModules ?? [];
+  if (keyModules.length === 0 && (opts.tracks?.length ?? 0) > 0) {
+    try {
+      const indexed = db
+        .prepare('SELECT rel_path, exports_json FROM repo_files LIMIT 500')
+        .all() as Array<{ rel_path: string; exports_json: string }>;
+      keyModules = indexed
+        .filter((row) => matchGlobList(row.rel_path, opts.tracks!))
+        .slice(0, 6)
+        .map((row) => {
+          const exps = JSON.parse(row.exports_json) as Array<{ name?: string }>;
+          return {
+            relPath: row.rel_path,
+            symbols: exps
+              .map((e) => e.name)
+              .filter((n): n is string => Boolean(n))
+              .slice(0, 5),
+          };
+        });
+    } catch {
+      // Non-fatal if repo_files is not populated yet
+    }
+  }
 
   const title = opts.title?.trim() || `${safeDomain} Specification`;
   const overviewBlock = opts.summary?.trim() ? `\n## Overview\n${opts.summary.trim()}\n` : '';
-  const body = `# ${title}\n${overviewBlock}\n## Requirements\n\n${renderedReqs}\n`;
+  const modulesBlock =
+    keyModules.length > 0
+      ? `\n## Key Modules & Symbols\n${keyModules
+          .map((m) =>
+            m.symbols.length > 0
+              ? `- \`${m.relPath}\`: ${m.symbols.map((s) => `\`${s}\``).join(', ')}`
+              : `- \`${m.relPath}\``,
+          )
+          .join('\n')}\n`
+      : '';
+  const body = `# ${title}\n${overviewBlock}${modulesBlock}\n## Requirements\n\n${renderedReqs}\n`;
 
   const serialized = stringifyFrontmatter(fm as unknown as Record<string, unknown>, body);
   fs.mkdirSync(path.dirname(absPath), { recursive: true });
@@ -281,6 +325,131 @@ export function initLivingSpec(
     verifiedAtSha: headSha,
     requirementCount: reqs.length,
     placeholderCount: findLivingSpecPlaceholderReqs(body).length,
+  };
+}
+
+const BOOTSTRAP_IGNORE_RE =
+  /(?:^|\/)(?:test|tests|__tests__|__mocks__|fixtures|testdata|scripts|dist|build|coverage|migrations)\/|(?:\.(?:test|spec|stories|fixture|d)|_test)\.[^./]+$/i;
+
+function inferModuleBucket(relPath: string): { domain: string; trackGlob: string } | null {
+  if (BOOTSTRAP_IGNORE_RE.test(relPath)) return null;
+  const parts = relPath.split('/').filter(Boolean);
+  if (parts.length < 2) return null;
+
+  // Monorepo apps/<app>/src/(modules|features)/<mod>/...
+  if (
+    (parts[0] === 'apps' || parts[0] === 'services') &&
+    parts[2] === 'src' &&
+    (parts[3] === 'modules' || parts[3] === 'features') &&
+    parts[4] &&
+    parts.length >= 6
+  ) {
+    return {
+      domain: sanitizeDomain(parts[4]),
+      trackGlob: `${parts.slice(0, 5).join('/')}/**`,
+    };
+  }
+  // Monorepo packages/<pkg>/... or apps/<app>/...
+  if (
+    (parts[0] === 'packages' || parts[0] === 'apps' || parts[0] === 'services') &&
+    parts[1] &&
+    parts.length >= 3
+  ) {
+    const hasSrc = parts[2] === 'src';
+    return {
+      domain: sanitizeDomain(parts[1]),
+      trackGlob: hasSrc ? `${parts[0]}/${parts[1]}/src/**` : `${parts[0]}/${parts[1]}/**`,
+    };
+  }
+  // Standard repo src/<mod>/..., internal/<mod>/..., cmd/<mod>/..., lib/<mod>/..., app/<mod>/...
+  if (
+    ['src', 'internal', 'cmd', 'lib', 'app', 'pkg'].includes(parts[0]!) &&
+    parts[1] &&
+    parts.length >= 3
+  ) {
+    return {
+      domain: sanitizeDomain(parts[1]),
+      trackGlob: `${parts[0]}/${parts[1]}/**`,
+    };
+  }
+  // Flat src/<file>
+  if (['src', 'lib', 'app'].includes(parts[0]!)) {
+    return { domain: 'core', trackGlob: `${parts[0]}/**` };
+  }
+  return null;
+}
+
+/**
+ * Deterministically bootstraps clean, code-grounded Living Specs (zero placeholders, zero LLM tokens)
+ * for the top hotspot modules ranked by the Repo Map.
+ */
+export function bootstrapLivingSpecs(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  opts: { maxDomains?: number; overwrite?: boolean } = {},
+): BootstrapLivingSpecsResult {
+  const maxDomains = Math.max(1, Math.min(10, opts.maxDomains ?? 3));
+  const map = queryRepoMap(db, paths.worktreeRoot, {
+    maxBytes: 256 * 1024,
+    refresh: true,
+  });
+
+  const buckets = new Map<
+    string,
+    {
+      domain: string;
+      tracks: Set<string>;
+      score: number;
+      files: Array<{ relPath: string; symbols: string[]; score: number }>;
+    }
+  >();
+
+  for (const entry of map.entries) {
+    const bucket = inferModuleBucket(entry.relPath);
+    if (!bucket) continue;
+    const score = (entry.pageRankScore ?? 0) + entry.inDegree * 0.05 + 0.01;
+    const existing = buckets.get(bucket.domain) ?? {
+      domain: bucket.domain,
+      tracks: new Set<string>(),
+      score: 0,
+      files: [],
+    };
+    existing.tracks.add(bucket.trackGlob);
+    existing.score += score;
+    existing.files.push({
+      relPath: entry.relPath,
+      symbols: entry.exports.map((e) => e.name).slice(0, 5),
+      score,
+    });
+    buckets.set(bucket.domain, existing);
+  }
+
+  const top = [...buckets.values()].sort((a, b) => b.score - a.score).slice(0, maxDomains);
+  const created: InitLivingSpecResult[] = [];
+  const skipped: InitLivingSpecResult[] = [];
+
+  for (const item of top) {
+    const sortedFiles = item.files.sort((a, b) => b.score - a.score);
+    const keyModules = sortedFiles.slice(0, 6).map((f) => ({
+      relPath: f.relPath,
+      symbols: f.symbols,
+    }));
+    const res = initLivingSpec(db, paths, {
+      domain: item.domain,
+      title: `${item.domain} Module Specification`,
+      summary: `Code-grounded baseline for \`${item.domain}\` covering ${item.files.length} indexed source file(s). Enrich with concrete business invariants or let \`lt done\` merge task deltas here automatically.`,
+      tracks: [...item.tracks].sort(),
+      keyModules,
+      overwrite: Boolean(opts.overwrite),
+    });
+    if (res.created) created.push(res);
+    else skipped.push(res);
+  }
+
+  return {
+    created,
+    skipped,
+    scannedFiles: map.totalFiles,
   };
 }
 
