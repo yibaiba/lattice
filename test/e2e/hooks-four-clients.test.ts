@@ -11,12 +11,14 @@ import {
   listCheckpoints,
   loadConfig,
   openStateDb,
+  recallRecentSessions,
   resolveRepoPaths,
   rollbackToCheckpoint,
   runHookFast,
   saveConfig,
   saveLesson,
   saveSessionMemory,
+  storeLogOutput,
 } from '@lattice/core';
 
 const tempDirs: string[] = [];
@@ -554,6 +556,118 @@ describe('Unified 4-Client Hook Engine, Doom-Loop Breaker & Cold-Start Latency',
     );
     expect(c1.hookSpecificOutput?.additionalContext ?? '').not.toContain('[Task Scope]');
     expect(c2.hookSpecificOutput?.additionalContext ?? '').toContain('[Task Scope]');
+  });
+
+  it('resets untracked_edits across L0 turns without session_id, prioritizes turn-edited files in Stop summaries, and deduplicates cured commands', () => {
+    const repo = setupRepo();
+    // Pre-existing unrelated dirty WIP files on main
+    fs.writeFileSync(path.join(repo, 'src/legacy-wip.ts'), 'export const old = 1;\n', 'utf8');
+    fs.mkdirSync(path.join(repo, 'src/auth'), { recursive: true });
+
+    // Record duplicate failed->passed command cures
+    const paths = resolveRepoPaths(repo);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      storeLogOutput(db, {
+        command: 'pnpm test auth',
+        output: 'fail 1',
+        exitCode: 1,
+        durationMs: 5,
+      });
+      storeLogOutput(db, { command: 'pnpm test auth', output: 'ok 1', exitCode: 0, durationMs: 5 });
+      storeLogOutput(db, {
+        command: 'pnpm test auth',
+        output: 'fail 2',
+        exitCode: 1,
+        durationMs: 5,
+      });
+      storeLogOutput(db, { command: 'pnpm test auth', output: 'ok 2', exitCode: 0, durationMs: 5 });
+    } finally {
+      db.close();
+    }
+
+    // Turn 1 (no session_id -> shared untracked_edits:repo)
+    runHookFast({
+      event: 'pre_tool',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        tool_name: 'Write',
+        tool_input: { file_path: 'src/auth/turn1.ts', content: 'export const t1 = 1;\n' },
+      }),
+    });
+    fs.writeFileSync(path.join(repo, 'src/auth/turn1.ts'), 'export const t1 = 1;\n', 'utf8');
+    const post1 = JSON.parse(
+      runHookFast({
+        event: 'post_tool',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/auth/turn1.ts' },
+        }),
+      }).stdout,
+    );
+    expect(post1.hookSpecificOutput?.additionalContext ?? '').toContain('[Task Scope]');
+
+    // Stop ends Turn 1 -> captures clean summary with turn1.ts (NOT legacy-wip.ts), deduped decisions, and resets counter
+    runHookFast({
+      event: 'stop',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({}),
+    });
+
+    const dbCheck1 = openStateDb(paths.stateDbPath);
+    let ckpt1Id = '';
+    try {
+      const sessions = recallRecentSessions(dbCheck1, { branch: 'main', limit: 1 });
+      expect(sessions[0]?.summary).toContain('src/auth/turn1.ts');
+      expect(sessions[0]?.summary).not.toContain('src/legacy-wip.ts');
+      expect(sessions[0]?.decisions).toEqual(['Fixed failing command: pnpm test auth']);
+      const ckpts = listCheckpoints(dbCheck1).filter((c) => c.label === 'auto-l0-safety');
+      expect(ckpts.length).toBe(1);
+      ckpt1Id = ckpts[0]!.id;
+    } finally {
+      dbCheck1.close();
+    }
+
+    // Turn 2 (still no session_id) -> gets a fresh pre-edit checkpoint AND fresh [Task Scope] notice!
+    runHookFast({
+      event: 'pre_tool',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        tool_name: 'Write',
+        tool_input: { file_path: 'src/auth/turn2.ts', content: 'export const t2 = 2;\n' },
+      }),
+    });
+    fs.writeFileSync(path.join(repo, 'src/auth/turn2.ts'), 'export const t2 = 2;\n', 'utf8');
+    const post2 = JSON.parse(
+      runHookFast({
+        event: 'post_tool',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/auth/turn2.ts' },
+        }),
+      }).stdout,
+    );
+    const post2Ctx = post2.hookSpecificOutput?.additionalContext ?? '';
+    expect(post2Ctx).toContain('[Task Scope]');
+    expect(post2Ctx).toContain('Pre-edit safety snapshot:');
+
+    const dbCheck2 = openStateDb(paths.stateDbPath);
+    try {
+      const ckpts = listCheckpoints(dbCheck2).filter((c) => c.label === 'auto-l0-safety');
+      expect(ckpts.length).toBe(2);
+      const newest = ckpts.find((c) => c.id !== ckpt1Id);
+      expect(newest).toBeDefined();
+      expect(post2Ctx).toContain(newest!.id);
+    } finally {
+      dbCheck2.close();
+    }
   });
 
   it('executes real CLI fast-path `lt hook` cleanly and fast (in-process engine <20ms, CLI cold-start bounded)', () => {

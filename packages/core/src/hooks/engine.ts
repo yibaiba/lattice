@@ -99,6 +99,7 @@ const FEATURE_BRANCH_RE =
 const DOC_OR_TEXT_RE = /\.(?:md|mdx|txt|rst)$/i;
 const NON_CORE_SCOPE_RE =
   /(?:^|\/)(?:__tests__|__mocks__|fixtures|testdata)\/|(?:\.(?:test|spec|stories|fixture)|_test)\.[^./]+$|\.(?:css|scss|sass|less|styl)$/i;
+const UNTRACKED_SESSION_TTL_MS = 30 * 60 * 1000;
 
 interface UntrackedEditState {
   files: string[];
@@ -116,10 +117,16 @@ function isScopeTrackedSourceFile(relPath: string): boolean {
 }
 
 function readUntrackedState(db: DatabaseSync, key: string): UntrackedEditState {
-  const prev = getCounter(db, key);
-  if (!prev.text) return { files: [], warned: false };
+  const row = db
+    .prepare('SELECT value_text, updated_at FROM runtime_counters WHERE scope_key = ?')
+    .get(key) as { value_text: string; updated_at: string } | undefined;
+  if (!row?.value_text) return { files: [], warned: false };
+  const updatedMs = Date.parse(row.updated_at);
+  if (Number.isFinite(updatedMs) && Date.now() - updatedMs > UNTRACKED_SESSION_TTL_MS) {
+    return { files: [], warned: false };
+  }
   try {
-    const obj = JSON.parse(prev.text) as {
+    const obj = JSON.parse(row.value_text) as {
       files?: unknown;
       warned?: unknown;
       checkpointId?: unknown;
@@ -349,7 +356,7 @@ export function evaluateHookEvent(
 
   switch (input.event) {
     case 'session_start':
-      result = handleSessionStart(db, paths, config, identity, task, resolvedProfile, t0);
+      result = handleSessionStart(db, paths, config, identity, task, resolvedProfile, input, t0);
       break;
     case 'pre_invocation':
       result = handlePreInvocation(db, task, t0);
@@ -403,9 +410,13 @@ function handleSessionStart(
   identity: LocalIdentity,
   task: TaskRecord | null,
   resolvedProfile: ResolvedProfile,
+  input: NormalizedHookInput,
   t0: number,
 ): HookDecision {
   const branch = paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : '';
+  // Start each session with a clean untracked-edit scope tracker so shared-key clients
+  // (e.g. Antigravity without per-turn sessionId) always get a fresh pre-edit safety snapshot.
+  setCounter(db, `untracked_edits:${input.sessionId ?? 'repo'}`, 0, '');
 
   // Passive zero-token AutoDream consolidation when threshold reached
   try {
@@ -1143,13 +1154,18 @@ function collectRecentCuredCommands(db: DatabaseSync, taskId?: string): string[]
     ) as Array<{ command: string; exit_code: number }>;
 
     const failedCmds = new Set<string>();
+    const seenCured = new Set<string>();
     const cured: string[] = [];
     for (const r of rows) {
-      const cmd = r.command.trim().slice(0, 80);
+      const cmd = r.command.replace(/\s+/g, ' ').trim();
+      const displayCmd = cmd.length > 96 ? `${cmd.slice(0, 93)}...` : cmd;
       if (r.exit_code !== 0) {
         failedCmds.add(cmd);
       } else if (failedCmds.has(cmd)) {
-        cured.push(`Fixed failing command: ${cmd}`);
+        if (!seenCured.has(cmd)) {
+          seenCured.add(cmd);
+          cured.push(`Fixed failing command: ${displayCmd}`);
+        }
         failedCmds.delete(cmd);
       }
     }
@@ -1171,6 +1187,8 @@ function handleStop(
   // Zero-harassment on idle / L0 sessions: never block, but silently capture a 1-line
   // session breakpoint when real project files were edited (ignoring harness/IDE scaffolding)
   if (!task || task.rigor === 'L0') {
+    const untrackedKey = `untracked_edits:${input.sessionId ?? 'repo'}`;
+    const untracked = readUntrackedState(db, untrackedKey);
     if (paths.isGitRepo) {
       const clean = isWorkingTreeClean(paths.worktreeRoot);
       const dirtyCode = clean.dirtyFiles.filter(
@@ -1180,10 +1198,11 @@ function handleStop(
           f !== 'opencode.json' &&
           f !== 'AGENTS.md',
       );
-      if (dirtyCode.length > 0) {
+      const sessionFiles = untracked.files.length > 0 ? untracked.files : dirtyCode;
+      if (sessionFiles.length > 0) {
         const branch = getCurrentBranch(paths.worktreeRoot);
         const headSha = getHeadSha(paths.worktreeRoot);
-        const sig = shortHash(`${branch}:${headSha}:${dirtyCode.join(',')}`);
+        const sig = shortHash(`${branch}:${headSha}:${sessionFiles.join(',')}`);
         const key = `l0_autosave:${branch}`;
         const prev = getCounter(db, key);
         if (prev.text !== sig) {
@@ -1194,13 +1213,16 @@ function handleStop(
             branch,
             taskId: task?.id,
             topicKey: `l0:${branch}`,
-            summary: `Edited ${dirtyCode.slice(0, 5).join(', ')}${dirtyCode.length > 5 ? ` (+${dirtyCode.length - 5} more)` : ''} on ${branch}`,
+            summary: `Edited ${sessionFiles.slice(0, 5).join(', ')}${sessionFiles.length > 5 ? ` (+${sessionFiles.length - 5} more)` : ''} on ${branch}`,
             decisions: cured,
             nextStep: 'Review diff and commit changes',
           });
         }
       }
     }
+    // Reset untracked-edit scope tracker on clean L0 turn completion so the next turn
+    // captures a fresh pre-edit safety checkpoint and scope reminder even without a new session_id.
+    setCounter(db, untrackedKey, 0, '');
     return { decision: 'allow', latencyMs: performance.now() - t0 };
   }
   if (task.status !== 'in_progress' && task.status !== 'rework' && task.status !== 'claimed') {
