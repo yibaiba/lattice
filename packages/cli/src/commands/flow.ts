@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Command } from 'commander';
 import {
   archiveTask,
@@ -17,6 +19,7 @@ import {
   listCheckpoints,
   matchGlobList,
   resolveActiveTask,
+  resolveRepoPaths,
   rollbackToCheckpoint,
   runDeterministicGate,
   submitTask,
@@ -65,6 +68,23 @@ export function registerFlowCommands(
           if (active && active.id !== existing.id && !opts.force) {
             throw new Error(
               `Already working on ${active.id} ("${active.title}"). Finish it via 'lt done' or pass --force.`,
+            );
+          }
+          if (
+            [
+              'archived',
+              'merged',
+              'cancelled',
+              'done',
+              'reviewing',
+              'verifying',
+              'merge_ready',
+              'audit_pending',
+            ].includes(existing.status) &&
+            !opts.force
+          ) {
+            throw new Error(
+              `Cannot start task ${existing.id} in status '${existing.status}'. Pass --force to override.`,
             );
           }
           if (existing.rigor === 'L2' && existing.status === 'draft' && !opts.force) {
@@ -120,6 +140,11 @@ export function registerFlowCommands(
         }
 
         // Create + claim a new task from title
+        if (opts.fromDiff && opts.wt) {
+          throw new Error(
+            'Cannot combine --from-diff with --wt (a new worktree starts from HEAD without uncommitted edits in the current tree). Omit --wt to track edits in place, or commit first.',
+          );
+        }
         if (active && !opts.force) {
           throw new Error(
             `Already working on ${active.id} ("${active.title}"). Finish it via 'lt done' or pass --force.`,
@@ -322,9 +347,22 @@ export function registerFlowCommands(
           );
           return;
         }
+        if (task.status === 'cancelled') {
+          throw new Error(`Task ${task.id} was cancelled and cannot be finished.`);
+        }
+        if (task.status === 'escalated') {
+          throw new Error(
+            `Task ${task.id} is escalated after repeated rejections. Architect/human resolution is required before finishing.`,
+          );
+        }
         if (task.status === 'draft') {
           throw new Error(
             `Task ${task.id} is still in 'draft'. Run 'lt spec ready ${task.id}' and 'lt start ${task.id}' first.`,
+          );
+        }
+        if (task.rigor === 'L2' && (task.status === 'ready' || task.status === 'open')) {
+          throw new Error(
+            `L2 task ${task.id} is not claimed yet (status: '${task.status}'). Run 'lt start ${task.id}' first.`,
           );
         }
         if (
@@ -382,8 +420,16 @@ export function registerFlowCommands(
           }
         }
 
+        // Auto-target task's dedicated linked worktree when `lt done <id>` is run from the main repo
+        const effectivePaths =
+          task.worktreePath &&
+          path.resolve(task.worktreePath) !== path.resolve(paths.worktreeRoot) &&
+          fs.existsSync(task.worktreePath)
+            ? resolveRepoPaths(task.worktreePath)
+            : paths;
+
         // 1. Run deterministic gate FIRST (before marking any L1 steps done)
-        const report = runDeterministicGate(db, paths, config, {
+        const report = runDeterministicGate(db, effectivePaths, config, {
           taskId: task.id,
           scoped: Boolean(opts.scoped),
           mutate: Boolean(opts.mutate),
@@ -410,14 +456,14 @@ export function registerFlowCommands(
         if (task.rigor !== 'L2') {
           for (const step of task.steps) {
             if (!step.done) {
-              task = completeStep(db, paths, config, task.id, step.id, actor);
+              task = completeStep(db, effectivePaths, config, task.id, step.id, actor);
               autoCompletedSteps.push(step.id);
             }
           }
         }
 
         // 3. Submit task (L1 -> done, L2 -> reviewing)
-        const submitted = submitTask(db, paths, config, {
+        const submitted = submitTask(db, effectivePaths, config, {
           taskId: task.id,
           actor,
           scoped: Boolean(opts.scoped),
@@ -425,7 +471,7 @@ export function registerFlowCommands(
 
         // 4. L2 stops at reviewing and points to independent audit; L1 archives if not awaiting merge
         if (submitted.rigor === 'L2') {
-          const handoff = finishSessionHandoff(db, paths, config, {
+          const handoff = finishSessionHandoff(db, effectivePaths, config, {
             actor,
             taskId: submitted.id,
             summary:
@@ -447,7 +493,7 @@ export function registerFlowCommands(
           const nextStep = awaitingMerge
             ? `Merge branch '${submitted.branch}' into '${targetBranch}': run 'lt merge-queue' from main repo`
             : `Archive spec delta: lt archive ${submitted.id}`;
-          const handoff = finishSessionHandoff(db, paths, config, {
+          const handoff = finishSessionHandoff(db, effectivePaths, config, {
             actor,
             taskId: submitted.id,
             summary:
@@ -473,8 +519,8 @@ export function registerFlowCommands(
           return;
         }
 
-        const archived = archiveTask(db, paths, config, submitted.id, actor, false);
-        const handoff = finishSessionHandoff(db, paths, config, {
+        const archived = archiveTask(db, effectivePaths, config, submitted.id, actor, false);
+        const handoff = finishSessionHandoff(db, effectivePaths, config, {
           actor,
           taskId: archived.task.id,
           summary:

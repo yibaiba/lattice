@@ -280,4 +280,73 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
       expect(comp.stdout).toContain('undo');
     }
   });
+
+  it('guards terminal task re-start, rejects --from-diff --wt, fails fast on unclaimed L2 done, and auto-targets linked worktree from main repo', () => {
+    const repo = setupRepo();
+
+    // 1. Rejects incompatible --from-diff + --wt
+    const badCombo = runCli(repo, ['start', 'Invalid combo', '--from-diff', '--wt']);
+    expect(badCombo.status).not.toBe(0);
+    expect(`${badCombo.stdout}${badCombo.stderr}`).toContain(
+      'Cannot combine --from-diff with --wt',
+    );
+
+    // 2. Rejects re-starting an archived task without --force
+    const quick = runCliJson<{ task: { id: string } }>(repo, [
+      'start',
+      'One-shot task',
+      '--allow',
+      'src/greet.ts',
+    ]);
+    expect(quick.status).toBe(0);
+    const archivedId = quick.json.task.id;
+    expect(runCli(repo, ['done']).status).toBe(0);
+    const restartArchived = runCli(repo, ['start', archivedId]);
+    expect(restartArchived.status).not.toBe(0);
+    expect(`${restartArchived.stdout}${restartArchived.stderr}`).toContain(
+      `Cannot start task ${archivedId} in status 'archived'`,
+    );
+
+    // 3. Fails fast on unclaimed ready L2 task in `lt done <id>`
+    const l2 = runCliJson<{ id: string }>(repo, [
+      'task',
+      'create',
+      'Unclaimed L2',
+      '--rigor',
+      'L2',
+      '--goal',
+      'Verify fail-fast claim guard.',
+      '--allow',
+      'src/greet.ts',
+      '--step',
+      'Step 1',
+      '--ac',
+      'AC-1:greet returns valid string::node -e "process.exit(0)"',
+    ]);
+    expect(runCli(repo, ['spec', 'ready', l2.json.id]).status).toBe(0);
+    const unclaimedL2Done = runCli(repo, ['done', l2.json.id]);
+    expect(unclaimedL2Done.status).not.toBe(0);
+    expect(`${unclaimedL2Done.stdout}${unclaimedL2Done.stderr}`).toContain('not claimed yet');
+
+    // 4. `lt done <id>` run from MAIN repo auto-targets the task's dedicated linked worktree!
+    const wtStart = runCliJson<{
+      task: { id: string };
+      worktree: { path: string; branch: string };
+    }>(repo, ['start', 'Main-invoked wt finish', '--allow', 'src/other.ts', '--wt']);
+    expect(wtStart.status).toBe(0);
+    const wtTaskId = wtStart.json.task.id;
+    const wtPath = wtStart.json.worktree.path;
+    fs.writeFileSync(path.join(wtPath, 'src/other.ts'), 'export const other = 777;\n', 'utf8');
+    git(wtPath, ['add', 'src/other.ts']);
+    git(wtPath, ['commit', '-m', 'feat: wt commit']);
+
+    // Run `lt done <wtTaskId>` from `repo` (main repo root!), NOT from `wtPath`
+    const doneFromMain = runCliJson<{ mode: string; task: { status: string } }>(repo, [
+      'done',
+      wtTaskId,
+    ]);
+    expect(doneFromMain.status).toBe(0);
+    expect(doneFromMain.json.mode).toBe('awaiting_merge');
+    expect(doneFromMain.json.task.status).toBe('done');
+  });
 });
