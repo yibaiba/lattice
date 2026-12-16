@@ -106,6 +106,7 @@ interface UntrackedEditState {
   warned: boolean;
   checkpointId?: string;
   preEditSnapshot?: boolean;
+  triggerReason?: string;
 }
 
 function isScopeTrackedSourceFile(relPath: string): boolean {
@@ -131,6 +132,7 @@ function readUntrackedState(db: DatabaseSync, key: string): UntrackedEditState {
       warned?: unknown;
       checkpointId?: unknown;
       preEditSnapshot?: unknown;
+      triggerReason?: unknown;
     };
     if (Array.isArray(obj.files)) {
       return {
@@ -138,6 +140,7 @@ function readUntrackedState(db: DatabaseSync, key: string): UntrackedEditState {
         warned: Boolean(obj.warned),
         checkpointId: typeof obj.checkpointId === 'string' ? obj.checkpointId : undefined,
         preEditSnapshot: Boolean(obj.preEditSnapshot),
+        triggerReason: typeof obj.triggerReason === 'string' ? obj.triggerReason : undefined,
       };
     }
   } catch {
@@ -735,18 +738,25 @@ function handlePreTool(
       advisories.push(`[Pitfall Vaccine] ${v.rule}${v.fixPattern ? ` -> ${v.fixPattern}` : ''}`);
     }
 
-    // 7. Silent pre-edit safety checkpoint on first untracked code edit of a session (once per session, ~30ms)
-    // Captures the clean pre-edit tree BEFORE any code mutation lands on disk so `lt rollback` restores cleanly.
+    // 7. Warn-once-then-enforce Task Scope guard + silent pre-edit safety checkpoint on first untracked code edit
     if (
       !task &&
-      paths.isGitRepo &&
       resolvedProfile.mode !== 'quiet' &&
       !isHarnessScaffoldPath(relPath) &&
       !DOC_OR_TEXT_RE.test(relPath)
     ) {
       const untrackedKey = `untracked_edits:${input.sessionId ?? 'repo'}`;
       const state = readUntrackedState(db, untrackedKey);
-      if (!state.checkpointId) {
+      if (state.warned && config.budget.enforceTaskScope && isScopeTrackedSourceFile(relPath)) {
+        const why = state.triggerReason ?? 'This change exceeded the L0 scope threshold.';
+        return applyBypassIfNeeded({
+          decision: 'deny',
+          ruleId: 'require-task-scope',
+          reason: `[Task Scope Required] ${why} Run 'lt start "<title>" --from-diff' to anchor a scoped task & spec before further core-source edits (or set budget.enforceTaskScope: false / LATTICE_BYPASS=1).`,
+          latencyMs: performance.now() - t0,
+        });
+      }
+      if (paths.isGitRepo && !state.checkpointId) {
         try {
           const ckpt = createCheckpoint(db, paths, { label: 'auto-l0-safety' });
           state.checkpointId = ckpt.id;
@@ -929,15 +939,17 @@ function handlePostTool({
             : hitLargeEdit
               ? `Large edit in ${relPath} (${churnLines} lines changed >= ${lineThreshold}) without an active task.`
               : `Edited ${parsed.files.length} source files without an active task (${parsed.files.slice(0, 3).join(', ')}).`;
+          parsed.triggerReason = triggerMsg;
           const ckptPrefix = parsed.preEditSnapshot
             ? 'Pre-edit safety snapshot'
             : 'Safety snapshot saved';
           const ckptMsg = parsed.checkpointId
             ? ` ${ckptPrefix}: ${parsed.checkpointId} (rollback: 'lt undo ${parsed.checkpointId} --apply').`
             : '';
-          notices.push(
-            `[Task Scope] ${triggerMsg}${ckptMsg} Anchor scope & PR brief anytime via 'lt start "<title>" --from-diff'.`,
-          );
+          const nextStepMsg = config.budget.enforceTaskScope
+            ? ` Next untracked core-source edit will be blocked — run 'lt start "<title>" --from-diff' now.`
+            : ` Anchor scope & PR brief anytime via 'lt start "<title>" --from-diff'.`;
+          notices.push(`[Task Scope] ${triggerMsg}${ckptMsg}${nextStepMsg}`);
         }
         writeUntrackedState(db, untrackedKey, parsed);
       }

@@ -60,6 +60,7 @@ export const BudgetConfigSchema = z
     defaultClaimTtlSec: z.number().int().positive().default(1800),
     taskScopeFileThreshold: z.number().int().min(0).default(3),
     taskScopeLineThreshold: z.number().int().min(0).default(120),
+    enforceTaskScope: z.boolean().default(true),
   })
   .default({});
 

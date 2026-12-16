@@ -703,6 +703,110 @@ describe('Unified 4-Client Hook Engine, Doom-Loop Breaker & Cold-Start Latency',
     expect(regAfter.repos.some((r) => r.path === fs.realpathSync(repo))).toBe(true);
   });
 
+  it('enforces warn-once-then-deny task scope on follow-up core-source edits, allows tests/docs/claimed tasks, and honors enforceTaskScope=false', () => {
+    const repo = setupRepo();
+    fs.mkdirSync(path.join(repo, 'src/auth'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src/auth/login.ts'), 'export const login = 1;\n', 'utf8');
+
+    // 1. Trigger soft [Task Scope] warning on first high-risk edit
+    const postWarn = JSON.parse(
+      runHookFast({
+        event: 'post_tool',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-enforce',
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/auth/login.ts' },
+        }),
+      }).stdout,
+    );
+    expect(postWarn.hookSpecificOutput?.additionalContext ?? '').toContain(
+      'Next untracked core-source edit will be blocked',
+    );
+
+    // 2. Follow-up core-source edit without an active task is DENIED by PreToolUse
+    const denied = JSON.parse(
+      runHookFast({
+        event: 'pre_tool',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-enforce',
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/next.ts', content: 'export const x = 2;\n' },
+        }),
+      }).stdout,
+    );
+    expect(denied.hookSpecificOutput?.permissionDecision).toBe('deny');
+    expect(denied.hookSpecificOutput?.permissionDecisionReason ?? '').toContain(
+      'lt start "<title>" --from-diff',
+    );
+
+    // 3. Test files and docs are NEVER blocked by require-task-scope
+    const testAllowed = JSON.parse(
+      runHookFast({
+        event: 'pre_tool',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-enforce',
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/next.test.ts', content: 'export const t = 1;\n' },
+        }),
+      }).stdout,
+    );
+    expect(testAllowed.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+
+    // 4. Setting budget.enforceTaskScope = false reverts to warn-only (allows core-source edit)
+    const paths = resolveRepoPaths(repo);
+    const cfg = loadConfig(paths);
+    cfg.budget.enforceTaskScope = false;
+    saveConfig(paths, cfg);
+    const allowedWhenOff = JSON.parse(
+      runHookFast({
+        event: 'pre_tool',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-enforce',
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/next.ts', content: 'export const x = 2;\n' },
+        }),
+      }).stdout,
+    );
+    expect(allowedWhenOff.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+
+    // 5. Re-enable enforceTaskScope and claim an active task -> edit is immediately allowed
+    cfg.budget.enforceTaskScope = true;
+    saveConfig(paths, cfg);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      const task = createTask(db, paths, cfg, {
+        title: 'Auth work',
+        rigor: 'L1',
+        allow: ['src/**'],
+        actor: 'dev-1',
+      });
+      claimTask(db, paths, cfg, { taskId: task.id, actor: 'dev-1' });
+    } finally {
+      db.close();
+    }
+    const allowedWithTask = JSON.parse(
+      runHookFast({
+        event: 'pre_tool',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({
+          session_id: 'ses-enforce',
+          tool_name: 'Write',
+          tool_input: { file_path: 'src/next.ts', content: 'export const x = 2;\n' },
+        }),
+      }).stdout,
+    );
+    expect(allowedWithTask.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
   it('executes real CLI fast-path `lt hook` cleanly and fast (in-process engine <20ms, CLI cold-start bounded)', () => {
     const repo = setupRepo();
     // 1. Measure real CLI process invocation
