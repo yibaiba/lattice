@@ -26,7 +26,12 @@ import { abortConflict, rebaseTask, resolveConflict, type RebaseConflict } from 
 import type { RelayTarget } from './relay.js';
 import { controlPlanePathsForWorktree } from './worktree-paths.js';
 
-export { listWorkflowTasks, getMergeTargetBranch, listMergeableTasks } from './merge-plan.js';
+export {
+  listWorkflowTasks,
+  getMergeTargetBranch,
+  listMergeableTasks,
+  isAwaitingMerge,
+} from './merge-plan.js';
 
 const DIRTY_PATH_PREVIEW = 4;
 

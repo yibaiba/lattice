@@ -475,7 +475,7 @@ function handleSessionStart(
     );
     if (resolvedProfile.mode !== 'quiet' && branch && FEATURE_BRANCH_RE.test(branch)) {
       lines.push(
-        `BranchHint: On feature branch '${branch}' with no active task — run 'lt task create "<title>" --from-diff --claim' to anchor task scope & PR brief.`,
+        `BranchHint: On feature branch '${branch}' with no active task — run 'lt start "<title>" --from-diff' to anchor task scope & PR brief.`,
       );
     }
   }
@@ -919,10 +919,10 @@ function handlePostTool({
             ? 'Pre-edit safety snapshot'
             : 'Safety snapshot saved';
           const ckptMsg = parsed.checkpointId
-            ? ` ${ckptPrefix}: ${parsed.checkpointId} (rollback: 'lt rollback ${parsed.checkpointId} --apply').`
+            ? ` ${ckptPrefix}: ${parsed.checkpointId} (rollback: 'lt undo ${parsed.checkpointId} --apply').`
             : '';
           notices.push(
-            `[Task Scope] ${triggerMsg}${ckptMsg} Anchor scope & PR brief anytime via 'lt task create "<title>" --from-diff --claim'.`,
+            `[Task Scope] ${triggerMsg}${ckptMsg} Anchor scope & PR brief anytime via 'lt start "<title>" --from-diff'.`,
           );
         }
         writeUntrackedState(db, untrackedKey, parsed);
@@ -1120,10 +1120,14 @@ function handleSubagentStop(
     return { decision: 'allow', latencyMs: performance.now() - t0 };
   }
   const { added } = getAddedDiffLines(paths.worktreeRoot, task.baseSha ?? 'HEAD');
-  const lazy = scanLinesForLaziness(added, config, {
-    mode: 'pre_edit',
-    taskAllowRules: task.allowRules,
-  });
+  const lazy = scanLinesForLaziness(
+    added.filter((line) => !isHarnessScaffoldPath(line.file)),
+    config,
+    {
+      mode: 'pre_edit',
+      taskAllowRules: task.allowRules,
+    },
+  );
   const block = lazy.issues.find((i) => i.severity === 'block');
   if (block) {
     return applyBypassIfNeeded({
@@ -1241,10 +1245,14 @@ function handleStop(
   // 2. Check diff for lazy stubs/skips/fake tests
   if (paths.isGitRepo) {
     const { added } = getAddedDiffLines(paths.worktreeRoot, task.baseSha ?? 'HEAD');
-    const lazy = scanLinesForLaziness(added, config, {
-      mode: 'gate',
-      taskAllowRules: task.allowRules,
-    });
+    const lazy = scanLinesForLaziness(
+      added.filter((line) => !isHarnessScaffoldPath(line.file)),
+      config,
+      {
+        mode: 'gate',
+        taskAllowRules: task.allowRules,
+      },
+    );
     for (const issue of lazy.issues.filter((i) => i.severity === 'block').slice(0, 3)) {
       gaps.push(`${issue.ruleId} at ${issue.file ?? ''}:${issue.line ?? ''}: ${issue.message}`);
     }

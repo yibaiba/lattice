@@ -12,11 +12,11 @@ const CLI_AGENTS_MD_SNIPPET = `${LATTICE_MARKER_START}
 ## Lattice Harness
 
 This repository uses **Lattice** (progressive CLI + real-time Hooks + 3 Skills; zero always-on MCP overhead).
+- Daily 3-verb loop: \`lt start "<title>"\` (or \`lt start <taskId>\` / \`--from-diff\` / \`--wt\`) → implement → \`lt done\` (or \`--scoped\` on dirty trees); instant safety rollback: \`lt undo --apply\`.
 - Ground before editing: \`lt map [query]\` / \`lt slice <file#symbol>\` / \`lt blast <file#symbol>\`.
-- Task sizing: tiny 1–2 file fixes stay L0; for new features, refactors, or 3+ file changes, load \`lattice-spec\` to create/claim an L1 task before coding.
-- Autopilot & work queue: \`lt next\` / \`lt task ready\` / \`lt status\`.
-- Follow micro-steps, never leave stubs/TODOs/skipped or fake tests, and pass \`lt gate <id>\` before submitting.
-- On repeated identical errors, stop blind edits: run \`lt mem search <query>\` / \`lt diff\` / \`lt rollback\`.
+- Task sizing: tiny 1–2 file fixes stay L0; for features, refactors, or 3+ core source files, run \`lt start\` (or load \`lattice-spec\` for multi-task DAGs / L2 specs).
+- Follow micro-steps, never leave stubs/TODOs/skipped or fake tests, and pass \`lt done\` / \`lt gate\` before finishing.
+- On repeated identical errors, stop blind edits: run \`lt mem search <query>\` / \`lt diff\` / \`lt undo\`.
 - Load skills on demand: \`lattice-spec\` (draft & validate specs/DAGs), \`lattice-dev\` (implement, wave, gate), \`lattice-audit\` (independent review & verify).
 ${LATTICE_MARKER_END}`;
 
@@ -48,7 +48,7 @@ Use this skill whenever designing a feature, refactoring a module, bootstrapping
    - If scope, edge cases, acceptance criteria, or architectural trade-offs are ambiguous, ask focused questions first instead of silently guessing or writing \`TODO\`/\`TBD\` placeholders.
 3. **Author Grounded Specs (Baseline Living Spec, Change Spec, or Multi-Task DAG)**
    - **Existing undocumented module**: bootstrap its Living Spec baseline via \`lt spec init <domain> --tracks "src/..." --req "REQ-<DOMAIN>-01:<title>::<real Given/When/Then invariant>"\` (never leave default \`Given precondition\` template placeholders un-filled).
-   - **Single change (L1 default, L2 for risky/cross-module/multi-agent work)**: call \`lt task create "<title>" --rigor L1|L2 --domain <name> --goal "..." --allow "..." --step "..." --ac "AC-1:<text>::<verifyCmd>" --context-common "file#symbol"\` (add \`--strict\` for L2 and structured OpenSpec \`### ADDED\` / \`### MODIFIED\` / \`### REMOVED\` \`REQ-*\` deltas via \`--delta-file\`). If edits already started without a task, retroactively anchor them via \`lt task create "<title>" --from-diff --claim\`.
+   - **Single change (L1 default, L2 for risky/cross-module/multi-agent work)**: call \`lt start "<title>" --allow "..."\` for fast L1 work, or \`lt task create "<title>" --rigor L1|L2 --domain <name> --goal "..." --allow "..." --step "..." --ac "AC-1:<text>::<verifyCmd>" --context-common "file#symbol"\` (add \`--strict\` for L2 and structured OpenSpec \`### ADDED\` / \`### MODIFIED\` / \`### REMOVED\` \`REQ-*\` deltas via \`--delta-file\`). If edits already started without a task, retroactively anchor them via \`lt start "<title>" --from-diff\`.
    - **Multi-task DAG plan**: when breaking work into 2+ coordinated tasks, write a declarative YAML plan and validate/apply atomically via \`lt plan preview <plan.yaml>\` → \`lt plan apply <plan.yaml>\` (rejects dependency cycles and previews conflict-free parallel waves).
    - If you directly edit \`.lattice/specs/changes/<taskId>.md\` on disk while drafting, ALWAYS run \`lt spec sync <taskId>\` to refresh SQLite and \`specHash\`.
 4. **Mechanically Validate & Lock**
@@ -68,10 +68,10 @@ Follow this disciplined loop for any feature, refactor, or bugfix (use \`lt next
 1. **Ground First (Zero Hallucination)**
    - Run \`lt map [query]\` and \`lt slice <file#symbol>\` to inspect real paths and exported symbols before writing code.
    - Recall relevant history via 3-layer progressive disclosure: \`lt mem search <query>\` → \`lt mem timeline <id>\` → \`lt mem get <id>\`, and pin durable project truths with \`lt mem set <key> <value>\`.
-2. **Right-Size Rigor (No Over-Ceremony)**
-   - **L0 Quick**: tiny hotfix; skip spec creation, still run \`lt gate\`. If an L0 edit grows into 3+ files or touches sensitive paths, Lattice auto-saves a safety checkpoint and you can promote it anytime with \`lt task create "<title>" --from-diff --claim\`.
-   - **L1 Change** (default): draft & validate change spec (\`lattice-spec\`) with \`allow/deny\` globs, atomic steps, and runnable ACs; claim via \`lt task claim <id>\`.
-   - **L2 Rigorous**: architect locks spec via \`lt spec ready <id>\`, then implementer claims in an isolated worktree (\`lt wt create <id>\`).
+2. **Right-Size Rigor (3-Verb Golden Path)**
+   - **L0 Quick**: tiny 1–2 file hotfix; skip spec creation, finish via \`lt done\`. If edits grow to 3+ core files, 120+ lines, or touch sensitive paths, Lattice auto-saves a pre-edit safety checkpoint (\`lt undo --apply\`) and you can promote anytime with \`lt start "<title>" --from-diff\`.
+   - **L1 Change** (default): \`lt start "<title>"\` (or \`lt start <taskId>\`, add \`--wt\` for an isolated worktree) → implement → \`lt done\` (runs gate, completes steps, submits, archives Delta, and saves session memory; use \`lt done --scoped\` if the branch has unrelated dirty WIP).
+   - **L2 Rigorous**: architect locks spec via \`lt spec ready <id>\`, implementer starts via \`lt start <id> --wt\`, completes micro-steps, and runs \`lt done\` (gates + submits for independent \`lt review\` / \`lt relay\`).
 3. **Execute Micro-Steps Cleanly**
    - Work one step at a time (\`lt task step <id> <stepId>\`). Never write truncation placeholders (\`// ... existing code\`), unimplemented stubs, \`.skip()\` tests, or tautological assertions.
    - Run long builds/tests via \`lt run <cmd...>\` so full logs stay in SQLite FTS5 instead of polluting context (\`lt log search <runId> <q>\` / \`lt log read <runId>\`).

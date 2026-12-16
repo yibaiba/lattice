@@ -2,6 +2,9 @@ export type CompletionShell = 'zsh' | 'bash' | 'pwsh';
 
 const TOP_LEVEL_COMMANDS: ReadonlyArray<readonly [string, string]> = [
   ['init', 'Initialize Lattice in the current repository'],
+  ['start', 'Start work: claim a task ID or create & claim a scoped L1 task'],
+  ['done', 'Finish work: run gate, submit, archive (L1), and save session memory'],
+  ['undo', 'Preview or reversibly restore the latest safety/gate checkpoint'],
   ['next', 'Show single highest-priority next action'],
   ['status', 'Show repo or cross-repo status'],
   ['mode', 'Toggle AIMD harness mode (auto|quiet|strict)'],

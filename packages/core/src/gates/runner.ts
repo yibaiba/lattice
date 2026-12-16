@@ -136,8 +136,9 @@ export function runDeterministicGate(
     issues.push(...scanAddedLinesForSecrets(added));
   }
 
-  // 6. Anti-laziness & anti-fake-test scan
-  const lazy = scanLinesForLaziness(added, config, {
+  // 6. Anti-laziness & anti-fake-test scan (exclude harness scaffold files like .lattice/stream.jsonl so past gate logs never self-trigger)
+  const nonScaffoldAdded = added.filter((line) => !isHarnessScaffoldPath(line.file));
+  const lazy = scanLinesForLaziness(nonScaffoldAdded, config, {
     mode: 'gate',
     taskAllowRules: task?.allowRules ?? [],
   });

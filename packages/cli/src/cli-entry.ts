@@ -140,6 +140,7 @@ import {
 import { startLatticeMcpStdio } from '@lattice/mcp';
 import { startWarRoomServer } from '@lattice/ui';
 import { openCtx, printOut } from './cli-context.js';
+import { registerFlowCommands } from './commands/flow.js';
 import { registerPlan } from './commands/plan.js';
 import { registerWave } from './commands/wave.js';
 import { registerMergeQueue } from './commands/merge-queue.js';
@@ -844,6 +845,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
     });
 
   const globals = { globalCwd, globalJson };
+  registerFlowCommands(program, globals);
   registerPlan(program, globals);
   registerWave(program, globals);
   registerMergeQueue(program, globals);

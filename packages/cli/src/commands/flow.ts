@@ -1,0 +1,581 @@
+import type { Command } from 'commander';
+import {
+  archiveTask,
+  claimTask,
+  collectDiffTaskSeed,
+  completeStep,
+  computeBlastRadius,
+  createManagedWorktree,
+  createTask,
+  finishSessionHandoff,
+  getMergeTargetBranch,
+  getNextStep,
+  getTaskById,
+  isAwaitingMerge,
+  isHarnessScaffoldPath,
+  isWorkingTreeClean,
+  listCheckpoints,
+  matchGlobList,
+  resolveActiveTask,
+  rollbackToCheckpoint,
+  runDeterministicGate,
+  submitTask,
+  type Rigor,
+} from '@lattice/core';
+import { openCtx, printOut, type CliGlobals } from '../cli-context.js';
+
+export function registerFlowCommands(
+  program: Command,
+  { globalJson, globalCwd }: CliGlobals,
+): void {
+  // --- 1. lt start <title-or-taskId> ---
+  program
+    .command('start <target>')
+    .description(
+      'Start work in one step: claim an existing task ID or create & claim a new scoped L1 task',
+    )
+    .option(
+      '--from-diff [baseRef]',
+      'Retroactively scope a new task from current git diff & untracked files',
+    )
+    .option(
+      '--from-blast <ref...>',
+      'Auto-populate allow globs & context refs from `lt blast <file#symbol>`',
+    )
+    .option('--blast-depth <n>', 'BFS hop depth when using --from-blast (1-5)', '2')
+    .option('--allow <glob...>', 'Allowed path globs')
+    .option('--deny <glob...>', 'Forbidden path globs')
+    .option('--rigor <rigor>', 'Rigor level for new task: L0|L1|L2 (default L1)')
+    .option('--domain <name>', 'Target Living Spec domain')
+    .option('--goal <text>', 'Task goal statement')
+    .option('--step <title...>', 'Atomic micro-steps')
+    .option('--ac <spec...>', 'Acceptance criteria in "ID:text[::verifyCmd]" format')
+    .option('--strict', 'Enforce allow globs as hard blocks', false)
+    .option('--wt', 'Create and attach an isolated Git worktree for this task', false)
+    .option('--force', 'Override existing active task or draft/claim guards', false)
+    .option('--actor <actor>', 'Actor override')
+    .action((target: string, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const actor = (opts.actor as string | undefined) ?? identity.actor;
+        const active = resolveActiveTask(db, paths, actor);
+        const existing = getTaskById(db, target);
+
+        if (existing) {
+          if (active && active.id !== existing.id && !opts.force) {
+            throw new Error(
+              `Already working on ${active.id} ("${active.title}"). Finish it via 'lt done' or pass --force.`,
+            );
+          }
+          if (existing.rigor === 'L2' && existing.status === 'draft' && !opts.force) {
+            throw new Error(
+              `L2 task ${existing.id} is still in 'draft'. Validate & lock it via 'lt spec ready ${existing.id}' first.`,
+            );
+          }
+
+          let wtInfo: { path: string; branch: string } | undefined;
+          if (opts.wt) {
+            const wt = createManagedWorktree(db, paths, config, {
+              taskId: existing.id,
+              role: 'implementer',
+              actor,
+            });
+            wtInfo = { path: wt.path, branch: wt.branch };
+          }
+
+          const claimed = claimTask(db, paths, config, {
+            taskId: existing.id,
+            actor,
+            modelFamily: identity.modelFamily,
+            force: Boolean(opts.force),
+            worktreePath: wtInfo?.path,
+            branch: wtInfo?.branch,
+          });
+
+          let dirtyTip = '';
+          if (!wtInfo && !paths.isLinkedWorktree && paths.isGitRepo) {
+            const { dirtyFiles } = isWorkingTreeClean(paths.worktreeRoot);
+            const unrelated = dirtyFiles.filter(
+              (f) =>
+                !isHarnessScaffoldPath(f) &&
+                (claimed.task.allowGlobs.length === 0 ||
+                  !matchGlobList(f, claimed.task.allowGlobs)),
+            );
+            if (unrelated.length > 0) {
+              dirtyTip = `\n  Tip: ${unrelated.length} pre-existing dirty file(s) outside allow globs — use 'lt wt create ${claimed.task.id}' or finish with 'lt done --scoped'.`;
+            }
+          }
+
+          printOut(
+            { mode: 'claimed', task: claimed.task, worktree: wtInfo ?? null },
+            globalJson(),
+            `Started ${claimed.task.id} (${claimed.task.rigor}, ${claimed.task.status}): ${claimed.task.title}` +
+              (wtInfo ? `\n  worktree: ${wtInfo.path} (branch: ${wtInfo.branch})` : '') +
+              (claimed.fileCollisions.length > 0
+                ? `\n  ⚠️ File scope overlaps: ${claimed.fileCollisions.map((c) => c.taskId).join(', ')}`
+                : '') +
+              dirtyTip,
+          );
+          return;
+        }
+
+        // Create + claim a new task from title
+        if (active && !opts.force) {
+          throw new Error(
+            `Already working on ${active.id} ("${active.title}"). Finish it via 'lt done' or pass --force.`,
+          );
+        }
+
+        const allowSet = new Set<string>((opts.allow as string[] | undefined) ?? []);
+        const commonSet = new Set<string>();
+        const blastRefs = (opts.fromBlast as string[] | undefined) ?? [];
+        const blastDepth = Number.parseInt(String(opts.blastDepth ?? '2'), 10);
+        const blastNotes: string[] = [];
+        for (const ref of blastRefs) {
+          const rep = computeBlastRadius(db, paths, config, ref, {
+            depth: Number.isFinite(blastDepth) ? blastDepth : 2,
+          });
+          if (!rep.exists) throw new Error(`--from-blast target not found: ${ref}`);
+          for (const g of rep.suggestedAllowGlobs) allowSet.add(g);
+          for (const c of rep.suggestedContextRefs) commonSet.add(c);
+          blastNotes.push(`${ref} (+${rep.suggestedAllowGlobs.length} allow)`);
+        }
+
+        let diffNote = '';
+        let diffBaseSha: string | null | undefined;
+        let goal = opts.goal as string | undefined;
+        if (opts.fromDiff) {
+          const explicitBase = typeof opts.fromDiff === 'string' ? opts.fromDiff : undefined;
+          const seed = collectDiffTaskSeed(paths, explicitBase);
+          for (const g of seed.allowGlobs) allowSet.add(g);
+          for (const c of seed.contextRefs) commonSet.add(c);
+          diffBaseSha = seed.baseSha;
+          if (!goal) {
+            goal = `Retroactively scoped from ${seed.files.length} changed file(s) relative to ${seed.baseRef}: ${target}`;
+          }
+          diffNote = `${seed.files.length} file(s) vs ${seed.baseRef}`;
+        }
+
+        const rigor = (opts.rigor as Rigor | undefined) ?? 'L1';
+        const acs = ((opts.ac as string[] | undefined) ?? []).map((raw, idx) => {
+          const [left, verify] = raw.split('::');
+          const colonIdx = (left ?? '').indexOf(':');
+          const id = colonIdx > 0 ? left!.slice(0, colonIdx).trim() : `AC-${idx + 1}`;
+          const text = colonIdx > 0 ? left!.slice(colonIdx + 1).trim() : (left ?? raw).trim();
+          return { id, text, kind: 'functional' as const, verify: verify?.trim() || undefined };
+        });
+        const steps = ((opts.step as string[] | undefined) ?? []).map((s, idx) => ({
+          id: `S${idx + 1}`,
+          title: s,
+        }));
+        if (steps.length === 0 && rigor !== 'L0') {
+          steps.push({ id: 'S1', title: `Implement and verify: ${target}` });
+        }
+
+        let task = createTask(db, paths, config, {
+          title: target,
+          rigor,
+          domain: opts.domain as string | undefined,
+          baseSha: diffBaseSha,
+          goal: goal ?? target,
+          allow: allowSet.size > 0 ? [...allowSet] : undefined,
+          deny: opts.deny as string[] | undefined,
+          strictBoundary: Boolean(opts.strict),
+          steps,
+          acs,
+          context: commonSet.size > 0 ? { common: [...commonSet] } : undefined,
+          actor,
+        });
+
+        let wtInfo: { path: string; branch: string } | undefined;
+        let claimed = false;
+        if (rigor !== 'L2' || opts.force) {
+          if (opts.wt) {
+            const wt = createManagedWorktree(db, paths, config, {
+              taskId: task.id,
+              role: 'implementer',
+              actor,
+            });
+            wtInfo = { path: wt.path, branch: wt.branch };
+          }
+          task = claimTask(db, paths, config, {
+            taskId: task.id,
+            actor,
+            modelFamily: identity.modelFamily,
+            force: Boolean(opts.force),
+            baseSha: diffBaseSha ?? undefined,
+            worktreePath: wtInfo?.path,
+            branch: wtInfo?.branch,
+          }).task;
+          claimed = true;
+        }
+
+        let dirtyTip = '';
+        if (!wtInfo && !opts.fromDiff && !paths.isLinkedWorktree && paths.isGitRepo) {
+          const { dirtyFiles } = isWorkingTreeClean(paths.worktreeRoot);
+          const unrelated = dirtyFiles.filter(
+            (f) =>
+              !isHarnessScaffoldPath(f) &&
+              (task.allowGlobs.length === 0 || !matchGlobList(f, task.allowGlobs)),
+          );
+          if (unrelated.length > 0) {
+            dirtyTip = `\n  Tip: ${unrelated.length} pre-existing dirty file(s) in working tree — use '--from-diff' to adopt them, '--wt' for an isolated worktree, or finish with 'lt done --scoped'.`;
+          }
+        }
+
+        const nextHint =
+          rigor === 'L2' && !claimed
+            ? `\n  Next: edit/validate ${task.specPath ?? task.id}, then run 'lt spec ready ${task.id}' and 'lt start ${task.id}'.`
+            : `\n  Next: implement changes, then run 'lt done' (or 'lt undo' to preview rollback).`;
+
+        printOut(
+          {
+            mode: claimed ? 'created_and_claimed' : 'created_draft',
+            task,
+            worktree: wtInfo ?? null,
+          },
+          globalJson(),
+          `Started ${task.id} (${task.rigor}, ${task.status}): ${task.title}` +
+            (task.specPath ? `\n  spec: ${task.specPath}` : '') +
+            (diffNote ? `\n  from-diff: ${diffNote}` : '') +
+            (blastNotes.length > 0 ? `\n  from-blast: ${blastNotes.join('; ')}` : '') +
+            (wtInfo ? `\n  worktree: ${wtInfo.path} (branch: ${wtInfo.branch})` : '') +
+            dirtyTip +
+            nextHint,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  // --- 2. lt done [taskId] ---
+  program
+    .command('done [taskId]')
+    .description(
+      'Finish work in one step: run gate, submit, archive (L1 on target branch), and save session memory',
+    )
+    .option(
+      '--scoped',
+      'Restrict diff/hygiene checks to task allow globs (excludes unrelated dirty WIP)',
+      false,
+    )
+    .option('--mutate', 'Include isolated diff mutation probe during gate', false)
+    .option('--no-archive', 'Skip folding OpenSpec delta and archiving L1 task')
+    .option('--summary <text>', 'Custom session summary')
+    .option('--actor <actor>', 'Actor override')
+    .action((taskId: string | undefined, opts) => {
+      const { paths, config, identity, db } = openCtx(globalCwd());
+      try {
+        const actor = (opts.actor as string | undefined) ?? identity.actor;
+        let task = taskId ? getTaskById(db, taskId) : resolveActiveTask(db, paths, actor);
+        if (taskId && !task) throw new Error(`Task not found: ${taskId}`);
+
+        // L0 graceful wrap-up when no active task exists
+        if (!task) {
+          const report = runDeterministicGate(db, paths, config, {
+            quick: true,
+            actor,
+          });
+          if (!report.passed) {
+            printOut(
+              { mode: 'l0_failed', report },
+              globalJson(),
+              `FAIL L0 gate ${report.id} (${report.issues.length} issue(s))\n` +
+                report.issues
+                  .map(
+                    (i) =>
+                      `  [${i.severity.toUpperCase()}] (${i.ruleId}) ${i.message}${i.file ? ` @ ${i.file}` : ''}`,
+                  )
+                  .join('\n'),
+            );
+            process.exitCode = 1;
+            return;
+          }
+          const summary =
+            (opts.summary as string | undefined)?.trim() ||
+            `Completed L0 changes (${report.touchedFiles.length} file(s))`;
+          const handoff = finishSessionHandoff(db, paths, config, {
+            actor,
+            summary,
+            nextStep: 'Review diff and commit changes',
+          });
+          const scopeTip =
+            report.touchedFiles.length >= 3
+              ? `\n  Tip: ${report.touchedFiles.length} files changed — anchor scope & PR brief anytime via 'lt start "<title>" --from-diff'.`
+              : '';
+          printOut(
+            { mode: 'l0_done', report, session: handoff.session },
+            globalJson(),
+            `Done (L0 quick gate passed, ${report.touchedFiles.length} file(s)). Session saved: ${handoff.session.id}${scopeTip}`,
+          );
+          return;
+        }
+
+        const targetBranch = getMergeTargetBranch(paths);
+
+        // Idempotent handling for already-completed / post-submit states
+        if (task.status === 'archived') {
+          printOut(
+            { mode: 'already_archived', task },
+            globalJson(),
+            `Already archived: ${task.id}`,
+          );
+          return;
+        }
+        if (task.status === 'draft') {
+          throw new Error(
+            `Task ${task.id} is still in 'draft'. Run 'lt spec ready ${task.id}' and 'lt start ${task.id}' first.`,
+          );
+        }
+        if (
+          task.status === 'reviewing' ||
+          task.status === 'verifying' ||
+          task.status === 'audit_pending'
+        ) {
+          printOut(
+            { mode: 'awaiting_audit', task },
+            globalJson(),
+            `Task ${task.id} is in '${task.status}'. Next: lt review ${task.id} --approve (or lt verify ${task.id} --approve).`,
+          );
+          return;
+        }
+        if (
+          task.status === 'merged' ||
+          (task.status === 'done' && !isAwaitingMerge(task, targetBranch))
+        ) {
+          if (opts.archive === false) {
+            printOut(
+              { mode: 'already_done', task },
+              globalJson(),
+              `Task ${task.id} is already '${task.status}'.`,
+            );
+            return;
+          }
+          const archived = archiveTask(db, paths, config, task.id, actor, false);
+          printOut(
+            { mode: 'archived', task: archived.task, specMerge: archived.specMerge },
+            globalJson(),
+            `Archived ${archived.task.id}${
+              archived.specMerge.mergedSpecPath
+                ? ` (merged +${archived.specMerge.addedCount}/~${archived.specMerge.modifiedCount}/-${archived.specMerge.removedCount} into ${archived.specMerge.mergedSpecPath})`
+                : ''
+            }`,
+          );
+          return;
+        }
+        if (task.status === 'done' && isAwaitingMerge(task, targetBranch)) {
+          printOut(
+            { mode: 'awaiting_merge', task, targetBranch },
+            globalJson(),
+            `Task ${task.id} is done on branch '${task.branch}'. Run 'lt merge-queue' from the main repo to merge into '${targetBranch}'.`,
+          );
+          return;
+        }
+
+        // L2 strict enforcement: never auto-complete unfinished steps
+        if (task.rigor === 'L2') {
+          const incomplete = getNextStep(task);
+          if (incomplete) {
+            throw new Error(
+              `L2 task ${task.id} still has unfinished micro-step ${incomplete.id} ("${incomplete.title}"). Mark it complete via 'lt task step ${task.id} ${incomplete.id}' first.`,
+            );
+          }
+        }
+
+        // 1. Run deterministic gate FIRST (before marking any L1 steps done)
+        const report = runDeterministicGate(db, paths, config, {
+          taskId: task.id,
+          scoped: Boolean(opts.scoped),
+          mutate: Boolean(opts.mutate),
+          actor,
+        });
+        if (!report.passed) {
+          printOut(
+            { mode: 'gate_failed', task, report },
+            globalJson(),
+            `FAIL gate ${report.id} for ${task.id} (${report.durationMs}ms, ${report.issues.length} issue(s))\n` +
+              report.issues
+                .map(
+                  (i) =>
+                    `  [${i.severity.toUpperCase()}] (${i.ruleId}) ${i.message}${i.file ? ` @ ${i.file}` : ''}${i.logRunId ? ` [log:${i.logRunId}]` : ''}`,
+                )
+                .join('\n'),
+          );
+          process.exitCode = 1;
+          return;
+        }
+
+        // 2. For L1/L0 tasks, auto-complete remaining micro-steps ONLY after gate passed
+        const autoCompletedSteps: string[] = [];
+        if (task.rigor !== 'L2') {
+          for (const step of task.steps) {
+            if (!step.done) {
+              task = completeStep(db, paths, config, task.id, step.id, actor);
+              autoCompletedSteps.push(step.id);
+            }
+          }
+        }
+
+        // 3. Submit task (L1 -> done, L2 -> reviewing)
+        const submitted = submitTask(db, paths, config, {
+          taskId: task.id,
+          actor,
+          scoped: Boolean(opts.scoped),
+        });
+
+        // 4. L2 stops at reviewing and points to independent audit; L1 archives if not awaiting merge
+        if (submitted.rigor === 'L2') {
+          const handoff = finishSessionHandoff(db, paths, config, {
+            actor,
+            taskId: submitted.id,
+            summary:
+              (opts.summary as string | undefined)?.trim() ||
+              `Gated & submitted L2 task ${submitted.id}: ${submitted.title}`,
+            nextStep: `Independent review: lt review ${submitted.id} --approve (or lt relay ${submitted.id} --to <client> --mode review)`,
+          });
+          printOut(
+            { mode: 'submitted_l2', task: submitted, report, session: handoff.session },
+            globalJson(),
+            `PASS gate ${report.id} -> submitted ${submitted.id} (${submitted.status})` +
+              `\n  Next: lt review ${submitted.id} --approve (or lt relay ${submitted.id} --to <client> --mode review)`,
+          );
+          return;
+        }
+
+        const awaitingMerge = isAwaitingMerge(submitted, targetBranch);
+        if (awaitingMerge || opts.archive === false) {
+          const nextStep = awaitingMerge
+            ? `Merge branch '${submitted.branch}' into '${targetBranch}': run 'lt merge-queue' from main repo`
+            : `Archive spec delta: lt archive ${submitted.id}`;
+          const handoff = finishSessionHandoff(db, paths, config, {
+            actor,
+            taskId: submitted.id,
+            summary:
+              (opts.summary as string | undefined)?.trim() ||
+              `Completed ${submitted.id}: ${submitted.title}`,
+            nextStep,
+          });
+          printOut(
+            {
+              mode: awaitingMerge ? 'awaiting_merge' : 'submitted_l1',
+              task: submitted,
+              report,
+              autoCompletedSteps,
+              session: handoff.session,
+            },
+            globalJson(),
+            `PASS gate ${report.id} -> ${submitted.id} (${submitted.status})` +
+              (autoCompletedSteps.length > 0
+                ? `\n  steps completed: ${autoCompletedSteps.join(', ')}`
+                : '') +
+              `\n  Next: ${nextStep}`,
+          );
+          return;
+        }
+
+        const archived = archiveTask(db, paths, config, submitted.id, actor, false);
+        const handoff = finishSessionHandoff(db, paths, config, {
+          actor,
+          taskId: archived.task.id,
+          summary:
+            (opts.summary as string | undefined)?.trim() ||
+            `Completed & archived ${archived.task.id}: ${archived.task.title}`,
+          nextStep: 'Run `lt next` for the next task or `lt pr` to export PR summary',
+        });
+
+        printOut(
+          {
+            mode: 'archived',
+            task: archived.task,
+            report,
+            autoCompletedSteps,
+            specMerge: archived.specMerge,
+            session: handoff.session,
+          },
+          globalJson(),
+          `Done ${archived.task.id} (gate ${report.id} PASS -> archived)` +
+            (autoCompletedSteps.length > 0
+              ? `\n  steps completed: ${autoCompletedSteps.join(', ')}`
+              : '') +
+            (archived.specMerge.mergedSpecPath
+              ? `\n  spec merged: +${archived.specMerge.addedCount}/~${archived.specMerge.modifiedCount}/-${archived.specMerge.removedCount} into ${archived.specMerge.mergedSpecPath}`
+              : '') +
+            `\n  session: ${handoff.session.id}`,
+        );
+      } finally {
+        db.close();
+      }
+    });
+
+  // --- 3. lt undo [checkpointId] ---
+  program
+    .command('undo [checkpointId]')
+    .description(
+      'Preview or reversibly restore the latest safety/gate checkpoint (dry-run by default; pass --apply to restore)',
+    )
+    .option('--apply', 'Apply rollback (auto-saves a reversible pre-rollback backup first)', false)
+    .option('--list', 'List recent checkpoints available for undo', false)
+    .action((checkpointId: string | undefined, opts) => {
+      const { paths, identity, db } = openCtx(globalCwd());
+      try {
+        const active = resolveActiveTask(db, paths, identity.actor);
+        const taskCkpts = active ? listCheckpoints(db, active.id, 5) : [];
+        const recent = taskCkpts.length > 0 ? taskCkpts : listCheckpoints(db, undefined, 5);
+
+        if (opts.list) {
+          printOut(
+            recent,
+            globalJson(),
+            recent.length === 0
+              ? 'No checkpoints recorded.'
+              : recent
+                  .map(
+                    (c) =>
+                      `${c.id} [${c.label}]${c.taskId ? ` (${c.taskId})` : ''} @ ${c.createdAt}`,
+                  )
+                  .join('\n'),
+          );
+          return;
+        }
+
+        const targetId = checkpointId ?? recent[0]?.id;
+        if (!targetId) {
+          throw new Error(
+            "No checkpoints found to undo. Lattice auto-saves 'auto-l0-safety' before untracked edits and 'green-gate' after passing gates.",
+          );
+        }
+
+        const res = rollbackToCheckpoint(db, paths, targetId, Boolean(opts.apply));
+        const previewLines: string[] = [
+          `${res.applied ? 'APPLIED' : 'PREVIEW'} undo -> ${res.target.id} [${res.target.label}] @ ${res.target.createdAt}`,
+          `  restore=${res.filesRestored.length}, remove=${res.filesRemoved.length}`,
+        ];
+        const sampleChanges = [
+          ...res.filesRestored.map((f) => `M ${f}`),
+          ...res.filesRemoved.map((f) => `D ${f}`),
+        ].slice(0, 10);
+        if (sampleChanges.length > 0) {
+          previewLines.push(`  files: ${sampleChanges.join(', ')}`);
+        }
+        if (res.applied && res.safetyCheckpoint) {
+          previewLines.push(
+            `  backup: ${res.safetyCheckpoint.id} (revert this undo: 'lt undo ${res.safetyCheckpoint.id} --apply')`,
+          );
+        } else if (!res.applied) {
+          previewLines.push(`  Apply: lt undo ${res.target.id} --apply`);
+          if (recent.length > 1) {
+            previewLines.push(
+              `  Recent: ${recent
+                .slice(0, 3)
+                .map((c) => `${c.id}(${c.label})`)
+                .join(', ')}`,
+            );
+          }
+        }
+
+        printOut(res, globalJson(), previewLines.join('\n'));
+      } finally {
+        db.close();
+      }
+    });
+}

@@ -132,11 +132,18 @@ lt init --auto --git-hooks
 - **验收与出 PR 描述**：“帮我审查一下刚才的改动、跑一下变异测试并写份 PR 说明”
 - **沉淀历史教训**：“记住这个坑，以后类似项目都别再犯”
 
-文档后文列出的 `lt ...` 命令主要供 AI 自动调用，也支持人工按需手动执行（平时手动最常敲的通常是 `lt ui` 打开控制台或 `lt next` 查看下一步）：
+日常命令行闭环收口为 **3 个高频动词**（AI 会自动调用，人工也随时可用）：
+
+```bash
+lt start "Add token rotation"      # 一步创建并领取作用域 L1 任务（也支持传已有任务 ID / --from-diff / --wt）
+lt done                            # 一键门禁 + 提交 + 归档规格增量（L1）并保存会话记忆（脏工作区可加 --scoped）
+lt undo --apply                    # 一键无损回滚到最近的动手前或绿灯安全快照（不加 --apply 先预览）
+```
+
+其他常用入口（本地看板、下一步提示、PR 描述导出）：
 
 ```bash
 lt next               # 查看当前推荐执行的下一步操作
-lt gate               # 运行完整门禁检查（加 --mutate 附带变异测试）
 lt pr --out pr.md     # 导出包含规格变更、门禁与审查记录的 PR 描述
 lt ui                 # 启动本地控制台（默认 http://127.0.0.1:4173）
 ```
@@ -152,14 +159,10 @@ lt map auth
 # 追踪符号引用与跨包影响范围
 lt blast src/auth/token.ts#verifyToken
 
-# 基于影响面自动填充允许修改路径与上下文切片
-lt task create "Add refresh token rotation" --from-blast src/auth/token.ts#verifyToken
-lt task claim <taskId>
-
-# 或者先写代码、后补任务：从当前 Git diff 一键反推边界并领取任务
-lt task create "Fix share race condition" --from-diff --claim
-
-lt gate <taskId> --mutate
+# 基于影响面或当前已有 Git diff 一步建任务并领取
+lt start "Add refresh token rotation" --from-blast src/auth/token.ts#verifyToken
+lt start "Fix share race condition" --from-diff
+lt done --mutate
 ```
 
 ### 2. 项目记忆与错误经验管理

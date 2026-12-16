@@ -132,11 +132,18 @@ Once initialized, **you do not need to memorize CLI commands or explicitly menti
 - **Verify & draft PR**: `"Review these changes, run mutation checks, and draft a PR summary"`
 - **Save a lesson**: `"Remember this pitfall across future projects so we do not hit it again"`
 
-The `lt ...` commands documented below are primarily invoked by agents and can also be run directly when needed (manually, most developers only run `lt ui` or `lt next`):
+The everyday CLI loop compresses into **3 verbs** (agents run these automatically; humans can invoke them anytime):
+
+```bash
+lt start "Add token rotation"      # Create & claim a scoped L1 task (or pass an existing task ID / --from-diff / --wt)
+lt done                            # Gate, submit, fold spec delta (L1), and save session memory (add --scoped on dirty WIP)
+lt undo --apply                    # Instantly revert to the latest pre-edit or green-gate safety snapshot
+```
+
+Other handy commands (`lt ui` for the local dashboard, `lt next` for the single next action, `lt pr` for PR summaries):
 
 ```bash
 lt next               # Show the single highest-priority next action
-lt gate               # Run deterministic gate checks (add --mutate for mutation testing)
 lt pr --out pr.md     # Export a PR description with spec delta, gate, and review trail
 lt ui                 # Open the local dashboard (default http://127.0.0.1:4173)
 ```
@@ -152,14 +159,10 @@ lt map auth
 # Trace references and cross-package impact for a symbol
 lt blast src/auth/token.ts#verifyToken
 
-# Create a task with allowed paths and context slices populated from blast radius
-lt task create "Add refresh token rotation" --from-blast src/auth/token.ts#verifyToken
-lt task claim <taskId>
-
-# Or retroactively scope & claim an already-started diff (code first, track later)
-lt task create "Fix share race condition" --from-diff --claim
-
-lt gate <taskId> --mutate
+# Create & claim a task directly from blast radius or an already-started diff
+lt start "Add refresh token rotation" --from-blast src/auth/token.ts#verifyToken
+lt start "Fix share race condition" --from-diff
+lt done --mutate
 ```
 
 ### 2. Shared Memory & Lessons
