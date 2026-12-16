@@ -22,13 +22,17 @@ import {
 } from '../specs/index.js';
 import { otherReservations, selectActiveTask, timedClaims } from '../store/active.js';
 import { saveLesson } from '../memory/index.js';
+import { isHarnessScaffoldPath } from '../gates/boundary.js';
 import { checkGateInputs } from '../gates/inputs.js';
 import { eventTransaction, appendEvent, getTaskById, listAllTasks } from '../store/index.js';
 import {
   getCurrentBranch,
   getHeadSha,
   globsMightOverlap,
+  isWorkingTreeClean,
+  matchGlobList,
   nowIso,
+  runGit,
   shortId,
   type RepoPaths,
 } from '../util/index.js';
@@ -295,6 +299,58 @@ export function cancelTask(
       throw new Error(
         `Task ${task.id} is actively claimed by '${task.assignee}'. Only the assignee, admin/architect, or --force may cancel it.`,
       );
+    }
+
+    // Prevent cancelling active tasks as a shortcut to bypass Stop Gate after real code edits/commits
+    if (ACTIVE_STATUSES.has(task.status) && paths.isGitRepo) {
+      const cwd =
+        task.worktreePath && fs.existsSync(task.worktreePath)
+          ? task.worktreePath
+          : paths.worktreeRoot;
+      const headSha = getHeadSha(cwd);
+      const committedFiles: string[] = [];
+      const isNonCodeHarnessFile = (f: string) =>
+        isHarnessScaffoldPath(f) || f === 'AGENTS.md' || f === '.mcp.json' || f === 'opencode.json';
+      if (task.baseSha && headSha !== 'UNBORN' && headSha !== task.baseSha) {
+        const ahead = runGit(cwd, ['rev-list', '--count', `${task.baseSha}..HEAD`]);
+        const aheadCount = ahead.ok ? Number.parseInt(ahead.stdout.trim(), 10) : 0;
+        if (aheadCount > 0) {
+          const diffRes = runGit(cwd, ['diff', '--name-only', `${task.baseSha}..HEAD`]);
+          if (diffRes.ok) {
+            for (const raw of diffRes.stdout.split(/\r?\n/)) {
+              const f = raw.trim();
+              if (f && !isNonCodeHarnessFile(f)) committedFiles.push(f);
+            }
+          }
+        }
+      }
+      const dirtyAll = isWorkingTreeClean(cwd).dirtyFiles.filter((f) => !isNonCodeHarnessFile(f));
+      const dirtyFiles =
+        task.allowGlobs.length > 0
+          ? dirtyAll.filter((f) => matchGlobList(f, task.allowGlobs))
+          : dirtyAll;
+
+      if (committedFiles.length > 0 || dirtyFiles.length > 0) {
+        if (!params.force) {
+          const parts: string[] = [];
+          if (committedFiles.length > 0) {
+            parts.push(
+              `${committedFiles.length} committed file(s) since base ${task.baseSha!.slice(0, 8)}`,
+            );
+          }
+          if (dirtyFiles.length > 0) {
+            parts.push(`${dirtyFiles.length} uncommitted file(s)`);
+          }
+          throw new Error(
+            `Refusing to cancel active task ${task.id} with real code changes (${parts.join(', ')}). Finish it via 'lt done ${task.id}' instead, or pass --force --reason "<why>" if you are genuinely discarding this work.`,
+          );
+        }
+        if (!params.reason || !params.reason.trim()) {
+          throw new Error(
+            `Cancelling active task ${task.id} with real code changes requires an explicit --reason "<why>" alongside --force.`,
+          );
+        }
+      }
     }
 
     appendEvent(db, paths.streamPath, config.syncMode, {
@@ -983,6 +1039,7 @@ export function archiveTask(
   taskId: string,
   actor: string,
   force = false,
+  fallbackDomain?: string | null,
 ) {
   const task = getTaskById(db, taskId);
   if (!task) throw new Error(`Task not found: ${taskId}`);
@@ -1010,7 +1067,7 @@ export function archiveTask(
   const integrated = !issue && isIntegrated(paths, task);
   if (!force && !integrated)
     throw new Error(`Cannot archive ${taskId} before merge. Run 'lt merge-queue'.`);
-  const specMerge = mergeAndArchiveChangeSpec(paths, task.id, task.domain);
+  const specMerge = mergeAndArchiveChangeSpec(paths, task.id, fallbackDomain ?? task.domain);
   appendEvent(db, paths.streamPath, config.syncMode, {
     type: 'task.archived',
     taskId: task.id,

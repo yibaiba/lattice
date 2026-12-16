@@ -3,8 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
-import { initProject } from '@lattice/adapters';
-import { createCheckpoint, openStateDb, resolveRepoPaths } from '@lattice/core';
+import { detectRepoProfile, initProject } from '@lattice/adapters';
+import {
+  createCheckpoint,
+  evaluateHookEvent,
+  initLivingSpec,
+  loadConfig,
+  loadLocalIdentity,
+  openStateDb,
+  resolveRepoPaths,
+} from '@lattice/core';
 
 const tempDirs: string[] = [];
 const BIN_PATH = path.resolve(import.meta.dirname, '../../packages/cli/dist/bin.js');
@@ -348,5 +356,302 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     expect(doneFromMain.status).toBe(0);
     expect(doneFromMain.json.mode).toBe('awaiting_merge');
     expect(doneFromMain.json.task.status).toBe('done');
+  });
+
+  it('guides L1 Stop Gate to single-command lt done (or --scoped) and keeps L2 step checks strict', () => {
+    const repo = setupRepo();
+
+    // 1. L1 task with committed change -> Stop Gate recommends `lt done <id>` without separate S1/lt gate noise
+    const startRes = runCliJson<{ task: { id: string } }>(repo, [
+      'start',
+      'Upgrade onboarding flow',
+      '--allow',
+      'src/greet.ts',
+    ]);
+    expect(startRes.status).toBe(0);
+    const l1Id = startRes.json.task.id;
+
+    fs.writeFileSync(
+      path.join(repo, 'src/greet.ts'),
+      'export function greet(name: string): string { return `Welcome, ${name}!`; }\n',
+      'utf8',
+    );
+    git(repo, ['add', 'src/greet.ts']);
+    git(repo, ['commit', '-m', 'feat: welcome onboarding']);
+
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    const identity = loadLocalIdentity(paths);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      const stop1 = evaluateHookEvent(db, paths, config, identity, {
+        client: 'antigravity',
+        event: 'stop',
+      });
+      expect(stop1.decision).toBe('block');
+      expect(stop1.ruleId).toBe('stop-quality-gate');
+      expect(stop1.reason).toContain(`lt done ${l1Id}`);
+      expect(stop1.reason).toContain('do not cancel');
+      expect(stop1.reason).not.toContain('Unfinished micro-step S1');
+      expect(stop1.reason).not.toContain(`lt gate ${l1Id}`);
+
+      // 2. When unrelated dirty WIP exists outside allowGlobs, Stop Gate recommends `--scoped`
+      fs.writeFileSync(path.join(repo, 'src/other.ts'), 'export const other = 999;\n', 'utf8');
+      const stopScoped = evaluateHookEvent(db, paths, config, identity, {
+        client: 'antigravity',
+        event: 'stop',
+      });
+      expect(stopScoped.decision).toBe('block');
+      expect(stopScoped.reason).toContain(`lt done ${l1Id} --scoped`);
+    } finally {
+      db.close();
+    }
+
+    // Finish L1 cleanly with --scoped so we can test L2 next
+    expect(runCli(repo, ['done', l1Id, '--scoped']).status).toBe(0);
+    git(repo, ['checkout', '--', 'src/other.ts']);
+
+    // 3. L2 task keeps strict explicit micro-step guidance alongside `lt done <id>`
+    const l2Create = runCliJson<{ id: string }>(repo, [
+      'task',
+      'create',
+      'Strict L2 work',
+      '--rigor',
+      'L2',
+      '--goal',
+      'Ensure L2 stop gate requires explicit micro-step completion.',
+      '--allow',
+      'src/greet.ts',
+      '--step',
+      'Implement strict L2 logic',
+      '--ac',
+      'AC-1:greet returns string::node -e "process.exit(0)"',
+    ]);
+    expect(runCli(repo, ['spec', 'ready', l2Create.json.id]).status).toBe(0);
+    expect(runCli(repo, ['start', l2Create.json.id]).status).toBe(0);
+
+    const db2 = openStateDb(paths.stateDbPath);
+    try {
+      const stopL2 = evaluateHookEvent(db2, paths, config, identity, {
+        client: 'claude',
+        event: 'stop',
+      });
+      expect(stopL2.decision).toBe('block');
+      expect(stopL2.reason).toContain(`lt task step ${l2Create.json.id} S1`);
+      expect(stopL2.reason).toContain(`lt done ${l2Create.json.id}`);
+    } finally {
+      db2.close();
+    }
+  });
+
+  it('blocks cancelling active tasks with real edits/commits unless --force --reason is provided', () => {
+    const repo = setupRepo();
+
+    // 1. Active task with NO edits can still be cancelled cleanly without --force
+    const emptyStart = runCliJson<{ task: { id: string } }>(repo, ['start', 'Mistaken task']);
+    expect(emptyStart.status).toBe(0);
+    const emptyCancel = runCli(repo, ['task', 'cancel', emptyStart.json.task.id]);
+    expect(emptyCancel.status).toBe(0);
+
+    // 2. Active task with uncommitted edits -> rejected without --force
+    const dirtyStart = runCliJson<{ task: { id: string } }>(repo, [
+      'start',
+      'Dirty edit task',
+      '--allow',
+      'src/greet.ts',
+    ]);
+    expect(dirtyStart.status).toBe(0);
+    const dirtyId = dirtyStart.json.task.id;
+    fs.writeFileSync(
+      path.join(repo, 'src/greet.ts'),
+      'export function greet(name: string): string { return `Yo ${name}`; }\n',
+      'utf8',
+    );
+    const blockedDirty = runCli(repo, ['task', 'cancel', dirtyId]);
+    expect(blockedDirty.status).not.toBe(0);
+    expect(`${blockedDirty.stdout}${blockedDirty.stderr}`).toContain(`lt done ${dirtyId}`);
+
+    // 3. Committed change after baseSha -> rejected without --force, and --force without --reason is also rejected
+    git(repo, ['add', 'src/greet.ts']);
+    git(repo, ['commit', '-m', 'feat: real committed change']);
+    const blockedCommitted = runCli(repo, ['task', 'cancel', dirtyId]);
+    expect(blockedCommitted.status).not.toBe(0);
+    expect(`${blockedCommitted.stdout}${blockedCommitted.stderr}`).toContain('committed file(s)');
+
+    const forceNoReason = runCli(repo, ['task', 'cancel', dirtyId, '--force']);
+    expect(forceNoReason.status).not.toBe(0);
+    expect(`${forceNoReason.stdout}${forceNoReason.stderr}`).toContain('--reason');
+
+    // 4. Explicit --force --reason succeeds for genuinely discarded work
+    const forceWithReason = runCliJson<{ id: string; status: string }>(repo, [
+      'task',
+      'cancel',
+      dirtyId,
+      '--force',
+      '--reason',
+      'Superseded prototype discarded after design review',
+    ]);
+    expect(forceWithReason.status).toBe(0);
+    expect(forceWithReason.json.status).toBe('cancelled');
+  });
+
+  it('tiers Node default gate commands (fast static/unit on L1+L2, full test on L2 when fast gates exist)', () => {
+    const repoFastAndFull = makeTempDir('lt-tier-fast-');
+    fs.writeFileSync(
+      path.join(repoFastAndFull, 'package.json'),
+      JSON.stringify({
+        name: 'fullstack',
+        scripts: {
+          'check-types': 'tsc --noEmit',
+          lint: 'eslint .',
+          test: 'node scripts/heavy-test.mjs',
+        },
+      }),
+      'utf8',
+    );
+    const prof1 = detectRepoProfile(repoFastAndFull);
+    expect(prof1.suggestedCommands.find((c) => c.name === 'typecheck')?.requiredFor).toEqual([
+      'L1',
+      'L2',
+    ]);
+    expect(prof1.suggestedCommands.find((c) => c.name === 'lint')?.requiredFor).toEqual([
+      'L1',
+      'L2',
+    ]);
+    expect(prof1.suggestedCommands.find((c) => c.name === 'test')?.requiredFor).toEqual(['L2']);
+
+    const repoWithUnit = makeTempDir('lt-tier-unit-');
+    fs.writeFileSync(
+      path.join(repoWithUnit, 'package.json'),
+      JSON.stringify({
+        name: 'with-unit',
+        scripts: {
+          typecheck: 'tsc --noEmit',
+          'test:unit': 'vitest run',
+          test: 'playwright test',
+        },
+      }),
+      'utf8',
+    );
+    const prof2 = detectRepoProfile(repoWithUnit);
+    expect(prof2.suggestedCommands.find((c) => c.name === 'test-unit')?.requiredFor).toEqual([
+      'L1',
+      'L2',
+    ]);
+    expect(prof2.suggestedCommands.find((c) => c.name === 'test')?.requiredFor).toEqual(['L2']);
+
+    const repoTestOnly = makeTempDir('lt-tier-only-');
+    fs.writeFileSync(
+      path.join(repoTestOnly, 'package.json'),
+      JSON.stringify({
+        name: 'test-only',
+        scripts: { test: 'vitest run' },
+      }),
+      'utf8',
+    );
+    const prof3 = detectRepoProfile(repoTestOnly);
+    expect(prof3.suggestedCommands.find((c) => c.name === 'test')?.requiredFor).toEqual([
+      'L1',
+      'L2',
+    ]);
+  });
+
+  it('auto-matches Living Spec domain on lt start and folds lt done --delta back into Living Spec', () => {
+    const repo = setupRepo();
+    fs.mkdirSync(path.join(repo, 'src/auth'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src/auth/login.ts'),
+      'export function login(user: string): boolean { return user.length > 0; }\n',
+      'utf8',
+    );
+    git(repo, ['add', 'src/auth/login.ts']);
+    git(repo, ['commit', '-m', 'feat: add auth module']);
+
+    // Seed an auth Living Spec tracking src/auth/**
+    const paths = resolveRepoPaths(repo);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      initLivingSpec(db, paths, {
+        domain: 'auth',
+        tracks: ['src/auth/**'],
+        requirements: [
+          {
+            id: 'REQ-AUTH-01',
+            title: 'Non-empty username',
+            body: 'Login MUST reject empty usernames.',
+          },
+        ],
+      });
+    } finally {
+      db.close();
+    }
+
+    // 1. Edit src/auth/login.ts and run `lt start --from-diff` WITHOUT --domain -> auto-binds `auth`
+    fs.writeFileSync(
+      path.join(repo, 'src/auth/login.ts'),
+      'export function login(user: string, attempts = 0): boolean { return user.length > 0 && attempts < 5; }\n',
+      'utf8',
+    );
+    const started = runCliJson<{
+      task: { id: string; domain: string | null; context: { common: string[] } };
+      autoMatchedDomain: { domain: string; relPath: string } | null;
+    }>(repo, ['start', 'Add login rate limit', '--from-diff']);
+    expect(started.status).toBe(0);
+    expect(started.json.task.domain).toBe('auth');
+    expect(started.json.autoMatchedDomain?.domain).toBe('auth');
+    expect(started.json.task.context.common).toContain('.lattice/specs/auth.md');
+
+    git(repo, ['add', 'src/auth/login.ts']);
+    git(repo, ['commit', '-m', 'feat(auth): limit failed login attempts']);
+
+    // 2. Finish via `lt done --delta` -> folds REQ-AUTH-02 straight into `.lattice/specs/auth.md`!
+    const done = runCliJson<{
+      mode: string;
+      specMerge: { mergedSpecPath: string | null; addedCount: number };
+    }>(repo, [
+      'done',
+      started.json.task.id,
+      '--delta',
+      'REQ-AUTH-02:Rate limit login::Login MUST reject callers after 5 failed attempts.',
+    ]);
+    expect(done.status).toBe(0);
+    expect(done.json.mode).toBe('archived');
+    expect(done.json.specMerge.addedCount).toBe(1);
+    expect(done.json.specMerge.mergedSpecPath).toContain('auth.md');
+
+    const livingContent = fs.readFileSync(path.join(repo, '.lattice/specs/auth.md'), 'utf8');
+    expect(livingContent).toContain('REQ-AUTH-01');
+    expect(livingContent).toContain('REQ-AUTH-02');
+    expect(livingContent).toContain('Login MUST reject callers after 5 failed attempts.');
+
+    // 3. Title-only auto-match when starting before editing files
+    const byTitle = runCliJson<{
+      task: { id: string; domain: string | null };
+      autoMatchedDomain: { domain: string; matchedBy: string } | null;
+    }>(repo, ['start', 'Refine auth session timeout']);
+    expect(byTitle.status).toBe(0);
+    expect(byTitle.json.task.domain).toBe('auth');
+    expect(byTitle.json.autoMatchedDomain?.matchedBy).toBe('title');
+    expect(runCli(repo, ['task', 'cancel', byTitle.json.task.id]).status).toBe(0);
+
+    // 4. `lt done --delta` without any matching domain fails fast
+    const noDomainStart = runCliJson<{ task: { id: string } }>(repo, [
+      'start',
+      'Unrelated helper tweak',
+      '--allow',
+      'src/other.ts',
+    ]);
+    expect(noDomainStart.status).toBe(0);
+    fs.writeFileSync(path.join(repo, 'src/other.ts'), 'export const other = 43;\n', 'utf8');
+    git(repo, ['add', 'src/other.ts']);
+    git(repo, ['commit', '-m', 'chore: tweak other']);
+    const noDomainDelta = runCli(repo, [
+      'done',
+      noDomainStart.json.task.id,
+      '--delta',
+      'REQ-MISC-1:Something::Should fail without domain',
+    ]);
+    expect(noDomainDelta.status).not.toBe(0);
+    expect(`${noDomainDelta.stdout}${noDomainDelta.stderr}`).toContain('Cannot fold --delta');
   });
 });

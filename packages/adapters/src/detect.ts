@@ -167,12 +167,23 @@ export function detectRepoProfile(repoRoot: string): DetectedRepoProfile {
             requiredFor: ['L1', 'L2'],
           });
         }
+        if (scripts['test:unit']) {
+          suggestedCommands.push({
+            name: 'test-unit',
+            cmd: run('test:unit'),
+            timeoutSec: 120,
+            requiredFor: ['L1', 'L2'],
+          });
+        }
         if (scripts.test) {
+          // Tier full `test` to L2 when fast static/unit gates already guard L1,
+          // preventing heavy integration/build suites from blocking quick L1 `lt done`.
+          const hasFastL1Gate = Boolean(typecheckScript || scripts.lint || scripts['test:unit']);
           suggestedCommands.push({
             name: 'test',
             cmd: run('test'),
             timeoutSec: 120,
-            requiredFor: ['L1', 'L2'],
+            requiredFor: hasFastL1Gate ? ['L2'] : ['L1', 'L2'],
           });
         }
       }

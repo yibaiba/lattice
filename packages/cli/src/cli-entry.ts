@@ -757,7 +757,11 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--actor <actor>', 'Actor')
     .option('--role <role>', 'Role', 'implementer')
     .option('--reason <text>', 'Cancellation reason')
-    .option('--force', 'Force cancel even if claimed by another actor or already terminal', false)
+    .option(
+      '--force',
+      'Force cancel even if active with code changes (requires --reason), claimed by another actor, or already terminal',
+      false,
+    )
     .action((taskId: string, opts) => {
       const { paths, config, identity, db } = openCtx(globalCwd());
       try {

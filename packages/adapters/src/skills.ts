@@ -12,10 +12,10 @@ const CLI_AGENTS_MD_SNIPPET = `${LATTICE_MARKER_START}
 ## Lattice Harness
 
 This repository uses **Lattice** (progressive CLI + real-time Hooks + 3 Skills; zero always-on MCP overhead).
-- Daily 3-verb loop: \`lt start "<title>"\` (or \`lt start <taskId>\` / \`--from-diff\` / \`--wt\`) → implement → \`lt done\` (or \`--scoped\` on dirty trees); instant safety rollback: \`lt undo --apply\`.
+- Daily 3-verb loop: \`lt start "<title>"\` (or \`lt start <taskId>\` / \`--from-diff\` / \`--wt\`) → implement → \`lt done\` (add \`--scoped\` on dirty trees, \`--delta "REQ-ID:Title::Body"\` to fold invariants into Living Specs); instant rollback: \`lt undo --apply\`.
 - Ground before editing: \`lt map [query]\` / \`lt slice <file#symbol>\` / \`lt blast <file#symbol>\`.
 - Task sizing: tiny 1–2 file fixes stay L0; for features, refactors, or 3+ core source files, run \`lt start\` (or load \`lattice-spec\` for multi-task DAGs / L2 specs).
-- Follow micro-steps, never leave stubs/TODOs/skipped or fake tests, and pass \`lt done\` / \`lt gate\` before finishing.
+- Follow micro-steps, never leave stubs/TODOs/skipped or fake tests, and finish via \`lt done\` (never \`lt task cancel\` completed work).
 - On repeated identical errors, stop blind edits: run \`lt mem search <query>\` / \`lt diff\` / \`lt undo\`.
 - Load skills on demand: \`lattice-spec\` (draft & validate specs/DAGs), \`lattice-dev\` (implement, wave, gate), \`lattice-audit\` (independent review & verify).
 ${LATTICE_MARKER_END}`;
@@ -70,7 +70,7 @@ Follow this disciplined loop for any feature, refactor, or bugfix (use \`lt next
    - Recall relevant history via 3-layer progressive disclosure: \`lt mem search <query>\` → \`lt mem timeline <id>\` → \`lt mem get <id>\`, and pin durable project truths with \`lt mem set <key> <value>\`.
 2. **Right-Size Rigor (3-Verb Golden Path)**
    - **L0 Quick**: tiny 1–2 file hotfix; skip spec creation, finish via \`lt done\`. If edits grow to 3+ core files, 120+ lines, or touch sensitive paths, Lattice auto-saves a pre-edit safety checkpoint (\`lt undo --apply\`) and you can promote anytime with \`lt start "<title>" --from-diff\`.
-   - **L1 Change** (default): \`lt start "<title>"\` (or \`lt start <taskId>\`, add \`--wt\` for an isolated worktree) → implement → \`lt done\` (runs gate, completes steps, submits, archives Delta, and saves session memory; use \`lt done --scoped\` if the branch has unrelated dirty WIP).
+   - **L1 Change** (default): \`lt start "<title>"\` (auto-matches Living Spec \`domain\` by tracks/title; add \`--from-diff\` or \`--wt\`) → implement → \`lt done\` (runs gate, completes steps, submits, archives Delta, and saves session memory; use \`--scoped\` if the branch has unrelated dirty WIP, or \`--delta "REQ-ID:Title::Body"\` to fold new invariants into the Living Spec). Never use \`lt task cancel\` to bypass gates after committing real changes.
    - **L2 Rigorous**: architect locks spec via \`lt spec ready <id>\`, implementer starts via \`lt start <id> --wt\`, completes micro-steps, and runs \`lt done\` (gates + submits for independent \`lt review\` / \`lt relay\`).
 3. **Execute Micro-Steps Cleanly**
    - Work one step at a time (\`lt task step <id> <stepId>\`). Never write truncation placeholders (\`// ... existing code\`), unimplemented stubs, \`.skip()\` tests, or tautological assertions.

@@ -14,6 +14,7 @@ import {
 import { getTaskById } from '../store/stream.js';
 import {
   getHeadSha,
+  globsMightOverlap,
   matchGlobList,
   normalizeRelPath,
   parseFrontmatter,
@@ -29,7 +30,12 @@ import {
   type ParsedDelta,
 } from './archive.js';
 import { getChangeFilePath, readChangeDocument } from './change.js';
-import { checkStaleSpecs, indexLivingSpecs, type StaleSpecReport } from './stale.js';
+import {
+  checkStaleSpecs,
+  indexLivingSpecs,
+  listLivingSpecFiles,
+  type StaleSpecReport,
+} from './stale.js';
 
 export interface InitLivingSpecRequirement {
   id?: string;
@@ -1007,4 +1013,166 @@ export function validateChangeSpec(
       },
     },
   };
+}
+
+export interface LivingSpecDomainMatch {
+  domain: string;
+  relPath: string;
+  matchedCount: number;
+  matchedBy: 'tracks' | 'title';
+}
+
+/**
+ * Matches candidate file paths / globs (and optionally a task title) against existing
+ * Living Specs (`.lattice/specs/*.md`) so `lt start` and `lt done` can bind a domain
+ * automatically without requiring manual `--domain`.
+ */
+export function matchLivingSpecDomain(
+  paths: RepoPaths,
+  candidatePaths: string[],
+  title?: string,
+): LivingSpecDomainMatch | null {
+  const files = listLivingSpecFiles(paths);
+  if (files.length === 0) return null;
+
+  const normalizedCandidates = [
+    ...new Set(candidatePaths.map((p) => normalizeRelPath(p.trim())).filter(Boolean)),
+  ];
+  const lowerTitle = (title ?? '').toLowerCase();
+
+  const scored: Array<{
+    domain: string;
+    relPath: string;
+    trackHits: number;
+    titleHit: boolean;
+  }> = [];
+
+  for (const abs of files) {
+    let raw: string;
+    try {
+      raw = fs.readFileSync(abs, 'utf8');
+    } catch {
+      continue;
+    }
+    const parsed = parseFrontmatter<Record<string, unknown>>(raw);
+    const fallbackDomain = path.basename(abs, '.md');
+    const fm = LivingSpecFrontmatterSchema.safeParse({ domain: fallbackDomain, ...parsed.data });
+    const domain = fm.success ? fm.data.domain : fallbackDomain;
+    const tracks = fm.success ? fm.data.tracks : [];
+    const relPath = normalizeRelPath(path.relative(paths.worktreeRoot, abs));
+
+    let trackHits = 0;
+    if (tracks.length > 0 && normalizedCandidates.length > 0) {
+      for (const candidate of normalizedCandidates) {
+        const isGlob = /[*?[\]{}]/.test(candidate);
+        const hit = isGlob
+          ? globsMightOverlap([candidate], tracks)
+          : matchGlobList(candidate, tracks);
+        if (hit) trackHits += 1;
+      }
+    }
+
+    const domainTokens = domain
+      .toLowerCase()
+      .split(/[-_./]+/)
+      .filter((t) => t.length >= 3);
+    const titleHit =
+      lowerTitle.length > 0 &&
+      domain.length >= 3 &&
+      (new RegExp(`\\b${domain.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(
+        lowerTitle,
+      ) ||
+        (domainTokens.length > 1 &&
+          domainTokens.every((tok) =>
+            new RegExp(`\\b${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(lowerTitle),
+          )));
+
+    scored.push({ domain, relPath, trackHits, titleHit });
+  }
+
+  const trackMatches = scored
+    .filter((s) => s.trackHits > 0)
+    .sort((a, b) => {
+      if (b.trackHits !== a.trackHits) return b.trackHits - a.trackHits;
+      if (a.titleHit !== b.titleHit) return a.titleHit ? -1 : 1;
+      return a.domain.localeCompare(b.domain);
+    });
+
+  if (trackMatches.length > 0) {
+    const best = trackMatches[0]!;
+    return {
+      domain: best.domain,
+      relPath: best.relPath,
+      matchedCount: best.trackHits,
+      matchedBy: 'tracks',
+    };
+  }
+
+  const titleMatches = scored.filter((s) => s.titleHit);
+  if (titleMatches.length === 1) {
+    const only = titleMatches[0]!;
+    return {
+      domain: only.domain,
+      relPath: only.relPath,
+      matchedCount: 1,
+      matchedBy: 'title',
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Appends one or more ADDED requirement blocks into a task's Change Spec (`### ADDED`)
+ * so `lt done --delta "REQ-ID:Title::Body"` can fold invariants back into Living Specs.
+ */
+export function appendAddedDeltasToChangeDoc(
+  paths: RepoPaths,
+  taskId: string,
+  rawEntries: string[],
+): number {
+  const entries = rawEntries.map((e) => e.trim()).filter(Boolean);
+  if (entries.length === 0) return 0;
+
+  const changePath = getChangeFilePath(paths, taskId);
+  if (!fs.existsSync(changePath)) {
+    throw new Error(`Change spec not found for ${taskId}: ${changePath}`);
+  }
+
+  const raw = fs.readFileSync(changePath, 'utf8');
+  const parsed = parseFrontmatter<Record<string, unknown>>(raw);
+
+  const renderedBlocks = entries.map((entry) => {
+    const [headPart, bodyPart] = entry.split('::');
+    const head = (headPart ?? '').trim();
+    const body = (bodyPart ?? '').trim();
+    const reqMatch = head.match(/^(REQ-[A-Za-z0-9_-]+)(?::\s*|\s+)?(.*)$/i);
+    if (reqMatch) {
+      const reqId = reqMatch[1]!.toUpperCase();
+      const title = (reqMatch[2] ?? '').trim();
+      const heading = title ? `### ${reqId}: ${title}` : `### ${reqId}`;
+      return `${heading}\n${body || title || reqId}`;
+    }
+    return `### Requirement: ${head}\n${body || head}`;
+  });
+
+  const blockText = renderedBlocks.join('\n\n');
+  let body = parsed.body;
+  const addedSectionRe =
+    /(^###\s+ADDED\s*$)([\s\S]*?)(?=^###\s+(?:MODIFIED|REMOVED)\b|^##\s+|(?![\s\S]))/im;
+  if (addedSectionRe.test(body)) {
+    body = body.replace(addedSectionRe, (_full, heading: string, existing: string) => {
+      const cleaned = existing.replace(/^\s*\*\(none\)\*\s*$/gim, '').trim();
+      return cleaned
+        ? `${heading}\n${cleaned}\n\n${blockText}\n\n`
+        : `${heading}\n${blockText}\n\n`;
+    });
+  } else if (/^##\s+Delta\b/im.test(body)) {
+    body = `${body.trimEnd()}\n\n### ADDED\n${blockText}\n`;
+  } else {
+    body = `${body.trimEnd()}\n\n## Delta\n### ADDED\n${blockText}\n`;
+  }
+
+  fs.writeFileSync(changePath, stringifyFrontmatter(parsed.data, body), 'utf8');
+  return renderedBlocks.length;
 }

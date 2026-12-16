@@ -28,6 +28,7 @@ import {
   getCurrentBranch,
   getHeadSha,
   isWorkingTreeClean,
+  matchGlobList,
   normalizeErrorFingerprint,
   normalizeRelPath,
   nowIso,
@@ -1270,14 +1271,13 @@ function handleStop(
 
   const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
   const gaps: string[] = [];
-
-  // 1. Check unfinished micro-steps
   const nextStep = getNextStep(task);
-  if (nextStep) {
-    gaps.push(`Unfinished micro-step ${nextStep.id}: "${nextStep.title}"`);
-  }
 
-  // 2. Check diff for lazy stubs/skips/fake tests
+  let dirtyCode: string[] = [];
+  let unrelatedDirtyCount = 0;
+  let gateSatisfied = true;
+
+  // 1. Check diff for lazy stubs/skips/fake tests + gate freshness
   if (paths.isGitRepo) {
     const { added } = getAddedDiffLines(paths.worktreeRoot, task.baseSha ?? 'HEAD');
     const lazy = scanLinesForLaziness(
@@ -1292,11 +1292,47 @@ function handleStop(
       gaps.push(`${issue.ruleId} at ${issue.file ?? ''}:${issue.line ?? ''}: ${issue.message}`);
     }
 
-    // 3. Check if code changed without passing deterministic gate on current HEAD
     const clean = isWorkingTreeClean(paths.worktreeRoot);
-    const dirtyCode = clean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
-    if (dirtyCode.length > 0 || !task.lastGatePassed || task.lastGateSha !== headSha) {
-      gaps.push(`Deterministic gate not yet passed for current changes (run 'lt gate ${task.id}')`);
+    dirtyCode = clean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
+    if (task.allowGlobs.length > 0) {
+      unrelatedDirtyCount = dirtyCode.filter((f) => !matchGlobList(f, task.allowGlobs)).length;
+    }
+    const relevantDirtyCount =
+      task.allowGlobs.length > 0 && unrelatedDirtyCount > 0
+        ? dirtyCode.length - unrelatedDirtyCount
+        : dirtyCode.length;
+    gateSatisfied =
+      relevantDirtyCount === 0 && Boolean(task.lastGatePassed) && task.lastGateSha === headSha;
+  }
+
+  const useScoped = task.allowGlobs.length > 0 && unrelatedDirtyCount > 0;
+  const doneCmd = useScoped ? `lt done ${task.id} --scoped` : `lt done ${task.id}`;
+  const needsCommitHint =
+    paths.isGitRepo && dirtyCode.length > 0 && !useScoped && config.gates.requireCleanTree;
+
+  // 2. Build concise, actionable finish guidance (L1 uses single-command `lt done`; L2 requires explicit step completion)
+  if (task.rigor === 'L2') {
+    if (nextStep) {
+      gaps.push(
+        `Unfinished micro-step ${nextStep.id}: "${nextStep.title}" (run 'lt task step ${task.id} ${nextStep.id}')`,
+      );
+    }
+    if (!gateSatisfied) {
+      gaps.push(
+        `Deterministic gate not yet passed for current changes (${needsCommitHint ? 'commit changes, then ' : ''}run '${doneCmd}')`,
+      );
+    }
+  } else {
+    if (!gateSatisfied) {
+      gaps.push(
+        needsCommitHint
+          ? `Deterministic gate not yet passed — commit your changes and run '${doneCmd}' (verifies gate, completes steps & archives)`
+          : `Deterministic gate not yet passed — run '${doneCmd}' (verifies gate, completes steps & archives)`,
+      );
+    } else if (nextStep) {
+      gaps.push(
+        `Unfinished micro-step ${nextStep.id}: "${nextStep.title}" — run '${doneCmd}' to complete and archive`,
+      );
     }
   }
 
@@ -1308,10 +1344,7 @@ function handleStop(
       taskId: task.id,
       topicKey: `task:${task.id}`,
       summary: `Completed checks on ${task.id} (${task.title}) at ${headSha.slice(0, 8)}`,
-      nextStep:
-        task.rigor === 'L2'
-          ? `Submit for review: lt submit ${task.id}`
-          : `Archive: lt archive ${task.id}`,
+      nextStep: task.rigor === 'L2' ? `Submit for review: ${doneCmd}` : `Archive: ${doneCmd}`,
     });
     return { decision: 'allow', latencyMs: performance.now() - t0 };
   }
@@ -1330,7 +1363,7 @@ function handleStop(
       topicKey: `task:${task.id}`,
       summary: `Stop-loop circuit breaker triggered after ${config.budget.maxStopRetries} auto-blocks on ${task.id}`,
       openLoops: gaps,
-      nextStep: `Resolve remaining blockers and run 'lt gate ${task.id}'`,
+      nextStep: `Resolve remaining blockers and run '${doneCmd}'`,
     });
     return {
       decision: 'allow',
@@ -1343,10 +1376,15 @@ function handleStop(
   // Respect client-provided stop_hook_active only after circuit breaker; otherwise enforce completion
   void input.stopHookActive;
 
+  const nextActionHint =
+    task.rigor === 'L2'
+      ? `${nextStep ? `mark ${nextStep.id} via 'lt task step ${task.id} ${nextStep.id}', then ` : ''}${needsCommitHint ? 'commit changes and ' : ''}run '${doneCmd}'`
+      : `${needsCommitHint ? 'commit your changes, then ' : ''}run '${doneCmd}' (do not cancel a task with real edits)`;
+
   return applyBypassIfNeeded({
     decision: 'block',
     ruleId: 'stop-quality-gate',
-    reason: `[Lattice Stop Gate ${retries}/${config.budget.maxStopRetries}] Cannot finish task ${task.id} yet:\n- ${gaps.join('\n- ')}`,
+    reason: `[Lattice Stop Gate ${retries}/${config.budget.maxStopRetries}] Cannot finish task ${task.id} yet:\n- ${gaps.join('\n- ')}\nNext: ${nextActionHint}.`,
     latencyMs: performance.now() - t0,
   });
 }

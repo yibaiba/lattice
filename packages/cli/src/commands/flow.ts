@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Command } from 'commander';
 import {
+  appendAddedDeltasToChangeDoc,
   archiveTask,
   claimTask,
   collectDiffTaskSeed,
@@ -18,6 +19,7 @@ import {
   isWorkingTreeClean,
   listCheckpoints,
   matchGlobList,
+  matchLivingSpecDomain,
   resolveActiveTask,
   resolveRepoPaths,
   rollbackToCheckpoint,
@@ -197,10 +199,26 @@ export function registerFlowCommands(
           steps.push({ id: 'S1', title: `Implement and verify: ${target}` });
         }
 
+        const explicitDomain = (opts.domain as string | undefined)?.trim() || undefined;
+        let autoMatchedDomain: ReturnType<typeof matchLivingSpecDomain> = null;
+        if (!explicitDomain) {
+          const domainCandidates = [...allowSet];
+          if (domainCandidates.length === 0 && paths.isGitRepo) {
+            for (const f of isWorkingTreeClean(paths.worktreeRoot).dirtyFiles) {
+              if (!isHarnessScaffoldPath(f)) domainCandidates.push(f);
+            }
+          }
+          autoMatchedDomain = matchLivingSpecDomain(paths, domainCandidates, target);
+          if (autoMatchedDomain) {
+            commonSet.add(autoMatchedDomain.relPath);
+          }
+        }
+        const resolvedDomain = explicitDomain ?? autoMatchedDomain?.domain;
+
         let task = createTask(db, paths, config, {
           title: target,
           rigor,
-          domain: opts.domain as string | undefined,
+          domain: resolvedDomain,
           baseSha: diffBaseSha,
           goal: goal ?? target,
           allow: allowSet.size > 0 ? [...allowSet] : undefined,
@@ -258,10 +276,16 @@ export function registerFlowCommands(
             mode: claimed ? 'created_and_claimed' : 'created_draft',
             task,
             worktree: wtInfo ?? null,
+            autoMatchedDomain,
           },
           globalJson(),
           `Started ${task.id} (${task.rigor}, ${task.status}): ${task.title}` +
             (task.specPath ? `\n  spec: ${task.specPath}` : '') +
+            (autoMatchedDomain
+              ? `\n  domain: ${autoMatchedDomain.domain} (auto-matched ${autoMatchedDomain.relPath})`
+              : task.domain
+                ? `\n  domain: ${task.domain}`
+                : '') +
             (diffNote ? `\n  from-diff: ${diffNote}` : '') +
             (blastNotes.length > 0 ? `\n  from-blast: ${blastNotes.join('; ')}` : '') +
             (wtInfo ? `\n  worktree: ${wtInfo.path} (branch: ${wtInfo.branch})` : '') +
@@ -286,6 +310,10 @@ export function registerFlowCommands(
     )
     .option('--mutate', 'Include isolated diff mutation probe during gate', false)
     .option('--no-archive', 'Skip folding OpenSpec delta and archiving L1 task')
+    .option(
+      '--delta <entry...>',
+      'Append ADDED requirement delta(s) into Change Spec before archiving (REQ-ID:Title::Body or Title::Body)',
+    )
     .option('--summary <text>', 'Custom session summary')
     .option('--actor <actor>', 'Actor override')
     .action((taskId: string | undefined, opts) => {
@@ -519,7 +547,35 @@ export function registerFlowCommands(
           return;
         }
 
-        const archived = archiveTask(db, effectivePaths, config, submitted.id, actor, false);
+        const deltaEntries = ((opts.delta as string[] | undefined) ?? [])
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const autoDomainMatch = !submitted.domain
+          ? matchLivingSpecDomain(
+              effectivePaths,
+              [...report.touchedFiles, ...submitted.allowGlobs],
+              submitted.title,
+            )
+          : null;
+        const resolvedDomain = submitted.domain ?? autoDomainMatch?.domain ?? null;
+        if (deltaEntries.length > 0) {
+          if (!resolvedDomain) {
+            throw new Error(
+              `Cannot fold --delta for ${submitted.id}: no task domain and no matching Living Spec found. Run 'lt spec init <domain>' first or set domain in ${submitted.specPath ?? 'the change spec'}.`,
+            );
+          }
+          appendAddedDeltasToChangeDoc(effectivePaths, submitted.id, deltaEntries);
+        }
+
+        const archived = archiveTask(
+          db,
+          effectivePaths,
+          config,
+          submitted.id,
+          actor,
+          false,
+          resolvedDomain,
+        );
         const handoff = finishSessionHandoff(db, effectivePaths, config, {
           actor,
           taskId: archived.task.id,
