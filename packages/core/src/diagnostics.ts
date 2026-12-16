@@ -9,7 +9,7 @@ import type { LatticeConfig } from './schema/index.js';
 import { approvalProblem, checkoutProblem, recovery, workflowChecks } from './workflow/diagnose.js';
 import { checkGateInputs } from './gates/inputs.js';
 import { checkSpecTamper } from './gates/boundary.js';
-import { checkStaleSpecs } from './specs/index.js';
+import { checkStaleSpecs, listLivingSpecsWithPlaceholders } from './specs/index.js';
 import { getTaskById, ensureSynced, openStateDb } from './store/index.js';
 import {
   findUnignoredBuildArtifactPaths,
@@ -546,15 +546,24 @@ export function runRepoDoctor(db: DatabaseSync, paths: RepoPaths): DoctorCheck[]
         : `${missingWts.length} orphaned worktree record(s) (run lt wt clean)`,
   });
 
-  // Check stale specs
+  // Check stale specs & un-filled Living Spec placeholders
   const stale = checkStaleSpecs(db, paths).filter((s) => s.stale);
+  const placeholderSpecs = listLivingSpecsWithPlaceholders(paths);
+  const livingIssues: string[] = [];
+  if (stale.length > 0) {
+    livingIssues.push(
+      `Stale specs: ${stale.map((s) => `${s.domain}(+${s.commitsSinceVerified})`).join(', ')}`,
+    );
+  }
+  if (placeholderSpecs.length > 0) {
+    livingIssues.push(
+      `Template placeholders in ${placeholderSpecs.map((p) => `${p.domain}(${p.placeholderReqIds.join(', ')})`).join('; ')} — fill in real Given/When/Then invariants`,
+    );
+  }
   checks.push({
     name: 'living-specs',
-    ok: stale.length === 0,
-    detail:
-      stale.length === 0
-        ? 'All living specs up to date'
-        : `Stale specs: ${stale.map((s) => `${s.domain}(+${s.commitsSinceVerified})`).join(', ')}`,
+    ok: livingIssues.length === 0,
+    detail: livingIssues.length === 0 ? 'All living specs up to date' : livingIssues.join(' | '),
   });
 
   // Check escalated tasks

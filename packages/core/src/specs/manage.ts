@@ -52,6 +52,13 @@ export interface InitLivingSpecResult {
   created: boolean;
   verifiedAtSha: string;
   requirementCount: number;
+  placeholderCount: number;
+}
+
+export interface LivingSpecPlaceholderReport {
+  domain: string;
+  relPath: string;
+  placeholderReqIds: string[];
 }
 
 export interface LivingSpecSummary extends StaleSpecReport {
@@ -111,8 +118,58 @@ export interface SpecValidationResult {
 const LAZY_PLACEHOLDER_RE =
   /\b(?:TODO|TBD|FIXME|TBA|placeholder|fill\s+in\s+later|coming\s+soon)\b|\.\.\.(?:\s|$)/i;
 
+const LIVING_PLACEHOLDER_RE =
+  /-\s+\*\*Given\*\*\s+precondition\b|-\s+\*\*When\*\*\s+action\s+occurs\b|-\s+\*\*Then\*\*\s+expected\s+invariant\s+holds\b/i;
+
 const VAGUE_AC_RE =
   /^(?:works?(?:\s+as\s+expected)?|implement(?:ed)?|done|fixed?|ok|pass(?:es)?|good|tbd|todo)\.?$/i;
+
+/**
+ * Returns requirement IDs inside a Living Spec body that still contain default template
+ * Given/When/Then boilerplate or lazy TODO/TBD placeholders.
+ */
+export function findLivingSpecPlaceholderReqs(body: string): string[] {
+  const reqs = extractLivingRequirements(body);
+  return reqs
+    .filter(
+      (r) =>
+        !r.content.trim() ||
+        LIVING_PLACEHOLDER_RE.test(r.content) ||
+        LAZY_PLACEHOLDER_RE.test(r.content),
+    )
+    .map((r) => r.reqId);
+}
+
+/**
+ * Scans `.lattice/specs/*.md` for Living Specs that still have un-filled template placeholders.
+ */
+export function listLivingSpecsWithPlaceholders(paths: RepoPaths): LivingSpecPlaceholderReport[] {
+  if (!fs.existsSync(paths.specsDir)) return [];
+  const reports: LivingSpecPlaceholderReport[] = [];
+  for (const name of fs.readdirSync(paths.specsDir).sort()) {
+    if (!name.endsWith('.md')) continue;
+    const abs = path.join(paths.specsDir, name);
+    if (!fs.statSync(abs).isFile()) continue;
+    try {
+      const parsed = parseFrontmatter<Record<string, unknown>>(fs.readFileSync(abs, 'utf8'));
+      const placeholderReqIds = findLivingSpecPlaceholderReqs(parsed.body);
+      if (placeholderReqIds.length > 0) {
+        const domain =
+          typeof parsed.data.domain === 'string' && parsed.data.domain.trim()
+            ? parsed.data.domain.trim()
+            : name.replace(/\.md$/, '');
+        reports.push({
+          domain,
+          relPath: normalizeRelPath(path.relative(paths.worktreeRoot, abs)),
+          placeholderReqIds,
+        });
+      }
+    } catch {
+      // Skip malformed files (reported separately)
+    }
+  }
+  return reports;
+}
 
 function sanitizeDomain(domain: string): string {
   const cleaned = domain.trim().replace(/[^a-zA-Z0-9._-]/g, '-');
@@ -175,6 +232,7 @@ export function initLivingSpec(
           ? parsed.data.verifiedAtSha
           : getHeadSha(paths.worktreeRoot),
       requirementCount: reqs.length,
+      placeholderCount: findLivingSpecPlaceholderReqs(parsed.body).length,
     };
   }
 
@@ -222,6 +280,7 @@ export function initLivingSpec(
     created: true,
     verifiedAtSha: headSha,
     requirementCount: reqs.length,
+    placeholderCount: findLivingSpecPlaceholderReqs(body).length,
   };
 }
 
@@ -692,8 +751,8 @@ export function validateChangeSpec(
     }
   }
 
-  // Anti-hallucination: MODIFIED / REMOVED REQ-IDs must exist in living spec if living spec exists
-  if (fm.domain && (delta.modified.length > 0 || delta.removed.length > 0)) {
+  // Anti-hallucination: MODIFIED / REMOVED REQ-IDs must exist in living spec, and warn on un-filled baseline placeholders
+  if (fm.domain) {
     const safeDomain = sanitizeDomain(fm.domain);
     const livingPath = path.join(paths.specsDir, `${safeDomain}.md`);
     if (fs.existsSync(livingPath)) {
@@ -701,34 +760,49 @@ export function validateChangeSpec(
         fs.readFileSync(livingPath, 'utf8'),
       );
       const existingReqs = extractLivingRequirements(parsedLiving.body);
-      const existingReqIds = new Set(existingReqs.map((r) => r.reqId));
-      const existingReqTitles = new Set(
-        existingReqs.map((r) => normalizeRequirementTitle(r.heading)).filter(Boolean),
-      );
-      const hasExistingReq = (idOrTitle: string) =>
-        existingReqIds.has(idOrTitle) ||
-        existingReqTitles.has(normalizeRequirementTitle(idOrTitle));
-      for (const mod of delta.modified) {
-        if (!hasExistingReq(mod.reqId)) {
-          issues.push({
-            gate: 'spec',
-            ruleId: 'spec-delta-unknown-req',
-            severity: 'block',
-            message: `MODIFIED requirement '${mod.reqId}' does not exist in living spec '.lattice/specs/${safeDomain}.md'.`,
-            file: relPath,
-          });
+      if (delta.modified.length > 0 || delta.removed.length > 0) {
+        const existingReqIds = new Set(existingReqs.map((r) => r.reqId));
+        const existingReqTitles = new Set(
+          existingReqs.map((r) => normalizeRequirementTitle(r.heading)).filter(Boolean),
+        );
+        const hasExistingReq = (idOrTitle: string) =>
+          existingReqIds.has(idOrTitle) ||
+          existingReqTitles.has(normalizeRequirementTitle(idOrTitle));
+        for (const mod of delta.modified) {
+          if (!hasExistingReq(mod.reqId)) {
+            issues.push({
+              gate: 'spec',
+              ruleId: 'spec-delta-unknown-req',
+              severity: 'block',
+              message: `MODIFIED requirement '${mod.reqId}' does not exist in living spec '.lattice/specs/${safeDomain}.md'.`,
+              file: relPath,
+            });
+          }
+        }
+        for (const remId of delta.removed) {
+          if (!hasExistingReq(remId)) {
+            issues.push({
+              gate: 'spec',
+              ruleId: 'spec-delta-unknown-req',
+              severity: 'block',
+              message: `REMOVED requirement '${remId}' does not exist in living spec '.lattice/specs/${safeDomain}.md'.`,
+              file: relPath,
+            });
+          }
         }
       }
-      for (const remId of delta.removed) {
-        if (!hasExistingReq(remId)) {
-          issues.push({
-            gate: 'spec',
-            ruleId: 'spec-delta-unknown-req',
-            severity: 'block',
-            message: `REMOVED requirement '${remId}' does not exist in living spec '.lattice/specs/${safeDomain}.md'.`,
-            file: relPath,
-          });
-        }
+      const modifiedIds = new Set(delta.modified.map((m) => m.reqId));
+      const remainingPlaceholders = findLivingSpecPlaceholderReqs(parsedLiving.body).filter(
+        (id) => !modifiedIds.has(id),
+      );
+      if (remainingPlaceholders.length > 0) {
+        issues.push({
+          gate: 'spec',
+          ruleId: 'living-spec-placeholder',
+          severity: 'warn',
+          message: `Living spec '.lattice/specs/${safeDomain}.md' still has template placeholders in ${remainingPlaceholders.join(', ')}. Fill in real Given/When/Then invariants.`,
+          file: `.lattice/specs/${safeDomain}.md`,
+        });
       }
     }
   }

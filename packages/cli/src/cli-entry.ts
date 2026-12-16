@@ -68,6 +68,7 @@ import {
   HarnessProfileSchema,
   initLivingSpec,
   inoculateRepoFromBrain,
+  isHarnessScaffoldPath,
   isWorkingTreeClean,
   LATTICE_VERSION,
   listAllTasks,
@@ -80,6 +81,7 @@ import {
   loadLocalIdentity,
   loadRoutingFile,
   markSpecVerified,
+  matchGlobList,
   openStateDb,
   pickArenaWinner,
   promoteChangeSpecToReady,
@@ -698,6 +700,16 @@ export async function runMainCli(argv: string[]): Promise<void> {
           ttlSec: opts.ttl ? Number.parseInt(opts.ttl as string, 10) : undefined,
           force: Boolean(opts.force),
         });
+        let dirtyTip = '';
+        if (!paths.isLinkedWorktree && paths.isGitRepo && res.task.allowGlobs.length > 0) {
+          const { dirtyFiles } = isWorkingTreeClean(paths.worktreeRoot);
+          const unrelated = dirtyFiles.filter(
+            (f) => !isHarnessScaffoldPath(f) && !matchGlobList(f, res.task.allowGlobs),
+          );
+          if (unrelated.length > 0) {
+            dirtyTip = `\n  Tip: ${unrelated.length} pre-existing dirty file(s) outside allow globs — use 'lt wt create ${res.task.id}' for an isolated worktree or 'lt gate ${res.task.id} --scoped' when gating.`;
+          }
+        }
         printOut(
           res,
           globalJson(),
@@ -707,7 +719,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
             res.fileCollisions.length > 0
               ? `\n⚠️ File scope overlaps: ${res.fileCollisions.map((c) => c.taskId).join(', ')}`
               : ''
-          }`,
+          }${dirtyTip}`,
         );
       } finally {
         db.close();
@@ -1280,17 +1292,24 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--summary <text>', 'High-level domain overview')
     .option('--tracks <glob...>', 'Code path globs tracked for staleness detection')
     .option('--threshold <n>', 'Commit threshold before marking spec STALE', '10')
-    .option('--req <spec...>', 'Initial requirements in "REQ-ID:title" or "title" format')
+    .option(
+      '--req <spec...>',
+      'Initial requirements in "REQ-ID:title[::body]" or "title[::body]" format',
+    )
     .option('--overwrite', 'Overwrite existing living spec file', false)
     .action((domain: string, opts) => {
       const { paths, db } = openCtx(globalCwd());
       try {
         const requirements = ((opts.req as string[] | undefined) ?? []).map((raw) => {
-          const idx = raw.indexOf(':');
-          if (idx > 0 && /^REQ-/i.test(raw.slice(0, idx).trim())) {
-            return { id: raw.slice(0, idx).trim(), title: raw.slice(idx + 1).trim() };
+          const bodySep = raw.indexOf('::');
+          const head = (bodySep >= 0 ? raw.slice(0, bodySep) : raw).trim();
+          const rawBody = bodySep >= 0 ? raw.slice(bodySep + 2).trim() : '';
+          const body = rawBody ? (/^[-*]\s/.test(rawBody) ? rawBody : `- ${rawBody}`) : undefined;
+          const idx = head.indexOf(':');
+          if (idx > 0 && /^REQ-/i.test(head.slice(0, idx).trim())) {
+            return { id: head.slice(0, idx).trim(), title: head.slice(idx + 1).trim(), body };
           }
-          return { title: raw.trim() };
+          return { title: head, body };
         });
         const res = initLivingSpec(db, paths, {
           domain,
@@ -1301,10 +1320,14 @@ export async function runMainCli(argv: string[]): Promise<void> {
           requirements,
           overwrite: Boolean(opts.overwrite),
         });
+        const placeholderTip =
+          res.placeholderCount > 0
+            ? `\n  Tip: ${res.placeholderCount} requirement(s) still use default Given/When/Then placeholders — fill in real invariants in ${res.relPath} (or pass --req "REQ-ID:title::invariant").`
+            : '';
         printOut(
           res,
           globalJson(),
-          `${res.created ? 'Created' : 'Existing'} living spec ${res.relPath} (${res.requirementCount} req(s), verified@${res.verifiedAtSha.slice(0, 8)})`,
+          `${res.created ? 'Created' : 'Existing'} living spec ${res.relPath} (${res.requirementCount} req(s), verified@${res.verifiedAtSha.slice(0, 8)})${placeholderTip}`,
         );
       } finally {
         db.close();
@@ -1581,6 +1604,11 @@ export async function runMainCli(argv: string[]): Promise<void> {
       false,
     )
     .option(
+      '--scoped',
+      'Restrict diff/hygiene checks to task allow globs (excludes unrelated dirty WIP files)',
+      false,
+    )
+    .option(
       '--mutate',
       'Run isolated targeted diff mutation probe to expose weak/fake tests',
       false,
@@ -1596,6 +1624,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           baseRef: opts.base as string | undefined,
           stagedOnly: Boolean(opts.staged),
           quick: Boolean(opts.quick),
+          scoped: Boolean(opts.scoped),
           mutate: Boolean(opts.mutate),
           maxMutants: Number.parseInt(opts.maxMutants as string, 10),
           testCommand: opts.testCmd as string | undefined,
@@ -1758,6 +1787,11 @@ export async function runMainCli(argv: string[]): Promise<void> {
       'Mark as audit_pending for cross-machine post-push review/verify',
       false,
     )
+    .option(
+      '--scoped',
+      'Allow submitting a scoped-gated task despite unrelated dirty WIP files',
+      false,
+    )
     .option('--actor <actor>', 'Actor')
     .action((taskId: string, opts) => {
       const { paths, config, identity, db } = openCtx(globalCwd());
@@ -1766,6 +1800,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           taskId,
           actor: (opts.actor as string | undefined) ?? identity.actor,
           directPush: Boolean(opts.directPush),
+          scoped: Boolean(opts.scoped),
         });
         printOut(task, globalJson(), `Submitted ${task.id} -> ${task.status}`);
       } finally {

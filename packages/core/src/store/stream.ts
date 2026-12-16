@@ -238,11 +238,10 @@ export function applyEventToDb(db: Pick<DatabaseSync, 'prepare'>, evt: StreamEve
             }
           : s,
       );
-      db.prepare('UPDATE tasks SET steps_json = ?, updated_at = ? WHERE id = ?').run(
-        JSON.stringify(next),
-        evt.ts,
-        id,
-      );
+      const nextSpecHash = typeof p.specHash === 'string' && p.specHash ? p.specHash : null;
+      db.prepare(
+        'UPDATE tasks SET steps_json = ?, spec_hash = COALESCE(?, spec_hash), updated_at = ? WHERE id = ?',
+      ).run(JSON.stringify(next), nextSpecHash, evt.ts, id);
       break;
     }
 

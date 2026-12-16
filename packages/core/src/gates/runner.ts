@@ -13,7 +13,7 @@ import { runCapturedCommand, verifyTddRedGreenProof } from '../context/log-sandb
 import { runTargetedMutationProbe } from './mutate.js';
 import { appendEvent, getTaskById } from '../store/index.js';
 import { collectGateDiff } from '../util/git-diff.js';
-import { getHeadSha, nowIso, shortId, type RepoPaths } from '../util/index.js';
+import { getHeadSha, matchGlobList, nowIso, shortId, type RepoPaths } from '../util/index.js';
 import { createCheckpoint } from '../workspace/checkpoint.js';
 import { assessEditRisk, recordAimdClean, resolveEffectiveProfile } from '../hooks/profile.js';
 import { loadLocalIdentity } from '../util/config-io.js';
@@ -34,6 +34,7 @@ export interface RunGateOptions {
   baseRef?: string;
   stagedOnly?: boolean;
   quick?: boolean;
+  scoped?: boolean;
   mutate?: boolean;
   maxMutants?: number;
   testCommand?: string;
@@ -66,19 +67,43 @@ export function runDeterministicGate(
   const baseRef = opts.baseRef ?? task?.baseSha ?? 'HEAD';
   const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
   const stagedOnly = Boolean(opts.stagedOnly);
+  const scoped = Boolean(opts.scoped);
+  if (scoped && (!task || task.allowGlobs.length === 0)) {
+    throw new Error('--scoped requires an active/specified task with non-empty allow globs.');
+  }
   const fullGate = !stagedOnly && !opts.quick;
-  const requireCleanTree = fullGate && config.gates.requireCleanTree;
+  const requireCleanTree = fullGate && config.gates.requireCleanTree && !scoped;
 
   const issues: GateIssue[] = [];
   const acResults: AcCheckResult[] = [];
   let mutationSummary: GateMutationSummary | undefined;
 
   // 1. Spec integrity and working tree hygiene
-  const { staged, touchedFiles, dirtyFiles, added, deletedFiles } = collectGateDiff(paths, {
+  const rawDiff = collectGateDiff(paths, {
     headSha,
     baseRef,
     stagedOnly,
   });
+  const inScope = (file: string) =>
+    !scoped || !task || isHarnessScaffoldPath(file) || matchGlobList(file, task.allowGlobs);
+  const staged = rawDiff.staged;
+  const touchedFiles = scoped ? rawDiff.touchedFiles.filter(inScope) : rawDiff.touchedFiles;
+  const dirtyFiles = rawDiff.dirtyFiles;
+  const added = scoped ? rawDiff.added.filter((line) => inScope(line.file)) : rawDiff.added;
+  const deletedFiles = scoped ? rawDiff.deletedFiles.filter(inScope) : rawDiff.deletedFiles;
+  if (scoped && task) {
+    const unrelatedDirty = dirtyFiles.filter(
+      (f) => !isHarnessScaffoldPath(f) && !matchGlobList(f, task.allowGlobs),
+    );
+    if (unrelatedDirty.length > 0) {
+      issues.push({
+        gate: 'hygiene',
+        ruleId: 'scoped-dirty-tree',
+        severity: 'warn',
+        message: `Scoped gate restricted diff/hygiene checks to ${task.id} allow globs (${unrelatedDirty.length} unrelated dirty file(s) excluded). Consider 'lt wt create ${task.id}' or committing WIP before merge.`,
+      });
+    }
+  }
   issues.push(...checkGateInputs(paths, task, { requireCleanTree, dirtyFiles }));
 
   // 2. Grounding check

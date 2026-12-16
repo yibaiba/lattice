@@ -16,6 +16,7 @@ import {
   getChangeFilePath,
   mergeAndArchiveChangeSpec,
   readChangeDocument,
+  syncStepDoneToChangeDoc,
   validateChangeSpec,
   type SpecValidationResult,
 } from '../specs/index.js';
@@ -446,13 +447,25 @@ export function completeStep(
     }
 
     const commitSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : undefined;
-    appendEvent(db, paths.streamPath, config.syncMode, {
-      type: 'task.step_done',
-      taskId,
-      actor,
-      role: 'implementer',
-      payload: { stepId, commitSha },
-    });
+    const synced = syncStepDoneToChangeDoc(paths, taskId, stepId, task.specHash);
+    try {
+      appendEvent(db, paths.streamPath, config.syncMode, {
+        type: 'task.step_done',
+        taskId,
+        actor,
+        role: 'implementer',
+        payload: { stepId, commitSha, ...(synced.newHash ? { specHash: synced.newHash } : {}) },
+      });
+    } catch (err) {
+      if (synced.updated && synced.previousRaw !== undefined) {
+        try {
+          fs.writeFileSync(getChangeFilePath(paths, taskId), synced.previousRaw, 'utf8');
+        } catch {
+          // Preserve original error
+        }
+      }
+      throw err;
+    }
 
     return getTaskById(db, taskId)!;
   });
@@ -693,6 +706,7 @@ export function submitTask(
     taskId: string;
     actor: string;
     directPush?: boolean;
+    scoped?: boolean;
     leaseId?: string | null;
     deliveryEvidence?: Record<string, unknown>;
   },
@@ -738,7 +752,7 @@ export function submitTask(
         );
       }
       const [issue] = checkGateInputs(paths, task, {
-        requireCleanTree: config.gates.requireCleanTree,
+        requireCleanTree: params.scoped ? false : config.gates.requireCleanTree,
       });
       if (issue) throw new Error(`Cannot submit ${task.id}: ${issue.message}`);
     }

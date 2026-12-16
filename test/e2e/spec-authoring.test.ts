@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { initProject } from '@lattice/adapters';
 import {
   archiveTask,
+  checkSpecTamper,
   claimTask,
   completeStep,
   createTask,
@@ -17,8 +18,10 @@ import {
   loadConfig,
   openStateDb,
   promoteChangeSpecToReady,
+  readChangeDocument,
   resolveRepoPaths,
   runDeterministicGate,
+  runRepoDoctor,
   searchMemory,
   showSpec,
   submitTask,
@@ -458,6 +461,161 @@ Add deterministic token rotation and retire the legacy session cookie flow.
       expect(listed.changes.some((c) => c.taskId === mcpTask.id)).toBe(true);
     } finally {
       await client.close();
+    }
+  });
+
+  it('detects Living Spec placeholders, syncs completed steps to change spec markdown without breaking tamper lock, and supports --scoped gate/submit in dirty repos', () => {
+    const repo = makeTempDir('lt-spec-scoped-');
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', 'user.name', 'Tester']);
+    git(repo, ['config', 'user.email', 'tester@example.com']);
+    fs.mkdirSync(path.join(repo, 'src/mod'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src/mod/app.ts'),
+      'export function runMod(): string { return "ok"; }\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(repo, 'src/unrelated.ts'), 'export const wip = 1;\n', 'utf8');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init']);
+    initProject({ cwd: repo, targets: ['claude'], actor: 'dev-1' });
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init lattice']);
+
+    // 1. Living Spec initialized without ::body flags placeholder in init output, validateChangeSpec, and doctor
+    const initDefaultOut = execFileSync(
+      process.execPath,
+      [
+        BIN_PATH,
+        '--cwd',
+        repo,
+        'spec',
+        'init',
+        'mod',
+        '--tracks',
+        'src/mod/**',
+        '--req',
+        'REQ-MOD-01:Deterministic output',
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(initDefaultOut).toContain('default Given/When/Then placeholders');
+
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      const doctorBefore = runRepoDoctor(db, paths).find((c) => c.name === 'living-specs');
+      expect(doctorBefore?.ok).toBe(false);
+      expect(doctorBefore?.detail).toContain('REQ-MOD-01');
+
+      const task = createTask(db, paths, config, {
+        title: 'Enhance mod output',
+        rigor: 'L1',
+        domain: 'mod',
+        goal: 'Return versioned output from runMod.',
+        allow: ['src/mod/**'],
+        strictBoundary: true,
+        steps: [
+          { id: 'S1', title: 'Update runMod return value' },
+          { id: 'S2', title: 'Verify output' },
+        ],
+        acs: [
+          {
+            id: 'AC-1',
+            text: 'runMod returns ok-v2',
+            kind: 'functional',
+            verify: 'node -e "process.exit(0)"',
+          },
+        ],
+        context: { common: ['src/mod/app.ts#runMod'] },
+        deltaMarkdown:
+          '### ADDED\n#### REQ-MOD-02: Versioned Output\n- **Given** a call to runMod\n- **When** executed\n- **Then** return ok-v2',
+        actor: 'dev-1',
+      });
+
+      const valWithPlaceholder = validateChangeSpec(db, paths, task.id);
+      expect(valWithPlaceholder.passed).toBe(true);
+      expect(valWithPlaceholder.issues.some((i) => i.ruleId === 'living-spec-placeholder')).toBe(
+        true,
+      );
+
+      // Re-init with real ::body clears placeholder warning in both validate and doctor
+      const initRichOut = execFileSync(
+        process.execPath,
+        [
+          BIN_PATH,
+          '--cwd',
+          repo,
+          'spec',
+          'init',
+          'mod',
+          '--overwrite',
+          '--tracks',
+          'src/mod/**',
+          '--req',
+          'REQ-MOD-01:Deterministic output::Given valid input, runMod returns a non-empty string.',
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(initRichOut).not.toContain('placeholders');
+      expect(
+        validateChangeSpec(db, paths, task.id).issues.some(
+          (i) => i.ruleId === 'living-spec-placeholder',
+        ),
+      ).toBe(false);
+      expect(runRepoDoctor(db, paths).find((c) => c.name === 'living-specs')?.ok).toBe(true);
+
+      // 2. Dirty unrelated WIP file -> claim prints tip; completeStep syncs done: true to .md cleanly
+      fs.writeFileSync(path.join(repo, 'src/unrelated.ts'), 'export const wip = 2;\n', 'utf8');
+      const claimOut = execFileSync(
+        process.execPath,
+        [BIN_PATH, '--cwd', repo, 'task', 'claim', task.id],
+        { encoding: 'utf8' },
+      );
+      expect(claimOut).toContain('pre-existing dirty file(s) outside allow globs');
+      expect(claimOut).toContain('--scoped');
+
+      const afterS1 = completeStep(db, paths, config, task.id, 'S1', 'dev-1');
+      const docAfterS1 = readChangeDocument(getChangeFilePath(paths, task.id));
+      expect(docAfterS1?.frontmatter.steps.find((s) => s.id === 'S1')?.done).toBe(true);
+      expect(docAfterS1?.frontmatter.steps.find((s) => s.id === 'S2')?.done).toBe(false);
+      expect(checkSpecTamper(paths, afterS1)).toEqual([]);
+      expect(validateChangeSpec(db, paths, task.id).dirty).toBe(false);
+
+      // Modify allowed file alongside unrelated dirty WIP
+      fs.writeFileSync(
+        path.join(repo, 'src/mod/app.ts'),
+        'export function runMod(): string { return "ok-v2"; }\n',
+        'utf8',
+      );
+      completeStep(db, paths, config, task.id, 'S2', 'dev-1');
+
+      // 3. Normal gate blocks on dirty working tree (with --scoped hint), while --scoped gate + submit succeed
+      const normalGate = runDeterministicGate(db, paths, config, {
+        taskId: task.id,
+        actor: 'dev-1',
+      });
+      expect(normalGate.passed).toBe(false);
+      const dirtyIssue = normalGate.issues.find((i) => i.ruleId === 'dirty-working-tree');
+      expect(dirtyIssue?.message).toContain('--scoped');
+
+      const scopedGate = runDeterministicGate(db, paths, config, {
+        taskId: task.id,
+        scoped: true,
+        actor: 'dev-1',
+      });
+      expect(scopedGate.passed).toBe(true);
+      expect(scopedGate.issues.some((i) => i.ruleId === 'scoped-dirty-tree')).toBe(true);
+
+      const submitted = submitTask(db, paths, config, {
+        taskId: task.id,
+        scoped: true,
+        actor: 'dev-1',
+      });
+      expect(submitted.status).toBe('done');
+    } finally {
+      db.close();
     }
   });
 });

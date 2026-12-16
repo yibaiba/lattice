@@ -1,5 +1,5 @@
 import type { GateIssue, TaskRecord } from '../schema/index.js';
-import { getHeadSha, isWorkingTreeClean, type RepoPaths } from '../util/index.js';
+import { getHeadSha, isWorkingTreeClean, matchGlobList, type RepoPaths } from '../util/index.js';
 import { checkSpecTamper, isHarnessScaffoldPath } from './boundary.js';
 
 const DIRTY_PATH_PREVIEW = 5;
@@ -30,11 +30,17 @@ export function checkGateInputs(
   const dirty = inputs.dirtyFiles ?? isWorkingTreeClean(paths.worktreeRoot).dirtyFiles;
   const files = dirty.filter((file) => !isHarnessScaffoldPath(file));
   if (files.length) {
+    const hasUnrelatedDirty =
+      Boolean(task && task.allowGlobs.length > 0) &&
+      files.some((file) => !matchGlobList(file, task!.allowGlobs));
+    const hint = hasUnrelatedDirty
+      ? ` Commit/stash changes, isolate via 'lt wt create ${task!.id}', or run 'lt gate ${task!.id} --scoped' to verify only this task's allow globs.`
+      : ' Commit or stash changes before the final gate.';
     issues.push({
       gate: 'hygiene',
       ruleId: 'dirty-working-tree',
       severity: 'block',
-      message: `Uncommitted changes detected (${files.slice(0, DIRTY_PATH_PREVIEW).join(', ')}). Commit or stash changes before the final gate.`,
+      message: `Uncommitted changes detected (${files.slice(0, DIRTY_PATH_PREVIEW).join(', ')}).${hint}`,
     });
   }
   return issues;

@@ -111,6 +111,43 @@ export function computeChangeSpecHash(filePath: string): string | null {
   return sha256(fs.readFileSync(filePath, 'utf8'));
 }
 
+/**
+ * Mirrors a completed step (`done: true`) back into `.lattice/specs/changes/<taskId>.md`
+ * only when the file on disk is still un-tampered (matching `expectedSpecHash`), so disk docs
+ * stay aligned with SQLite without ever blessing an unauthorized manual edit.
+ */
+export function syncStepDoneToChangeDoc(
+  paths: RepoPaths,
+  taskId: string,
+  stepId: string,
+  expectedSpecHash: string | null,
+): { updated: boolean; newHash?: string; previousRaw?: string } {
+  const filePath = getChangeFilePath(paths, taskId);
+  const doc = readChangeDocument(filePath);
+  if (!doc) return { updated: false };
+  if (expectedSpecHash && doc.hash !== expectedSpecHash) {
+    return { updated: false };
+  }
+  const target = doc.frontmatter.steps.find((s) => s.id === stepId);
+  if (!target || target.done) {
+    return { updated: false };
+  }
+  const updatedFrontmatter: ChangeFrontmatter = {
+    ...doc.frontmatter,
+    steps: doc.frontmatter.steps.map((s) => (s.id === stepId ? { ...s, done: true } : s)),
+  };
+  const nextRaw = stringifyFrontmatter(
+    updatedFrontmatter as unknown as Record<string, unknown>,
+    doc.body,
+  );
+  fs.writeFileSync(filePath, nextRaw, 'utf8');
+  return {
+    updated: true,
+    newHash: sha256(nextRaw),
+    previousRaw: doc.raw,
+  };
+}
+
 export function getRoleContextRefs(
   manifest: RoleContextManifest,
   role: 'implement' | 'review' | 'debug',
