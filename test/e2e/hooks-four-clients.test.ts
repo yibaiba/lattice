@@ -11,6 +11,7 @@ import {
   listCheckpoints,
   loadConfig,
   openStateDb,
+  readRegistry,
   recallRecentSessions,
   resolveRepoPaths,
   rollbackToCheckpoint,
@@ -668,6 +669,38 @@ describe('Unified 4-Client Hook Engine, Doom-Loop Breaker & Cold-Start Latency',
     } finally {
       dbCheck2.close();
     }
+
+    // Stop ends Turn 2 -> Turn 1's already-recorded cured command does NOT bleed into Turn 2 decisions
+    runHookFast({
+      event: 'stop',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({}),
+    });
+    const dbCheck3 = openStateDb(paths.stateDbPath);
+    try {
+      const latest = recallRecentSessions(dbCheck3, { branch: 'main', limit: 1 })[0];
+      expect(latest?.summary).toContain('src/auth/turn2.ts');
+      expect(latest?.decisions).toEqual([]);
+    } finally {
+      dbCheck3.close();
+    }
+
+    // Global registry automatically prunes deleted/non-existent repo directories on read
+    const regPath = path.join(process.env.LATTICE_HOME!, 'registry.json');
+    const regBefore = JSON.parse(fs.readFileSync(regPath, 'utf8')) as {
+      version: number;
+      repos: Array<{ path: string; name: string; lastSeenAt: string }>;
+    };
+    regBefore.repos.push({
+      path: '/tmp/nonexistent-lattice-ghost-repo-xyz',
+      name: 'ghost',
+      lastSeenAt: new Date().toISOString(),
+    });
+    fs.writeFileSync(regPath, JSON.stringify(regBefore, null, 2), 'utf8');
+    const regAfter = readRegistry();
+    expect(regAfter.repos.some((r) => r.name === 'ghost')).toBe(false);
+    expect(regAfter.repos.some((r) => r.path === fs.realpathSync(repo))).toBe(true);
   });
 
   it('executes real CLI fast-path `lt hook` cleanly and fast (in-process engine <20ms, CLI cold-start bounded)', () => {

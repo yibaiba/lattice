@@ -1154,8 +1154,14 @@ function handleSubagentStop(
   return { decision: 'allow', latencyMs: performance.now() - t0 };
 }
 
-function collectRecentCuredCommands(db: DatabaseSync, taskId?: string): string[] {
+function collectRecentCuredCommands(
+  db: DatabaseSync,
+  taskId?: string,
+  sinceIso?: string,
+): string[] {
   try {
+    const defaultCutoff = new Date(Date.now() - UNTRACKED_SESSION_TTL_MS).toISOString();
+    const effectiveSince = sinceIso && sinceIso > defaultCutoff ? sinceIso : defaultCutoff;
     const rows = (
       taskId
         ? db
@@ -1165,9 +1171,9 @@ function collectRecentCuredCommands(db: DatabaseSync, taskId?: string): string[]
             .all(taskId)
         : db
             .prepare(
-              'SELECT command, exit_code FROM log_runs ORDER BY created_at DESC, rowid DESC LIMIT 20',
+              'SELECT command, exit_code FROM log_runs WHERE created_at > ? ORDER BY created_at DESC, rowid DESC LIMIT 20',
             )
-            .all()
+            .all(effectiveSince)
             .reverse()
     ) as Array<{ command: string; exit_code: number }>;
 
@@ -1223,9 +1229,11 @@ function handleStop(
         const sig = shortHash(`${branch}:${headSha}:${sessionFiles.join(',')}`);
         const key = `l0_autosave:${branch}`;
         const prev = getCounter(db, key);
+        const stopTsKey = `l0_last_stop_ts:${branch}`;
+        const prevStopTs = getCounter(db, stopTsKey).text || undefined;
         if (prev.text !== sig) {
           setCounter(db, key, prev.count + 1, sig);
-          const cured = collectRecentCuredCommands(db, task?.id);
+          const cured = collectRecentCuredCommands(db, task?.id, prevStopTs);
           saveSessionMemory(db, paths, config, {
             actor: identity.actor,
             branch,
@@ -1236,6 +1244,7 @@ function handleStop(
             nextStep: 'Review diff and commit changes',
           });
         }
+        setCounter(db, stopTsKey, 1, nowIso());
       }
     }
     // Reset untracked-edit scope tracker on clean L0 turn completion so the next turn
