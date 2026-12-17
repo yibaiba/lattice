@@ -167,6 +167,7 @@ export interface CreateTaskParams {
   steps?: Array<{ id?: string; title: string }>;
   acs?: AcceptanceCriterion[];
   goal?: string;
+  designNotes?: string;
   nonGoals?: string[];
   deltaMarkdown?: string;
   actor: string;
@@ -278,6 +279,7 @@ export function createLocked(
       steps,
       acs,
       goal: params.goal,
+      designNotes: params.designNotes,
       nonGoals: params.nonGoals,
       deltaMarkdown: params.deltaMarkdown,
     });

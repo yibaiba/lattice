@@ -514,6 +514,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
     .option('--rigor <level>', 'Rigor level: L0|L1|L2')
     .option('--domain <name>', 'Living spec domain name')
     .option('--goal <text>', 'Concrete desired outcome for ## Goal')
+    .option('--notes <text>', 'Design notes, approach, or key risks for ## Design & Notes')
     .option('--non-goal <item...>', 'Explicit out-of-scope items for ## Non-Goals')
     .option('--delta <markdown>', 'OpenSpec ## Delta markdown content')
     .option('--delta-file <path>', 'Read OpenSpec ## Delta markdown from file')
@@ -602,6 +603,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
           domain: opts.domain as string | undefined,
           baseSha: diffBaseSha,
           goal,
+          designNotes: (opts.notes as string | undefined)?.trim() || undefined,
           nonGoals: opts.nonGoal as string[] | undefined,
           deltaMarkdown,
           allow: allowSet.size > 0 ? [...allowSet] : undefined,

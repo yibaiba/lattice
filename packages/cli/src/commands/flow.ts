@@ -53,6 +53,10 @@ export function registerFlowCommands(
     .option('--rigor <rigor>', 'Rigor level for new task: L0|L1|L2 (default L1)')
     .option('--domain <name>', 'Target Living Spec domain')
     .option('--goal <text>', 'Task goal statement')
+    .option(
+      '--notes <text>',
+      'Design notes, architecture approach, or key risks for ## Design & Notes',
+    )
     .option('--step <title...>', 'Atomic micro-steps')
     .option('--ac <spec...>', 'Acceptance criteria in "ID:text[::verifyCmd]" format')
     .option('--strict', 'Enforce allow globs as hard blocks', false)
@@ -247,6 +251,7 @@ export function registerFlowCommands(
           domain: resolvedDomain,
           baseSha: diffBaseSha,
           goal: goal ?? target,
+          designNotes: (opts.notes as string | undefined)?.trim() || undefined,
           allow: allowSet.size > 0 ? [...allowSet] : undefined,
           deny: opts.deny as string[] | undefined,
           strictBoundary: Boolean(opts.strict),

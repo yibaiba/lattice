@@ -34,6 +34,7 @@ export interface CreateChangeOptions {
   steps?: TaskStep[];
   acs?: AcceptanceCriterion[];
   goal?: string;
+  designNotes?: string;
   nonGoals?: string[];
   deltaMarkdown?: string;
 }
@@ -69,16 +70,57 @@ export function renderChangeDocument(paths: RepoPaths, opts: CreateChangeOptions
     acs: opts.acs ?? [],
   });
 
-  const nonGoalsSection =
-    opts.nonGoals && opts.nonGoals.length > 0
-      ? opts.nonGoals.map((g) => `- ${g}`).join('\n')
-      : '- (none specified)';
+  const sections: string[] = [`# ${opts.title}`, `## Goal\n${opts.goal?.trim() || opts.title}`];
+
+  if (opts.designNotes && opts.designNotes.trim()) {
+    sections.push(`## Design & Notes\n${opts.designNotes.trim()}`);
+  }
+
+  const scopeLines: string[] = [];
+  if (frontmatter.domain) {
+    scopeLines.push(`- Domain: \`${frontmatter.domain}\``);
+  }
+  if (frontmatter.allow.length > 0) {
+    scopeLines.push(`- Allow: ${frontmatter.allow.map((g) => `\`${g}\``).join(', ')}`);
+  }
+  if (frontmatter.deny.length > 0) {
+    scopeLines.push(`- Deny: ${frontmatter.deny.map((g) => `\`${g}\``).join(', ')}`);
+  }
+  if (frontmatter.context.common.length > 0) {
+    scopeLines.push(`- Context: ${frontmatter.context.common.map((c) => `\`${c}\``).join(', ')}`);
+  }
+  if (scopeLines.length > 0) {
+    sections.push(`## Scope\n${scopeLines.join('\n')}`);
+  }
+
+  if (frontmatter.steps.length > 0) {
+    const planLines = frontmatter.steps.map(
+      (s) => `- [${s.done ? 'x' : ' '}] **${s.id}**: ${s.title}`,
+    );
+    sections.push(`## Plan\n${planLines.join('\n')}`);
+  }
+
+  if (frontmatter.acs.length > 0) {
+    const acLines = frontmatter.acs.map(
+      (a) => `- **${a.id}**: ${a.text}${a.verify ? ` — verify: \`${a.verify}\`` : ''}`,
+    );
+    sections.push(`## Acceptance Criteria\n${acLines.join('\n')}`);
+  }
+
+  if ((opts.nonGoals && opts.nonGoals.length > 0) || opts.rigor === 'L2') {
+    const nonGoalsSection =
+      opts.nonGoals && opts.nonGoals.length > 0
+        ? opts.nonGoals.map((g) => `- ${g}`).join('\n')
+        : '- (none specified)';
+    sections.push(`## Non-Goals\n${nonGoalsSection}`);
+  }
 
   const deltaSection =
     opts.deltaMarkdown?.trim() ||
     `### ADDED\n*(none)*\n\n### MODIFIED\n*(none)*\n\n### REMOVED\n*(none)*`;
+  sections.push(`## Delta\n${deltaSection}`);
 
-  const body = `## Goal\n${opts.goal?.trim() || opts.title}\n\n## Non-Goals\n${nonGoalsSection}\n\n## Delta\n${deltaSection}\n`;
+  const body = `${sections.join('\n\n')}\n`;
 
   const raw = stringifyFrontmatter(frontmatter as unknown as Record<string, unknown>, body);
   const filePath = getChangeFilePath(paths, opts.id);
@@ -136,9 +178,14 @@ export function syncStepDoneToChangeDoc(
     ...doc.frontmatter,
     steps: doc.frontmatter.steps.map((s) => (s.id === stepId ? { ...s, done: true } : s)),
   };
+  const escapedId = stepId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const updatedBody = doc.body.replace(
+    new RegExp(`^(- \\[ \\] (?:\\*\\*)?${escapedId}(?:\\*\\*)?:)`, 'm'),
+    (m) => m.replace('- [ ] ', '- [x] '),
+  );
   const nextRaw = stringifyFrontmatter(
     updatedFrontmatter as unknown as Record<string, unknown>,
-    doc.body,
+    updatedBody,
   );
   fs.writeFileSync(filePath, nextRaw, 'utf8');
   return {

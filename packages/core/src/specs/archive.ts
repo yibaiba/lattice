@@ -168,6 +168,16 @@ export function parseDeltaFromBody(body: string): ParsedDelta {
   return { added, modified, removed: [...removedIds] };
 }
 
+export interface ArchiveOutcomeSummary {
+  archivedAt: string;
+  commitSha: string | null;
+  gateId?: string;
+  gatePassed?: boolean;
+  gateDurationMs?: number;
+  acResults?: Array<{ acId: string; passed: boolean; mode: string; exitCode?: number }>;
+  touchedFiles?: string[];
+}
+
 export interface ArchiveSpecResult {
   mergedSpecPath: string | null;
   removedChangePath: string | null;
@@ -175,6 +185,35 @@ export interface ArchiveSpecResult {
   addedCount: number;
   modifiedCount: number;
   removedCount: number;
+}
+
+function renderOutcomeMarkdown(outcome: ArchiveOutcomeSummary): string {
+  const lines: string[] = ['## Outcome', `- Archived: \`${outcome.archivedAt}\``];
+  if (outcome.commitSha && outcome.commitSha !== 'UNBORN') {
+    lines.push(`- Commit: \`${outcome.commitSha.slice(0, 8)}\``);
+  }
+  if (outcome.gateId) {
+    const statusLabel = outcome.gatePassed ? 'PASS' : 'FAIL';
+    const dur =
+      typeof outcome.gateDurationMs === 'number'
+        ? `, ${(outcome.gateDurationMs / 1000).toFixed(1)}s`
+        : '';
+    lines.push(`- Gate: \`${outcome.gateId}\` (**${statusLabel}**${dur})`);
+  }
+  if (outcome.acResults && outcome.acResults.length > 0) {
+    lines.push('- Verification:');
+    for (const ac of outcome.acResults) {
+      const exitPart = typeof ac.exitCode === 'number' ? `, exit ${ac.exitCode}` : '';
+      lines.push(`  - \`${ac.acId}\`: ${ac.passed ? 'PASS' : 'FAIL'} (${ac.mode}${exitPart})`);
+    }
+  }
+  if (outcome.touchedFiles && outcome.touchedFiles.length > 0) {
+    const preview = outcome.touchedFiles.slice(0, 12).map((f) => `\`${f}\``);
+    const more =
+      outcome.touchedFiles.length > 12 ? ` (+${outcome.touchedFiles.length - 12} more)` : '';
+    lines.push(`- Files Touched (${outcome.touchedFiles.length}): ${preview.join(', ')}${more}`);
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -186,6 +225,7 @@ export function mergeAndArchiveChangeSpec(
   paths: RepoPaths,
   taskId: string,
   fallbackDomain?: string | null,
+  outcome?: ArchiveOutcomeSummary,
 ): ArchiveSpecResult {
   const changePath = getChangeFilePath(paths, taskId);
   const doc = readChangeDocument(changePath);
@@ -289,12 +329,13 @@ export function mergeAndArchiveChangeSpec(
     const archiveDir = path.join(paths.specsDir, 'archive');
     fs.mkdirSync(archiveDir, { recursive: true });
     archivedChangePath = path.join(archiveDir, `${taskId}.md`);
-    try {
-      fs.renameSync(changePath, archivedChangePath);
-    } catch {
-      fs.copyFileSync(changePath, archivedChangePath);
-      fs.unlinkSync(changePath);
-    }
+    const existingRaw = fs.readFileSync(changePath, 'utf8');
+    const finalRaw =
+      outcome && !/^##\s+Outcome\b/im.test(existingRaw)
+        ? `${existingRaw.trimEnd()}\n\n${renderOutcomeMarkdown(outcome)}\n`
+        : existingRaw;
+    fs.writeFileSync(archivedChangePath, finalRaw, 'utf8');
+    fs.unlinkSync(changePath);
   }
 
   return {

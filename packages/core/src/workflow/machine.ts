@@ -1067,7 +1067,44 @@ export function archiveTask(
   const integrated = !issue && isIntegrated(paths, task);
   if (!force && !integrated)
     throw new Error(`Cannot archive ${taskId} before merge. Run 'lt merge-queue'.`);
-  const specMerge = mergeAndArchiveChangeSpec(paths, task.id, fallbackDomain ?? task.domain);
+  const latestGateRow = db
+    .prepare(
+      'SELECT id, head_sha, passed, report_json FROM gates WHERE task_id = ? ORDER BY created_at DESC LIMIT 1',
+    )
+    .get(task.id) as
+    { id: string; head_sha: string | null; passed: number; report_json: string } | undefined;
+  let gateDurationMs: number | undefined;
+  let acResults:
+    Array<{ acId: string; passed: boolean; mode: string; exitCode?: number }> | undefined;
+  let touchedFiles: string[] | undefined;
+  if (latestGateRow?.report_json) {
+    try {
+      const rep = JSON.parse(latestGateRow.report_json) as {
+        durationMs?: number;
+        acResults?: Array<{ acId: string; passed: boolean; mode: string; exitCode?: number }>;
+        touchedFiles?: string[];
+      };
+      gateDurationMs = rep.durationMs;
+      acResults = rep.acResults;
+      touchedFiles = rep.touchedFiles;
+    } catch {
+      // ignore malformed gate report JSON
+    }
+  }
+  const headSha =
+    latestGateRow?.head_sha ??
+    task.headSha ??
+    (paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : null);
+
+  const specMerge = mergeAndArchiveChangeSpec(paths, task.id, fallbackDomain ?? task.domain, {
+    archivedAt: nowIso(),
+    commitSha: headSha,
+    gateId: latestGateRow?.id,
+    gatePassed: latestGateRow ? Boolean(latestGateRow.passed) : undefined,
+    gateDurationMs,
+    acResults,
+    touchedFiles,
+  });
   appendEvent(db, paths.streamPath, config.syncMode, {
     type: 'task.archived',
     taskId: task.id,

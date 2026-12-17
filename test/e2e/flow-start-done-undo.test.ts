@@ -789,7 +789,7 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     expect(hollowMsg).toContain('--step');
     expect(hollowMsg).toContain('--ac');
 
-    // 2. Planned `lt start` creates real Change Spec with scope, steps, and verifiable AC
+    // 2. Planned `lt start` creates real Change Spec with readable Plan, Scope, Design Notes, and verifiable AC
     const planned = runCliJson<{
       task: { id: string; steps: Array<{ id: string }>; acs: Array<{ id: string }> };
     }>(repo, [
@@ -797,6 +797,8 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
       'Add friendly greeting formatter',
       '--allow',
       'src/greet.ts',
+      '--notes',
+      'Keep greeting pure and backward compatible with existing callers.',
       '--step',
       'Update greet formatter in src/greet.ts',
       '--step',
@@ -809,6 +811,21 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     expect(planned.json.task.steps.map((s) => s.id)).toEqual(['S1', 'S2']);
     expect(planned.json.task.acs.map((a) => a.id)).toEqual(['AC-1']);
 
+    const activeSpecMd = fs.readFileSync(
+      path.join(repo, '.lattice/specs/changes', `${taskId}.md`),
+      'utf8',
+    );
+    expect(activeSpecMd).toContain('# Add friendly greeting formatter');
+    expect(activeSpecMd).toContain('## Design & Notes');
+    expect(activeSpecMd).toContain('Keep greeting pure and backward compatible');
+    expect(activeSpecMd).toContain('## Scope');
+    expect(activeSpecMd).toContain('- Allow: `src/greet.ts`');
+    expect(activeSpecMd).toContain('## Plan');
+    expect(activeSpecMd).toContain('- [ ] **S1**: Update greet formatter in src/greet.ts');
+    expect(activeSpecMd).toContain('- [ ] **S2**: Verify greet output contract');
+    expect(activeSpecMd).toContain('## Acceptance Criteria');
+    expect(activeSpecMd).toContain('- **AC-1**: greet returns formatted greeting');
+
     fs.writeFileSync(
       path.join(repo, 'src/greet.ts'),
       'export function greet(name: string): string { return `Hi, ${name}!`; }\n',
@@ -817,7 +834,7 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     git(repo, ['add', 'src/greet.ts']);
     git(repo, ['commit', '-m', 'feat: friendly greet formatter']);
 
-    // 3. `lt done` runs AC verify and moves Change Spec into `.lattice/specs/archive/<id>.md`
+    // 3. `lt done` runs AC verify, flips Plan checkboxes to [x], appends ## Outcome, and archives to `.lattice/specs/archive/<id>.md`
     const done = runCliJson<{
       mode: string;
       report: { acResults: Array<{ acId: string; passed: boolean }> };
@@ -829,8 +846,17 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
       expect.objectContaining({ acId: 'AC-1', passed: true }),
     ]);
     expect(fs.existsSync(path.join(repo, '.lattice/specs/changes', `${taskId}.md`))).toBe(false);
-    expect(fs.existsSync(path.join(repo, '.lattice/specs/archive', `${taskId}.md`))).toBe(true);
+    const archivedSpecPath = path.join(repo, '.lattice/specs/archive', `${taskId}.md`);
+    expect(fs.existsSync(archivedSpecPath)).toBe(true);
     expect(done.json.specMerge.archivedChangePath).toContain(`.lattice/specs/archive/${taskId}.md`);
+
+    const archivedSpecMd = fs.readFileSync(archivedSpecPath, 'utf8');
+    expect(archivedSpecMd).toContain('- [x] **S1**: Update greet formatter in src/greet.ts');
+    expect(archivedSpecMd).toContain('- [x] **S2**: Verify greet output contract');
+    expect(archivedSpecMd).toContain('## Outcome');
+    expect(archivedSpecMd).toContain('(**PASS**');
+    expect(archivedSpecMd).toContain('`AC-1`: PASS (command, exit 0)');
+    expect(archivedSpecMd).toContain('`src/greet.ts`');
 
     // 4. `lt spec show <taskId>` still resolves the archived change spec, while `lt spec list` stays clean
     const shown = runCli(repo, ['spec', 'show', taskId]);
