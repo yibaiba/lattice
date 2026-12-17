@@ -97,6 +97,11 @@ export interface ChangeSpecSummary {
 export interface SpecListResult {
   living: LivingSpecSummary[];
   changes: ChangeSpecSummary[];
+  hiddenCancelledCount: number;
+}
+
+export interface ListSpecsOptions {
+  includeAll?: boolean;
 }
 
 export interface ShowSpecResult {
@@ -463,7 +468,11 @@ export function bootstrapLivingSpecs(
  * Lists all Living Specs (with staleness & requirement counts) and active Change Specs
  * (with SQLite status, dirty/unsynced state, and delta counts).
  */
-export function listSpecs(db: DatabaseSync, paths: RepoPaths): SpecListResult {
+export function listSpecs(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  opts: ListSpecsOptions = {},
+): SpecListResult {
   const staleReports = checkStaleSpecs(db, paths);
   const living: LivingSpecSummary[] = staleReports.map((rep) => {
     const abs = path.join(paths.worktreeRoot, rep.relPath);
@@ -480,6 +489,8 @@ export function listSpecs(db: DatabaseSync, paths: RepoPaths): SpecListResult {
   });
 
   const changes: ChangeSpecSummary[] = [];
+  let hiddenCancelledCount = 0;
+  const includeAll = Boolean(opts.includeAll);
   if (fs.existsSync(paths.changesDir)) {
     const files = fs
       .readdirSync(paths.changesDir, { withFileTypes: true })
@@ -494,13 +505,18 @@ export function listSpecs(db: DatabaseSync, paths: RepoPaths): SpecListResult {
         const doc = readChangeDocument(abs);
         if (!doc) continue;
         const task = getTaskById(db, doc.frontmatter.id);
+        const status: TaskStatus | 'untracked' = task?.status ?? 'untracked';
+        if (!includeAll && (status === 'cancelled' || status === 'archived')) {
+          hiddenCancelledCount += 1;
+          continue;
+        }
         const delta = parseDeltaFromBody(doc.body);
         changes.push({
           taskId: doc.frontmatter.id,
           title: doc.frontmatter.title,
           rigor: doc.frontmatter.rigor,
           domain: doc.frontmatter.domain ?? null,
-          status: task?.status ?? 'untracked',
+          status,
           relPath,
           dirty: Boolean(task && task.specHash && task.specHash !== doc.hash),
           stepCount: doc.frontmatter.steps.length,
@@ -513,12 +529,17 @@ export function listSpecs(db: DatabaseSync, paths: RepoPaths): SpecListResult {
         });
       } catch {
         const task = getTaskById(db, fallbackId);
+        const status: TaskStatus | 'untracked' = task?.status ?? 'untracked';
+        if (!includeAll && (status === 'cancelled' || status === 'archived')) {
+          hiddenCancelledCount += 1;
+          continue;
+        }
         changes.push({
           taskId: fallbackId,
           title: '(invalid frontmatter)',
           rigor: task?.rigor ?? 'L1',
           domain: task?.domain ?? null,
-          status: task?.status ?? 'untracked',
+          status,
           relPath,
           dirty: true,
           stepCount: 0,
@@ -529,7 +550,7 @@ export function listSpecs(db: DatabaseSync, paths: RepoPaths): SpecListResult {
     }
   }
 
-  return { living, changes };
+  return { living, changes, hiddenCancelledCount };
 }
 
 /**

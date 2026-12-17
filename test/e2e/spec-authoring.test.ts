@@ -657,4 +657,45 @@ Add deterministic token rotation and retire the legacy session cookie flow.
       db.close();
     }
   });
+
+  it('hides cancelled change specs in `lt spec list` by default and reveals them with `--all`', () => {
+    const home = makeTempDir('lt-spec-list-home-');
+    const repo = makeTempDir('lt-spec-list-hide-');
+    git(repo, ['init', '-b', 'main']);
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src/index.ts'), 'export const ok = 1;\n', 'utf8');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init']);
+    initProject({ cwd: repo, targets: ['claude'], actor: 'dev-1' });
+
+    const tActive = JSON.parse(
+      runCli(repo, home, ['--json', 'task', 'create', 'Active change', '--rigor', 'L1']).stdout,
+    ) as { id: string };
+    const tCancelled = JSON.parse(
+      runCli(repo, home, ['--json', 'task', 'create', 'Cancelled change', '--rigor', 'L1']).stdout,
+    ) as { id: string };
+
+    expect(
+      runCli(repo, home, ['task', 'cancel', tCancelled.id, '--reason', 'not needed']).status,
+    ).toBe(0);
+
+    const defaultOut = runCli(repo, home, ['spec', 'list']).stdout;
+    expect(defaultOut).toContain('Active Change Specs (1):');
+    expect(defaultOut).toContain(tActive.id);
+    expect(defaultOut).not.toContain(tCancelled.id);
+    expect(defaultOut).toContain('(1 cancelled hidden; pass --all to view)');
+
+    const defaultJson = JSON.parse(runCli(repo, home, ['--json', 'spec', 'list']).stdout) as {
+      changes: Array<{ taskId: string }>;
+      hiddenCancelledCount: number;
+    };
+    expect(defaultJson.changes.map((c) => c.taskId)).toEqual([tActive.id]);
+    expect(defaultJson.hiddenCancelledCount).toBe(1);
+
+    const allOut = runCli(repo, home, ['spec', 'list', '--all']).stdout;
+    expect(allOut).toContain('Change Specs (2):');
+    expect(allOut).toContain(tActive.id);
+    expect(allOut).toContain(tCancelled.id);
+    expect(allOut).not.toContain('cancelled hidden');
+  });
 });

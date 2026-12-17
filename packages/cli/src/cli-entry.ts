@@ -1370,10 +1370,12 @@ export async function runMainCli(argv: string[]): Promise<void> {
   specCmd
     .command('list')
     .description('List all Living Specs (staleness & req count) and active Change Specs')
-    .action(() => {
+    .option('-a, --all', 'Include cancelled/archived change specs', false)
+    .action((opts) => {
       const { paths, db } = openCtx(globalCwd());
       try {
-        const res = listSpecs(db, paths);
+        const includeAll = Boolean(opts.all);
+        const res = listSpecs(db, paths, { includeAll });
         const lines: string[] = [];
         lines.push(`Living Specs (${res.living.length}):`);
         if (res.living.length === 0) {
@@ -1385,7 +1387,9 @@ export async function runMainCli(argv: string[]): Promise<void> {
             );
           }
         }
-        lines.push(`Active Change Specs (${res.changes.length}):`);
+        lines.push(
+          `${includeAll ? 'Change Specs' : 'Active Change Specs'} (${res.changes.length}):`,
+        );
         if (res.changes.length === 0) {
           lines.push('  (none)');
         } else {
@@ -1394,6 +1398,9 @@ export async function runMainCli(argv: string[]): Promise<void> {
               `  ${c.taskId} [${c.rigor}/${c.status}]${c.dirty ? ' [DIRTY]' : ''} ${c.title} (steps=${c.stepCount}, acs=${c.acCount}, delta=+${c.deltaCounts.added}/~${c.deltaCounts.modified}/-${c.deltaCounts.removed})`,
             );
           }
+        }
+        if (!includeAll && res.hiddenCancelledCount > 0) {
+          lines.push(`  (${res.hiddenCancelledCount} cancelled hidden; pass --all to view)`);
         }
         printOut(res, globalJson(), lines.join('\n'));
       } finally {
