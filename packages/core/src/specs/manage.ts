@@ -1053,6 +1053,31 @@ export interface LivingSpecDomainMatch {
   matchedBy: 'tracks' | 'title';
 }
 
+const GLOB_META_RE = /[*?[\]{}]/;
+
+function globStaticDirPrefix(pattern: string): string {
+  const norm = normalizeRelPath(pattern);
+  const idx = norm.search(GLOB_META_RE);
+  if (idx === -1) return norm;
+  const before = norm.slice(0, idx);
+  if (!before) return '';
+  if (before.endsWith('/')) return before;
+  const lastSlash = before.lastIndexOf('/');
+  return lastSlash >= 0 ? before.slice(0, lastSlash + 1) : '';
+}
+
+function candidateGlobMatchesTrack(candidate: string, track: string): boolean {
+  const normTrack = normalizeRelPath(track);
+  // A broad glob candidate (e.g. `packages/contracts/src/**`) must not claim a single-file track.
+  if (!GLOB_META_RE.test(normTrack)) return false;
+  if (!globsMightOverlap([candidate], [normTrack])) return false;
+  const candPrefix = globStaticDirPrefix(candidate);
+  const trackPrefix = globStaticDirPrefix(normTrack);
+  // Candidate glob must be at least as specific as (inside or equal to) the Living Spec track.
+  if (!candPrefix) return false;
+  return candPrefix.startsWith(trackPrefix);
+}
+
 /**
  * Matches candidate file paths / globs (and optionally a task title) against existing
  * Living Specs (`.lattice/specs/*.md`) so `lt start` and `lt done` can bind a domain
@@ -1095,9 +1120,9 @@ export function matchLivingSpecDomain(
     let trackHits = 0;
     if (tracks.length > 0 && normalizedCandidates.length > 0) {
       for (const candidate of normalizedCandidates) {
-        const isGlob = /[*?[\]{}]/.test(candidate);
+        const isGlob = GLOB_META_RE.test(candidate);
         const hit = isGlob
-          ? globsMightOverlap([candidate], tracks)
+          ? tracks.some((t) => candidateGlobMatchesTrack(candidate, t))
           : matchGlobList(candidate, tracks);
         if (hit) trackHits += 1;
       }
@@ -1131,12 +1156,20 @@ export function matchLivingSpecDomain(
 
   if (trackMatches.length > 0) {
     const best = trackMatches[0]!;
-    return {
-      domain: best.domain,
-      relPath: best.relPath,
-      matchedCount: best.trackHits,
-      matchedBy: 'tracks',
-    };
+    const runnerUp = trackMatches[1];
+    const isTied =
+      Boolean(runnerUp) &&
+      runnerUp!.trackHits === best.trackHits &&
+      runnerUp!.titleHit === best.titleHit;
+    const meetsMajority = best.titleHit || best.trackHits * 2 >= normalizedCandidates.length;
+    if (!isTied && meetsMajority) {
+      return {
+        domain: best.domain,
+        relPath: best.relPath,
+        matchedCount: best.trackHits,
+        matchedBy: 'tracks',
+      };
+    }
   }
 
   const titleMatches = scored.filter((s) => s.titleHit);

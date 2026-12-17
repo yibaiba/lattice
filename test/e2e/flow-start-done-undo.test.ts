@@ -10,6 +10,7 @@ import {
   initLivingSpec,
   loadConfig,
   loadLocalIdentity,
+  matchLivingSpecDomain,
   openStateDb,
   resolveRepoPaths,
 } from '@lattice/core';
@@ -957,5 +958,76 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     ]);
     expect(verified.status).toBe(0);
     expect(verified.json.verifiedAtSha).toBe(headSha);
+  });
+
+  it('does not misbind broad parent globs, tied domains, or minority overlaps in matchLivingSpecDomain', () => {
+    const repo = setupRepo();
+    const paths = resolveRepoPaths(repo);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      initLivingSpec(db, paths, {
+        domain: 'discovery',
+        tracks: ['apps/server/src/modules/discovery/**', 'packages/contracts/src/discovery.ts'],
+      });
+      initLivingSpec(db, paths, {
+        domain: 'tool-safety',
+        tracks: ['apps/server/src/modules/mcp/**', 'packages/contracts/src/safety.ts'],
+      });
+      initLivingSpec(db, paths, {
+        domain: 'release-docs',
+        tracks: ['README.md', 'README_CN.md', 'docs/**'],
+      });
+    } finally {
+      db.close();
+    }
+
+    // 1. Broad parent globs (`apps/server/src/**`, `packages/contracts/src/**`) must NOT misbind `discovery`
+    expect(
+      matchLivingSpecDomain(
+        paths,
+        ['apps/server/src/**', 'apps/web/src/**', 'packages/contracts/src/**', 'tests/**'],
+        'Phase 3 Ecosystem: Legacy /sse gateway and Prometheus metrics',
+      ),
+    ).toBeNull();
+
+    // 2. Minority overlap (2/8 README files alongside 6 unrelated globs) must NOT hijack into `release-docs`
+    expect(
+      matchLivingSpecDomain(
+        paths,
+        [
+          'packages/contracts/src/**',
+          'apps/server/src/**',
+          'apps/web/src/**',
+          'deploy/**',
+          'connector/packaging/**',
+          'tests/**',
+          'README.md',
+          'README_CN.md',
+        ],
+        'V1.0 Polish: Quotas, Circuit Breaker, Monitoring, README Refresh',
+      ),
+    ).toBeNull();
+
+    // 3. Exact tie between two domains without title tie-breaker returns null (no alphabetical lottery)
+    expect(
+      matchLivingSpecDomain(
+        paths,
+        ['apps/server/src/modules/discovery/a.ts', 'apps/server/src/modules/mcp/b.ts'],
+        'Cross-cutting server refactor',
+      ),
+    ).toBeNull();
+
+    // 4. Specific sub-glob or majority concrete files STILL match accurately
+    expect(
+      matchLivingSpecDomain(
+        paths,
+        ['apps/server/src/modules/discovery/sub/**', 'tests/discovery.test.ts'],
+        'Tune lexical ranking',
+      )?.domain,
+    ).toBe('discovery');
+    expect(
+      matchLivingSpecDomain(paths, ['README.md', 'README_CN.md'], 'Refresh onboarding docs')
+        ?.domain,
+    ).toBe('release-docs');
   });
 });
