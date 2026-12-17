@@ -1095,15 +1095,31 @@ export function archiveTask(
     latestGateRow?.head_sha ??
     task.headSha ??
     (paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : null);
+  const archiveCwd =
+    task.worktreePath && fs.existsSync(task.worktreePath) ? task.worktreePath : paths.worktreeRoot;
+  const uncommittedAtArchive = paths.isGitRepo
+    ? isWorkingTreeClean(archiveCwd).dirtyFiles.filter(
+        (f) =>
+          !isHarnessHygieneExcludedPath(f) &&
+          (task.allowGlobs.length === 0 || matchGlobList(f, task.allowGlobs)),
+      )
+    : [];
+  const filteredTouched = touchedFiles?.filter((f) => !isHarnessHygieneExcludedPath(f));
+  const commitPending =
+    uncommittedAtArchive.length > 0 ||
+    (Boolean(task.baseSha) &&
+      headSha === task.baseSha &&
+      Boolean(filteredTouched && filteredTouched.length > 0));
 
   const specMerge = mergeAndArchiveChangeSpec(paths, task.id, fallbackDomain ?? task.domain, {
     archivedAt: nowIso(),
     commitSha: headSha,
+    commitPending,
     gateId: latestGateRow?.id,
     gatePassed: latestGateRow ? Boolean(latestGateRow.passed) : undefined,
     gateDurationMs,
     acResults,
-    touchedFiles,
+    touchedFiles: filteredTouched && filteredTouched.length > 0 ? filteredTouched : touchedFiles,
   });
   appendEvent(db, paths.streamPath, config.syncMode, {
     type: 'task.archived',

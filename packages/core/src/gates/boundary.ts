@@ -92,9 +92,9 @@ export function checkFileBoundaries(
       continue;
     }
 
-    // Allow Lattice & AI-client harness scaffolding dirs through task allow-glob checks
-    // (spec tampering is checked separately by checkSpecTamper)
-    if (HARNESS_SCAFFOLD_DIR_RE.test(file)) continue;
+    // Allow Lattice & AI-client harness scaffolding dirs and managed root files through
+    // task allow-glob checks (forbiddenPaths, denyGlobs & spec tamper are still enforced above)
+    if (isHarnessHygieneExcludedPath(file)) continue;
 
     // 3. Task allow globs (strict or warn)
     if (task.allowGlobs.length > 0 && !matchGlobList(file, task.allowGlobs)) {

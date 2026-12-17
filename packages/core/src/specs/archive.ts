@@ -171,6 +171,7 @@ export function parseDeltaFromBody(body: string): ParsedDelta {
 export interface ArchiveOutcomeSummary {
   archivedAt: string;
   commitSha: string | null;
+  commitPending?: boolean;
   gateId?: string;
   gatePassed?: boolean;
   gateDurationMs?: number;
@@ -190,7 +191,11 @@ export interface ArchiveSpecResult {
 function renderOutcomeMarkdown(outcome: ArchiveOutcomeSummary): string {
   const lines: string[] = ['## Outcome', `- Archived: \`${outcome.archivedAt}\``];
   if (outcome.commitSha && outcome.commitSha !== 'UNBORN') {
-    lines.push(`- Commit: \`${outcome.commitSha.slice(0, 8)}\``);
+    lines.push(
+      outcome.commitPending
+        ? `- Base Commit: \`${outcome.commitSha.slice(0, 8)}\` *(verified uncommitted working-tree edits; commit pending at archive time)*`
+        : `- Commit: \`${outcome.commitSha.slice(0, 8)}\``,
+    );
   }
   if (outcome.gateId) {
     const statusLabel = outcome.gatePassed ? 'PASS' : 'FAIL';

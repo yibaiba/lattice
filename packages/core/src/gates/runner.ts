@@ -104,6 +104,17 @@ export function runDeterministicGate(
         message: `Scoped gate restricted diff/hygiene checks to ${task.id} allow globs (${unrelatedDirty.length} unrelated dirty file(s) excluded). Consider 'lt wt create ${task.id}' or committing WIP before merge.`,
       });
     }
+    const inScopeDirty = dirtyFiles.filter(
+      (f) => !isHarnessHygieneExcludedPath(f) && matchGlobList(f, task.allowGlobs),
+    );
+    if (fullGate && inScopeDirty.length > 0) {
+      issues.push({
+        gate: 'hygiene',
+        ruleId: 'scoped-uncommitted-files',
+        severity: 'warn',
+        message: `Scoped gate verified ${inScopeDirty.length} uncommitted in-scope file(s) (${inScopeDirty.slice(0, 5).join(', ')}). Commit your task changes before 'lt done' so archived Outcome records the final commit SHA.`,
+      });
+    }
   }
   issues.push(...checkGateInputs(paths, task, { requireCleanTree, dirtyFiles }));
 

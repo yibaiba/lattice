@@ -159,13 +159,22 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     fs.writeFileSync(path.join(repo, 'src/other.ts'), 'export const other = 99;\n', 'utf8');
 
     // `lt done --scoped` gates, submits, and archives cleanly despite unrelated dirty file
-    const scopedDone = runCliJson<{ mode: string; task: { status: string } }>(repo, [
-      'done',
-      '--scoped',
-    ]);
+    const scopedDone = runCliJson<{
+      mode: string;
+      task: { id: string; status: string };
+      report: { issues: Array<{ ruleId: string }> };
+    }>(repo, ['done', '--scoped']);
     expect(scopedDone.status).toBe(0);
     expect(scopedDone.json.mode).toBe('archived');
     expect(scopedDone.json.task.status).toBe('archived');
+    expect(scopedDone.json.report.issues.some((i) => i.ruleId === 'scoped-uncommitted-files')).toBe(
+      true,
+    );
+    const scopedArchivedMd = fs.readFileSync(
+      path.join(repo, '.lattice/specs/archive', `${scopedDone.json.task.id}.md`),
+      'utf8',
+    );
+    expect(scopedArchivedMd).toContain('verified uncommitted working-tree edits');
 
     // With no active task, `lt done` gracefully runs L0 quick gate and saves session memory
     const l0Done = runCliJson<{ mode: string; session: { id: string } }>(repo, ['done']);
@@ -748,11 +757,20 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
       db2.close();
     }
 
-    // 3. `lt done` (WITHOUT --scoped, with requireCleanTree: true) passes & archives cleanly!
-    const doneRes = runCliJson<{ mode: string; task: { status: string } }>(repo, ['done', taskId]);
+    // 3. `lt done` (WITHOUT --scoped, with requireCleanTree: true) passes & archives cleanly without AGENTS.md boundary warn!
+    const doneRes = runCliJson<{
+      mode: string;
+      task: { status: string };
+      report: { issues: Array<{ ruleId: string; file?: string }> };
+    }>(repo, ['done', taskId]);
     expect(doneRes.status).toBe(0);
     expect(doneRes.json.mode).toBe('archived');
     expect(doneRes.json.task.status).toBe('archived');
+    expect(
+      doneRes.json.report.issues.some(
+        (i) => i.ruleId === 'task-outside-allow' && i.file === 'AGENTS.md',
+      ),
+    ).toBe(false);
 
     // 4. Real uncommitted source files STILL trigger dirty-working-tree block
     const start2 = runCliJson<{ task: { id: string } }>(repo, [
