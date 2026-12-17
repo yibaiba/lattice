@@ -7,6 +7,7 @@ import { collectDependencyContext } from '../context/handoff.js';
 import { storeLogOutput } from '../context/log-sandbox.js';
 import {
   checkFileBoundaries,
+  isHarnessHygieneExcludedPath,
   isHarnessScaffoldPath,
   redactSecrets,
   scanAddedLinesForSecrets,
@@ -1228,13 +1229,7 @@ function handleStop(
     const untracked = readUntrackedState(db, untrackedKey);
     if (paths.isGitRepo) {
       const clean = isWorkingTreeClean(paths.worktreeRoot);
-      const dirtyCode = clean.dirtyFiles.filter(
-        (f) =>
-          !isHarnessScaffoldPath(f) &&
-          f !== '.mcp.json' &&
-          f !== 'opencode.json' &&
-          f !== 'AGENTS.md',
-      );
+      const dirtyCode = clean.dirtyFiles.filter((f) => !isHarnessHygieneExcludedPath(f));
       const sessionFiles = untracked.files.length > 0 ? untracked.files : dirtyCode;
       if (sessionFiles.length > 0) {
         const branch = getCurrentBranch(paths.worktreeRoot);
@@ -1293,7 +1288,7 @@ function handleStop(
     }
 
     const clean = isWorkingTreeClean(paths.worktreeRoot);
-    dirtyCode = clean.dirtyFiles.filter((f) => !isHarnessScaffoldPath(f));
+    dirtyCode = clean.dirtyFiles.filter((f) => !isHarnessHygieneExcludedPath(f));
     if (task.allowGlobs.length > 0) {
       unrelatedDirtyCount = dirtyCode.filter((f) => !matchGlobList(f, task.allowGlobs)).length;
     }
@@ -1398,7 +1393,9 @@ function handlePreCompact(
   t0: number,
 ): HookDecision {
   const dirty = paths.isGitRepo
-    ? isWorkingTreeClean(paths.worktreeRoot).dirtyFiles.filter((f) => !isHarnessScaffoldPath(f))
+    ? isWorkingTreeClean(paths.worktreeRoot).dirtyFiles.filter(
+        (f) => !isHarnessHygieneExcludedPath(f),
+      )
     : [];
   const nextStep = task ? getNextStep(task) : null;
 

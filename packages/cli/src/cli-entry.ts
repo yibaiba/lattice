@@ -69,7 +69,7 @@ import {
   HarnessProfileSchema,
   initLivingSpec,
   inoculateRepoFromBrain,
-  isHarnessScaffoldPath,
+  isHarnessHygieneExcludedPath,
   isWorkingTreeClean,
   LATTICE_VERSION,
   listAllTasks,
@@ -706,7 +706,7 @@ export async function runMainCli(argv: string[]): Promise<void> {
         if (!paths.isLinkedWorktree && paths.isGitRepo && res.task.allowGlobs.length > 0) {
           const { dirtyFiles } = isWorkingTreeClean(paths.worktreeRoot);
           const unrelated = dirtyFiles.filter(
-            (f) => !isHarnessScaffoldPath(f) && !matchGlobList(f, res.task.allowGlobs),
+            (f) => !isHarnessHygieneExcludedPath(f) && !matchGlobList(f, res.task.allowGlobs),
           );
           if (unrelated.length > 0) {
             dirtyTip = `\n  Tip: ${unrelated.length} pre-existing dirty file(s) outside allow globs — use 'lt wt create ${res.task.id}' for an isolated worktree or 'lt gate ${res.task.id} --scoped' when gating.`;

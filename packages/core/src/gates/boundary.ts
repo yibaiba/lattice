@@ -10,8 +10,25 @@ import {
 export const HARNESS_SCAFFOLD_DIR_RE =
   /^(?:\.lattice|\.pi|\.claude|\.agents|\.codex|\.cursor|\.gemini)(?:\/|$)/;
 
+/**
+ * Root instruction/MCP files created or patched by `lt init` / `lt upgrade`.
+ * Excluded from dirty-working-tree hygiene checks so upgrading Lattice never deadlocks
+ * `lt done` / `lt gate`, while still scanned by security & boundary rules.
+ */
+export const HARNESS_MANAGED_ROOT_FILES = new Set([
+  'AGENTS.md',
+  'CLAUDE.md',
+  '.mcp.json',
+  'opencode.json',
+]);
+
 export function isHarnessScaffoldPath(relPath: string): boolean {
   return HARNESS_SCAFFOLD_DIR_RE.test(normalizeRelPath(relPath));
+}
+
+export function isHarnessHygieneExcludedPath(relPath: string): boolean {
+  const norm = normalizeRelPath(relPath);
+  return HARNESS_SCAFFOLD_DIR_RE.test(norm) || HARNESS_MANAGED_ROOT_FILES.has(norm);
 }
 
 const HIGH_CONFIDENCE_API_TOKEN_RE_SRC =

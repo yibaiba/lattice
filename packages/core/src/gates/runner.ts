@@ -20,6 +20,7 @@ import { loadLocalIdentity } from '../util/config-io.js';
 import { scanLinesForLaziness } from './anti-laziness.js';
 import {
   checkFileBoundaries,
+  isHarnessHygieneExcludedPath,
   isHarnessScaffoldPath,
   scanAddedLinesForSecrets,
 } from './boundary.js';
@@ -93,7 +94,7 @@ export function runDeterministicGate(
   const deletedFiles = scoped ? rawDiff.deletedFiles.filter(inScope) : rawDiff.deletedFiles;
   if (scoped && task) {
     const unrelatedDirty = dirtyFiles.filter(
-      (f) => !isHarnessScaffoldPath(f) && !matchGlobList(f, task.allowGlobs),
+      (f) => !isHarnessHygieneExcludedPath(f) && !matchGlobList(f, task.allowGlobs),
     );
     if (unrelatedDirty.length > 0) {
       issues.push({

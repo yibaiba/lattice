@@ -15,7 +15,7 @@ import {
   getNextStep,
   getTaskById,
   isAwaitingMerge,
-  isHarnessScaffoldPath,
+  isHarnessHygieneExcludedPath,
   isWorkingTreeClean,
   listCheckpoints,
   matchGlobList,
@@ -119,7 +119,7 @@ export function registerFlowCommands(
             const { dirtyFiles } = isWorkingTreeClean(paths.worktreeRoot);
             const unrelated = dirtyFiles.filter(
               (f) =>
-                !isHarnessScaffoldPath(f) &&
+                !isHarnessHygieneExcludedPath(f) &&
                 (claimed.task.allowGlobs.length === 0 ||
                   !matchGlobList(f, claimed.task.allowGlobs)),
             );
@@ -205,7 +205,7 @@ export function registerFlowCommands(
           const domainCandidates = [...allowSet];
           if (domainCandidates.length === 0 && paths.isGitRepo) {
             for (const f of isWorkingTreeClean(paths.worktreeRoot).dirtyFiles) {
-              if (!isHarnessScaffoldPath(f)) domainCandidates.push(f);
+              if (!isHarnessHygieneExcludedPath(f)) domainCandidates.push(f);
             }
           }
           autoMatchedDomain = matchLivingSpecDomain(paths, domainCandidates, target);
@@ -258,7 +258,7 @@ export function registerFlowCommands(
           const { dirtyFiles } = isWorkingTreeClean(paths.worktreeRoot);
           const unrelated = dirtyFiles.filter(
             (f) =>
-              !isHarnessScaffoldPath(f) &&
+              !isHarnessHygieneExcludedPath(f) &&
               (task.allowGlobs.length === 0 || !matchGlobList(f, task.allowGlobs)),
           );
           if (unrelated.length > 0) {

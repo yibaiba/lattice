@@ -22,7 +22,7 @@ import {
 } from '../specs/index.js';
 import { otherReservations, selectActiveTask, timedClaims } from '../store/active.js';
 import { saveLesson } from '../memory/index.js';
-import { isHarnessScaffoldPath } from '../gates/boundary.js';
+import { isHarnessHygieneExcludedPath } from '../gates/boundary.js';
 import { checkGateInputs } from '../gates/inputs.js';
 import { eventTransaction, appendEvent, getTaskById, listAllTasks } from '../store/index.js';
 import {
@@ -309,8 +309,6 @@ export function cancelTask(
           : paths.worktreeRoot;
       const headSha = getHeadSha(cwd);
       const committedFiles: string[] = [];
-      const isNonCodeHarnessFile = (f: string) =>
-        isHarnessScaffoldPath(f) || f === 'AGENTS.md' || f === '.mcp.json' || f === 'opencode.json';
       if (task.baseSha && headSha !== 'UNBORN' && headSha !== task.baseSha) {
         const ahead = runGit(cwd, ['rev-list', '--count', `${task.baseSha}..HEAD`]);
         const aheadCount = ahead.ok ? Number.parseInt(ahead.stdout.trim(), 10) : 0;
@@ -319,12 +317,14 @@ export function cancelTask(
           if (diffRes.ok) {
             for (const raw of diffRes.stdout.split(/\r?\n/)) {
               const f = raw.trim();
-              if (f && !isNonCodeHarnessFile(f)) committedFiles.push(f);
+              if (f && !isHarnessHygieneExcludedPath(f)) committedFiles.push(f);
             }
           }
         }
       }
-      const dirtyAll = isWorkingTreeClean(cwd).dirtyFiles.filter((f) => !isNonCodeHarnessFile(f));
+      const dirtyAll = isWorkingTreeClean(cwd).dirtyFiles.filter(
+        (f) => !isHarnessHygieneExcludedPath(f),
+      );
       const dirtyFiles =
         task.allowGlobs.length > 0
           ? dirtyAll.filter((f) => matchGlobList(f, task.allowGlobs))

@@ -654,4 +654,85 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     expect(noDomainDelta.status).not.toBe(0);
     expect(`${noDomainDelta.stdout}${noDomainDelta.stderr}`).toContain('Cannot fold --delta');
   });
+
+  it('ignores harness-managed root files (AGENTS.md / CLAUDE.md / .mcp.json) in dirty-working-tree while keeping security checks active', () => {
+    const repo = setupRepo();
+
+    // Simulate `lt upgrade` leaving AGENTS.md & .mcp.json modified in working tree
+    fs.appendFileSync(
+      path.join(repo, 'AGENTS.md'),
+      '\n<!-- simulated lt upgrade harness update -->\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(repo, '.mcp.json'), '{"mcpServers":{}}\n', 'utf8');
+
+    // 1. `lt start` should NOT nag about pre-existing dirty files for AGENTS.md/.mcp.json
+    const startText = runCli(repo, ['start', 'Clean feature with dirty AGENTS.md']);
+    expect(startText.status).toBe(0);
+    expect(startText.stdout).not.toContain('pre-existing dirty file');
+
+    // Extract task ID
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    const identity = loadLocalIdentity(paths);
+    const db = openStateDb(paths.stateDbPath);
+    let taskId = '';
+    try {
+      const row = db
+        .prepare(
+          "SELECT id FROM tasks WHERE status = 'in_progress' ORDER BY created_at DESC LIMIT 1",
+        )
+        .get() as { id: string };
+      taskId = row.id;
+    } finally {
+      db.close();
+    }
+
+    // Commit a real source change while leaving AGENTS.md & .mcp.json uncommitted
+    fs.writeFileSync(
+      path.join(repo, 'src/greet.ts'),
+      'export function greet(name: string): string { return `Hello, ${name}!`; }\n',
+      'utf8',
+    );
+    git(repo, ['add', 'src/greet.ts']);
+    git(repo, ['commit', '-m', 'feat: update greeting']);
+
+    // 2. Stop Gate should NOT ask to commit changes when only AGENTS.md/.mcp.json are uncommitted
+    const db2 = openStateDb(paths.stateDbPath);
+    try {
+      const stopRes = evaluateHookEvent(db2, paths, config, identity, {
+        client: 'antigravity',
+        event: 'stop',
+      });
+      expect(stopRes.decision).toBe('block');
+      expect(stopRes.reason).toContain(`lt done ${taskId}`);
+      expect(stopRes.reason).not.toContain('commit your changes');
+    } finally {
+      db2.close();
+    }
+
+    // 3. `lt done` (WITHOUT --scoped, with requireCleanTree: true) passes & archives cleanly!
+    const doneRes = runCliJson<{ mode: string; task: { status: string } }>(repo, ['done', taskId]);
+    expect(doneRes.status).toBe(0);
+    expect(doneRes.json.mode).toBe('archived');
+    expect(doneRes.json.task.status).toBe('archived');
+
+    // 4. Real uncommitted source files STILL trigger dirty-working-tree block
+    const start2 = runCliJson<{ task: { id: string } }>(repo, ['start', 'Real dirty source check']);
+    expect(start2.status).toBe(0);
+    fs.writeFileSync(path.join(repo, 'src/other.ts'), 'export const other = 123;\n', 'utf8');
+    const blockedDone = runCli(repo, ['done', start2.json.task.id]);
+    expect(blockedDone.status).not.toBe(0);
+    expect(`${blockedDone.stdout}${blockedDone.stderr}`).toContain('dirty-working-tree');
+    expect(`${blockedDone.stdout}${blockedDone.stderr}`).toContain('src/other.ts');
+
+    // 5. Security scan still catches secrets even if accidentally written to AGENTS.md
+    git(repo, ['add', 'src/other.ts']);
+    git(repo, ['commit', '-m', 'feat: commit other']);
+    const fakeSecret = ['sk', 'ant', 'api03', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ1234'].join('-');
+    fs.appendFileSync(path.join(repo, 'AGENTS.md'), `\n${fakeSecret}\n`, 'utf8');
+    const secretBlocked = runCli(repo, ['done', start2.json.task.id]);
+    expect(secretBlocked.status).not.toBe(0);
+    expect(`${secretBlocked.stdout}${secretBlocked.stderr}`).toContain('secret-api-token');
+  });
 });

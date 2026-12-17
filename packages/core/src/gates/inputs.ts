@@ -1,6 +1,6 @@
 import type { GateIssue, TaskRecord } from '../schema/index.js';
 import { getHeadSha, isWorkingTreeClean, matchGlobList, type RepoPaths } from '../util/index.js';
-import { checkSpecTamper, isHarnessScaffoldPath } from './boundary.js';
+import { checkSpecTamper, isHarnessHygieneExcludedPath } from './boundary.js';
 
 const DIRTY_PATH_PREVIEW = 5;
 
@@ -28,7 +28,7 @@ export function checkGateInputs(
   }
   if (!inputs.requireCleanTree) return issues;
   const dirty = inputs.dirtyFiles ?? isWorkingTreeClean(paths.worktreeRoot).dirtyFiles;
-  const files = dirty.filter((file) => !isHarnessScaffoldPath(file));
+  const files = dirty.filter((file) => !isHarnessHygieneExcludedPath(file));
   if (files.length) {
     const hasUnrelatedDirty =
       Boolean(task && task.allowGlobs.length > 0) &&
