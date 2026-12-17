@@ -171,6 +171,7 @@ export function parseDeltaFromBody(body: string): ParsedDelta {
 export interface ArchiveSpecResult {
   mergedSpecPath: string | null;
   removedChangePath: string | null;
+  archivedChangePath: string | null;
   addedCount: number;
   modifiedCount: number;
   removedCount: number;
@@ -178,7 +179,8 @@ export interface ArchiveSpecResult {
 
 /**
  * Merges a change's OpenSpec delta (ADDED / MODIFIED / REMOVED) into `.lattice/specs/<domain>.md`
- * and removes the active change file without touching the git staging index.
+ * and moves the completed change spec to `.lattice/specs/archive/<taskId>.md` so task plans remain
+ * auditable without cluttering active change specs or touching the git staging index.
  */
 export function mergeAndArchiveChangeSpec(
   paths: RepoPaths,
@@ -191,6 +193,7 @@ export function mergeAndArchiveChangeSpec(
     return {
       mergedSpecPath: null,
       removedChangePath: null,
+      archivedChangePath: null,
       addedCount: 0,
       modifiedCount: 0,
       removedCount: 0,
@@ -281,13 +284,23 @@ export function mergeAndArchiveChangeSpec(
     fs.writeFileSync(mergedSpecPath, serialized, 'utf8');
   }
 
+  let archivedChangePath: string | null = null;
   if (fs.existsSync(changePath)) {
-    fs.unlinkSync(changePath);
+    const archiveDir = path.join(paths.specsDir, 'archive');
+    fs.mkdirSync(archiveDir, { recursive: true });
+    archivedChangePath = path.join(archiveDir, `${taskId}.md`);
+    try {
+      fs.renameSync(changePath, archivedChangePath);
+    } catch {
+      fs.copyFileSync(changePath, archivedChangePath);
+      fs.unlinkSync(changePath);
+    }
   }
 
   return {
     mergedSpecPath,
     removedChangePath: changePath,
+    archivedChangePath,
     addedCount: delta.added.length,
     modifiedCount: delta.modified.length,
     removedCount: delta.removed.length,

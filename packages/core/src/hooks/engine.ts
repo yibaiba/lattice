@@ -22,7 +22,7 @@ import {
   recallRecentSessions,
   saveSessionMemory,
 } from '../memory/index.js';
-import { checkStaleSpecs, getRoleContextRefs } from '../specs/index.js';
+import { checkStaleSpecs, getRoleContextRefs, matchLivingSpecInvariants } from '../specs/index.js';
 import { ensureSynced } from '../store/index.js';
 import {
   getAddedDiffLines,
@@ -262,6 +262,26 @@ function setCounter(db: DatabaseSync, key: string, count: number, text = ''): vo
   ).run(key, count, text, nowIso());
 }
 
+function isSpecGuardAlreadySent(
+  db: DatabaseSync,
+  key: string,
+  contentSha: string,
+  ttlMs = 30 * 60_000,
+): boolean {
+  const row = db
+    .prepare('SELECT value_text, updated_at FROM runtime_counters WHERE scope_key = ?')
+    .get(key) as { value_text: string; updated_at: string } | undefined;
+  if (!row || row.value_text !== contentSha) return false;
+  const ageMs = Date.now() - Date.parse(row.updated_at);
+  return Number.isFinite(ageMs) && ageMs >= 0 && ageMs < ttlMs;
+}
+
+function clearSpecGuardCounters(db: DatabaseSync, sessionKey: string): void {
+  db.prepare('DELETE FROM runtime_counters WHERE scope_key LIKE ?').run(
+    `spec_guard:${sessionKey}:%`,
+  );
+}
+
 function incrementBudget(db: DatabaseSync, taskId: string): number {
   const row = db
     .prepare(
@@ -419,9 +439,11 @@ function handleSessionStart(
   t0: number,
 ): HookDecision {
   const branch = paths.isGitRepo ? getCurrentBranch(paths.worktreeRoot) : '';
-  // Start each session with a clean untracked-edit scope tracker so shared-key clients
-  // (e.g. Antigravity without per-turn sessionId) always get a fresh pre-edit safety snapshot.
-  setCounter(db, `untracked_edits:${input.sessionId ?? 'repo'}`, 0, '');
+  // Start each session with a clean untracked-edit scope tracker and spec-guard dedup set
+  // so shared-key clients (e.g. Antigravity without per-turn sessionId) always get fresh guidance.
+  const sessionKey = input.sessionId ?? 'repo';
+  setCounter(db, `untracked_edits:${sessionKey}`, 0, '');
+  clearSpecGuardCounters(db, sessionKey);
 
   // Passive zero-token AutoDream consolidation when threshold reached
   try {
@@ -738,6 +760,27 @@ function handlePreTool(
     const vaccines = matchVaccines(db, paths, config, { relPath, maxItems: 2 });
     for (const v of vaccines) {
       advisories.push(`[Pitfall Vaccine] ${v.rule}${v.fixPattern ? ` -> ${v.fixPattern}` : ''}`);
+    }
+
+    // 6b. Just-in-time Living Spec Invariants matching this file path (once per session & domain, <=600B)
+    if (resolvedProfile.mode !== 'quiet' && !isHarnessHygieneExcludedPath(relPath)) {
+      const specMatches = matchLivingSpecInvariants(db, paths, {
+        relPath,
+        maxSpecs: 2,
+        maxReqsPerSpec: 4,
+      });
+      const sessionKey = input.sessionId ?? 'repo';
+      for (const spec of specMatches) {
+        const guardKey = `spec_guard:${sessionKey}:${spec.domain}`;
+        if (isSpecGuardAlreadySent(db, guardKey, spec.contentSha)) continue;
+        setCounter(db, guardKey, 1, spec.contentSha);
+        const block = capTextBytes(
+          `[Living Spec: ${spec.domain} (${spec.relPath})] Honor module invariants before editing:\n` +
+            spec.reqs.map((r) => `- ${r.summary}`).join('\n'),
+          600,
+        );
+        advisories.push(block);
+      }
     }
 
     // 7. Warn-once-then-enforce Task Scope guard + silent pre-edit safety checkpoint on first untracked code edit
@@ -1112,13 +1155,22 @@ function handleSubagentStart(
     }
   }
 
-  // Inject matching vaccines for task's primary allowed path
+  // Inject matching vaccines & Living Spec invariants for task's primary allowed path/domain
   const firstAllow = task.allowGlobs[0]?.replace(/\*+$/, 'index.ts');
   if (firstAllow) {
     const vaccines = matchVaccines(db, paths, config, { relPath: firstAllow, maxItems: 2 });
     for (const v of vaccines) {
       lines.push(`Vaccine: ${v.rule}`);
     }
+  }
+  const specMatches = matchLivingSpecInvariants(db, paths, {
+    relPath: firstAllow,
+    domain: task.domain ?? undefined,
+    maxSpecs: 1,
+    maxReqsPerSpec: 3,
+  });
+  for (const spec of specMatches) {
+    lines.push(`LivingSpec(${spec.domain}): ${spec.reqs.map((r) => r.summary).join(' | ')}`);
   }
 
   const injected = capTextBytes(lines.join('\n'), config.budget.maxSessionInjectBytes);
@@ -1255,9 +1307,11 @@ function handleStop(
         setCounter(db, stopTsKey, 1, nowIso());
       }
     }
-    // Reset untracked-edit scope tracker on clean L0 turn completion so the next turn
-    // captures a fresh pre-edit safety checkpoint and scope reminder even without a new session_id.
+    // Reset untracked-edit scope tracker & spec-guard dedup on clean L0 turn completion so the
+    // next turn captures a fresh pre-edit safety checkpoint and spec reminder.
+    const sessionKey = input.sessionId ?? 'repo';
     setCounter(db, untrackedKey, 0, '');
+    clearSpecGuardCounters(db, sessionKey);
     return { decision: 'allow', latencyMs: performance.now() - t0 };
   }
   if (task.status !== 'in_progress' && task.status !== 'rework' && task.status !== 'claimed') {

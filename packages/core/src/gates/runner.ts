@@ -217,8 +217,8 @@ export function runDeterministicGate(
             issues.push({
               gate: 'ac',
               ruleId: 'ac-evidence-missing',
-              severity: 'block',
-              message: `Manual AC ${ac.id} ("${ac.text}") missing verification evidence`,
+              severity: task.rigor === 'L2' ? 'block' : 'warn',
+              message: `Manual AC ${ac.id} ("${ac.text}") missing verification evidence (pass --evidence "${ac.id}:<note>" on 'lt done' or add ::<verifyCmd>)`,
             });
           }
         }

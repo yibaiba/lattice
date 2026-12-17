@@ -127,6 +127,7 @@ import {
   syncChangeSpec,
   transitionTask,
   validateChangeSpec,
+  verifyLivingSpec,
   verifyTaskGrounding,
   type HarnessMode,
   type HarnessProfile,
@@ -1417,6 +1418,25 @@ export async function runMainCli(argv: string[]): Promise<void> {
         const doc = showSpec(db, paths, target);
         if (!doc) throw new Error(`Spec not found: ${target}`);
         printOut(doc, globalJson(), doc.raw.trimEnd());
+      } finally {
+        db.close();
+      }
+    });
+
+  specCmd
+    .command('verify <domain>')
+    .description('Mark a Living Spec verified at current HEAD (refreshes verifiedAtSha)')
+    .action((domain: string) => {
+      const { paths, db } = openCtx(globalCwd());
+      try {
+        const res = verifyLivingSpec(db, paths, domain);
+        printOut(
+          res,
+          globalJson(),
+          `Verified ${res.relPath} at ${res.verifiedAtSha.slice(0, 8)}${
+            res.previousSha ? ` (was ${res.previousSha.slice(0, 8)})` : ''
+          }`,
+        );
       } finally {
         db.close();
       }

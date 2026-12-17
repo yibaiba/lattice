@@ -86,12 +86,16 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
   it('runs full L1 loop (start -> gate-fail guard -> done auto-archive) and enforces single active task guard', () => {
     const repo = setupRepo();
 
-    // 1. Start a new L1 task in one command
+    // 1. Start a new L1 task with minimal plan in one command
     const started = runCliJson<{ mode: string; task: { id: string; status: string } }>(repo, [
       'start',
       'Upgrade greet helper',
       '--allow',
       'src/greet.ts',
+      '--step',
+      'Update greet output format',
+      '--ac',
+      'AC-1:greet returns exclamation greeting',
     ]);
     expect(started.status).toBe(0);
     expect(started.json.mode).toBe('created_and_claimed');
@@ -224,7 +228,18 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     const wtStart = runCliJson<{
       task: { id: string };
       worktree: { path: string; branch: string };
-    }>(repo, ['start', 'Isolated wt feature', '--allow', 'src/other.ts', '--wt', '--force']);
+    }>(repo, [
+      'start',
+      'Isolated wt feature',
+      '--allow',
+      'src/other.ts',
+      '--step',
+      'Update other constant',
+      '--ac',
+      'AC-1:other exports 42',
+      '--wt',
+      '--force',
+    ]);
     expect(wtStart.status).toBe(0);
     const wtPath = wtStart.json.worktree.path;
     fs.writeFileSync(path.join(wtPath, 'src/other.ts'), 'export const other = 42;\n', 'utf8');
@@ -305,6 +320,7 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
       'One-shot task',
       '--allow',
       'src/greet.ts',
+      '--quick',
     ]);
     expect(quick.status).toBe(0);
     const archivedId = quick.json.task.id;
@@ -340,7 +356,17 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     const wtStart = runCliJson<{
       task: { id: string };
       worktree: { path: string; branch: string };
-    }>(repo, ['start', 'Main-invoked wt finish', '--allow', 'src/other.ts', '--wt']);
+    }>(repo, [
+      'start',
+      'Main-invoked wt finish',
+      '--allow',
+      'src/other.ts',
+      '--step',
+      'Update other constant in worktree',
+      '--ac',
+      'AC-1:other exports 777',
+      '--wt',
+    ]);
     expect(wtStart.status).toBe(0);
     const wtTaskId = wtStart.json.task.id;
     const wtPath = wtStart.json.worktree.path;
@@ -367,6 +393,10 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
       'Upgrade onboarding flow',
       '--allow',
       'src/greet.ts',
+      '--step',
+      'Update welcome message',
+      '--ac',
+      'AC-1:greet returns welcome string',
     ]);
     expect(startRes.status).toBe(0);
     const l1Id = startRes.json.task.id;
@@ -448,7 +478,11 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     const repo = setupRepo();
 
     // 1. Active task with NO edits can still be cancelled cleanly without --force
-    const emptyStart = runCliJson<{ task: { id: string } }>(repo, ['start', 'Mistaken task']);
+    const emptyStart = runCliJson<{ task: { id: string } }>(repo, [
+      'start',
+      'Mistaken task',
+      '--quick',
+    ]);
     expect(emptyStart.status).toBe(0);
     const emptyCancel = runCli(repo, ['task', 'cancel', emptyStart.json.task.id]);
     expect(emptyCancel.status).toBe(0);
@@ -459,6 +493,7 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
       'Dirty edit task',
       '--allow',
       'src/greet.ts',
+      '--quick',
     ]);
     expect(dirtyStart.status).toBe(0);
     const dirtyId = dirtyStart.json.task.id;
@@ -628,7 +663,7 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     const byTitle = runCliJson<{
       task: { id: string; domain: string | null };
       autoMatchedDomain: { domain: string; matchedBy: string } | null;
-    }>(repo, ['start', 'Refine auth session timeout']);
+    }>(repo, ['start', 'Refine auth session timeout', '--quick']);
     expect(byTitle.status).toBe(0);
     expect(byTitle.json.task.domain).toBe('auth');
     expect(byTitle.json.autoMatchedDomain?.matchedBy).toBe('title');
@@ -640,6 +675,7 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
       'Unrelated helper tweak',
       '--allow',
       'src/other.ts',
+      '--quick',
     ]);
     expect(noDomainStart.status).toBe(0);
     fs.writeFileSync(path.join(repo, 'src/other.ts'), 'export const other = 43;\n', 'utf8');
@@ -667,7 +703,7 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     fs.writeFileSync(path.join(repo, '.mcp.json'), '{"mcpServers":{}}\n', 'utf8');
 
     // 1. `lt start` should NOT nag about pre-existing dirty files for AGENTS.md/.mcp.json
-    const startText = runCli(repo, ['start', 'Clean feature with dirty AGENTS.md']);
+    const startText = runCli(repo, ['start', 'Clean feature with dirty AGENTS.md', '--quick']);
     expect(startText.status).toBe(0);
     expect(startText.stdout).not.toContain('pre-existing dirty file');
 
@@ -718,7 +754,11 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     expect(doneRes.json.task.status).toBe('archived');
 
     // 4. Real uncommitted source files STILL trigger dirty-working-tree block
-    const start2 = runCliJson<{ task: { id: string } }>(repo, ['start', 'Real dirty source check']);
+    const start2 = runCliJson<{ task: { id: string } }>(repo, [
+      'start',
+      'Real dirty source check',
+      '--quick',
+    ]);
     expect(start2.status).toBe(0);
     fs.writeFileSync(path.join(repo, 'src/other.ts'), 'export const other = 123;\n', 'utf8');
     const blockedDone = runCli(repo, ['done', start2.json.task.id]);
@@ -734,5 +774,188 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
     const secretBlocked = runCli(repo, ['done', start2.json.task.id]);
     expect(secretBlocked.status).not.toBe(0);
     expect(`${secretBlocked.stdout}${secretBlocked.stderr}`).toContain('secret-api-token');
+  });
+
+  it('refuses hollow lt start specs, executes planned ACs on lt done, and preserves archived specs in .lattice/specs/archive/', () => {
+    const repo = setupRepo();
+
+    // 1. Hollow `lt start "<title>"` without --allow, --step, --ac is refused
+    const hollow = runCli(repo, ['start', 'Hollow task with no plan']);
+    expect(hollow.status).not.toBe(0);
+    const hollowMsg = `${hollow.stdout}${hollow.stderr}`;
+    expect(hollowMsg).toContain('Refusing hollow task spec');
+    expect(hollowMsg).toContain('--allow');
+    expect(hollowMsg).toContain('--step');
+    expect(hollowMsg).toContain('--ac');
+
+    // 2. Planned `lt start` creates real Change Spec with scope, steps, and verifiable AC
+    const planned = runCliJson<{
+      task: { id: string; steps: Array<{ id: string }>; acs: Array<{ id: string }> };
+    }>(repo, [
+      'start',
+      'Add friendly greeting formatter',
+      '--allow',
+      'src/greet.ts',
+      '--step',
+      'Update greet formatter in src/greet.ts',
+      '--step',
+      'Verify greet output contract',
+      '--ac',
+      'AC-1:greet returns formatted greeting::node -e "process.exit(0)"',
+    ]);
+    expect(planned.status).toBe(0);
+    const taskId = planned.json.task.id;
+    expect(planned.json.task.steps.map((s) => s.id)).toEqual(['S1', 'S2']);
+    expect(planned.json.task.acs.map((a) => a.id)).toEqual(['AC-1']);
+
+    fs.writeFileSync(
+      path.join(repo, 'src/greet.ts'),
+      'export function greet(name: string): string { return `Hi, ${name}!`; }\n',
+      'utf8',
+    );
+    git(repo, ['add', 'src/greet.ts']);
+    git(repo, ['commit', '-m', 'feat: friendly greet formatter']);
+
+    // 3. `lt done` runs AC verify and moves Change Spec into `.lattice/specs/archive/<id>.md`
+    const done = runCliJson<{
+      mode: string;
+      report: { acResults: Array<{ acId: string; passed: boolean }> };
+      specMerge: { archivedChangePath: string | null };
+    }>(repo, ['done', taskId]);
+    expect(done.status).toBe(0);
+    expect(done.json.mode).toBe('archived');
+    expect(done.json.report.acResults).toEqual([
+      expect.objectContaining({ acId: 'AC-1', passed: true }),
+    ]);
+    expect(fs.existsSync(path.join(repo, '.lattice/specs/changes', `${taskId}.md`))).toBe(false);
+    expect(fs.existsSync(path.join(repo, '.lattice/specs/archive', `${taskId}.md`))).toBe(true);
+    expect(done.json.specMerge.archivedChangePath).toContain(`.lattice/specs/archive/${taskId}.md`);
+
+    // 4. `lt spec show <taskId>` still resolves the archived change spec, while `lt spec list` stays clean
+    const shown = runCli(repo, ['spec', 'show', taskId]);
+    expect(shown.status).toBe(0);
+    expect(shown.stdout).toContain('Add friendly greeting formatter');
+    const listed = runCliJson<{
+      living: Array<{ domain: string }>;
+      changes: Array<{ taskId: string }>;
+    }>(repo, ['spec', 'list']);
+    expect(listed.json.living.map((l) => l.domain)).not.toContain(taskId);
+    expect(listed.json.changes.map((c) => c.taskId)).not.toContain(taskId);
+  });
+
+  it('auto-bootstraps Living Specs on init(auto:true), injects invariants once per session on PreToolUse, and refreshes via lt spec verify', () => {
+    const home = makeTempDir('lt-spec-live-home-');
+    process.env.LATTICE_HOME = home;
+    const repo = makeTempDir('lt-spec-live-repo-');
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', 'user.name', 'Tester']);
+    git(repo, ['config', 'user.email', 'tester@example.com']);
+    fs.mkdirSync(path.join(repo, 'src/auth'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'src/billing'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'src/auth/login.ts'),
+      'export function login(u: string): boolean { return u.length > 0; }\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src/auth/token.ts'),
+      'import { login } from "./login.js";\nexport function issueToken(u: string): string { return login(u) ? "tok" : ""; }\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(repo, 'src/billing/invoice.ts'),
+      'export function total(n: number): number { return n * 100; }\n',
+      'utf8',
+    );
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init modules']);
+
+    // 1. `initProject({ auto: true })` automatically bootstraps baseline Living Specs!
+    const initRes = initProject({ cwd: repo, targets: ['claude'], auto: true, actor: 'dev-1' });
+    expect(
+      initRes.actions.some((a) => a.detail.includes('Bootstrapped baseline Living Spec')),
+    ).toBe(true);
+    expect(fs.existsSync(path.join(repo, '.lattice/specs/auth.md'))).toBe(true);
+
+    // Enrich `auth.md` with a real REQ-AUTH-01 invariant
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    const identity = loadLocalIdentity(paths);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      initLivingSpec(db, paths, {
+        domain: 'auth',
+        tracks: ['src/auth/**'],
+        overwrite: true,
+        requirements: [
+          {
+            id: 'REQ-AUTH-01',
+            title: 'No empty login',
+            body: 'Auth login MUST reject empty usernames and never issue tokens for anonymous callers.',
+          },
+        ],
+      });
+
+      // 2. First PreToolUse on `src/auth/login.ts` injects Living Spec invariant
+      const firstEdit = evaluateHookEvent(db, paths, config, identity, {
+        client: 'claude',
+        event: 'pre_tool',
+        sessionId: 'sess-1',
+        toolName: 'Edit',
+        filePath: path.join(repo, 'src/auth/login.ts'),
+        newContent: 'export function login(u: string): boolean { return u.trim().length > 0; }\n',
+      });
+      expect(firstEdit.decision).toBe('allow');
+      expect(firstEdit.additionalContext).toContain('[Living Spec: auth (.lattice/specs/auth.md)]');
+      expect(firstEdit.additionalContext).toContain('REQ-AUTH-01');
+
+      // 3. Second PreToolUse on `src/auth/token.ts` in same session is deduplicated (no spam)
+      const secondEdit = evaluateHookEvent(db, paths, config, identity, {
+        client: 'claude',
+        event: 'pre_tool',
+        sessionId: 'sess-1',
+        toolName: 'Edit',
+        filePath: path.join(repo, 'src/auth/token.ts'),
+        newContent:
+          'import { login } from "./login.js";\nexport function issueToken(u: string): string { return login(u) ? "tok2" : ""; }\n',
+      });
+      expect(secondEdit.decision).toBe('allow');
+      expect(secondEdit.additionalContext ?? '').not.toContain('[Living Spec: auth');
+
+      // 4. After SessionStart, editing `src/auth/login.ts` freshly re-injects the Living Spec invariant
+      evaluateHookEvent(db, paths, config, identity, {
+        client: 'claude',
+        event: 'session_start',
+        sessionId: 'sess-1',
+      });
+      const freshEdit = evaluateHookEvent(db, paths, config, identity, {
+        client: 'claude',
+        event: 'pre_tool',
+        sessionId: 'sess-1',
+        toolName: 'Edit',
+        filePath: path.join(repo, 'src/auth/login.ts'),
+        newContent: 'export function login(u: string): boolean { return Boolean(u.trim()); }\n',
+      });
+      expect(freshEdit.additionalContext).toContain('[Living Spec: auth (.lattice/specs/auth.md)]');
+    } finally {
+      db.close();
+    }
+
+    // 5. `lt spec verify auth` refreshes verifiedAtSha to current HEAD
+    fs.writeFileSync(
+      path.join(repo, 'src/auth/login.ts'),
+      'export function login(u: string): boolean { return u.trim().length > 0; }\n',
+      'utf8',
+    );
+    git(repo, ['add', 'src/auth/login.ts']);
+    git(repo, ['commit', '-m', 'chore(auth): trim username']);
+    const headSha = git(repo, ['rev-parse', 'HEAD']);
+    const verified = runCliJson<{ domain: string; verifiedAtSha: string }>(repo, [
+      'spec',
+      'verify',
+      'auth',
+    ]);
+    expect(verified.status).toBe(0);
+    expect(verified.json.verifiedAtSha).toBe(headSha);
   });
 });

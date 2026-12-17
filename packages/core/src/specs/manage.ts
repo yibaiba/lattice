@@ -564,23 +564,31 @@ export function showSpec(
   const trimmed = target.trim();
   if (!trimmed) return null;
 
-  // 1. Check active change spec by task ID
+  // 1. Check active or archived change spec by task ID
   const changePath = getChangeFilePath(paths, trimmed);
-  if (fs.existsSync(changePath)) {
-    const raw = fs.readFileSync(changePath, 'utf8');
+  const archivedPath = path.join(paths.specsDir, 'archive', `${trimmed}.md`);
+  const resolvedChangePath = fs.existsSync(changePath)
+    ? changePath
+    : fs.existsSync(archivedPath)
+      ? archivedPath
+      : null;
+  if (resolvedChangePath) {
+    const raw = fs.readFileSync(resolvedChangePath, 'utf8');
     const hash = sha256(raw);
     const { data, body } = parseFrontmatter<Record<string, unknown>>(raw);
     const task = getTaskById(db, trimmed);
     return {
       kind: 'change',
       id: typeof data.id === 'string' ? data.id : trimmed,
-      relPath: normalizeRelPath(path.relative(paths.worktreeRoot, changePath)),
+      relPath: normalizeRelPath(path.relative(paths.worktreeRoot, resolvedChangePath)),
       raw,
       hash,
       frontmatter: data,
       parsedDelta: parseDeltaFromBody(body),
       taskStatus: task?.status ?? 'untracked',
-      dirty: Boolean(task && task.specHash && task.specHash !== hash),
+      dirty: Boolean(
+        resolvedChangePath === changePath && task && task.specHash && task.specHash !== hash,
+      ),
     };
   }
 
@@ -607,7 +615,9 @@ export function showSpec(
     const raw = fs.readFileSync(direct, 'utf8');
     const { data, body } = parseFrontmatter<Record<string, unknown>>(raw);
     const relPath = normalizeRelPath(path.relative(paths.worktreeRoot, direct));
-    const isChange = relPath.startsWith('.lattice/specs/changes/');
+    const isChange =
+      relPath.startsWith('.lattice/specs/changes/') ||
+      relPath.startsWith('.lattice/specs/archive/');
     const id = isChange
       ? typeof data.id === 'string'
         ? data.id
@@ -1196,4 +1206,153 @@ export function appendAddedDeltasToChangeDoc(
 
   fs.writeFileSync(changePath, stringifyFrontmatter(parsed.data, body), 'utf8');
   return renderedBlocks.length;
+}
+
+export interface LivingSpecInvariantMatch {
+  domain: string;
+  relPath: string;
+  contentSha: string;
+  reqs: Array<{ reqId: string; summary: string }>;
+}
+
+/**
+ * Ultra-fast (<1ms) SQLite lookup returning non-placeholder `REQ-*` invariants for any
+ * Living Spec whose `tracks` match `relPath` (or exact `domain` fallback).
+ * Used by `PreToolUse` and `SubagentStart` hooks so Living Specs actively guard edits.
+ */
+export function matchLivingSpecInvariants(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  opts: { relPath?: string; domain?: string; maxSpecs?: number; maxReqsPerSpec?: number },
+): LivingSpecInvariantMatch[] {
+  const maxSpecs = Math.max(1, opts.maxSpecs ?? 2);
+  const maxReqs = Math.max(1, opts.maxReqsPerSpec ?? 4);
+  const normRel = opts.relPath ? normalizeRelPath(opts.relPath) : null;
+  const targetDomain = opts.domain?.trim().toLowerCase() || null;
+  if (!normRel && !targetDomain) return [];
+
+  let rows = db
+    .prepare('SELECT rel_path, domain, tracks_json, content_sha FROM specs_index ORDER BY domain')
+    .all() as Array<{
+    rel_path: string;
+    domain: string;
+    tracks_json: string;
+    content_sha: string;
+  }>;
+
+  // Lazy-index once if Living Spec files exist on disk but SQLite index is empty
+  if (rows.length === 0 && listLivingSpecFiles(paths).length > 0) {
+    indexLivingSpecs(db, paths);
+    rows = db
+      .prepare('SELECT rel_path, domain, tracks_json, content_sha FROM specs_index ORDER BY domain')
+      .all() as Array<{
+      rel_path: string;
+      domain: string;
+      tracks_json: string;
+      content_sha: string;
+    }>;
+  }
+
+  const results: LivingSpecInvariantMatch[] = [];
+  for (const row of rows) {
+    if (results.length >= maxSpecs) break;
+    let tracks: string[] = [];
+    try {
+      tracks = JSON.parse(row.tracks_json) as string[];
+    } catch {
+      tracks = [];
+    }
+    const domainHit = Boolean(targetDomain && row.domain.toLowerCase() === targetDomain);
+    const pathHit = Boolean(normRel && tracks.length > 0 && matchGlobList(normRel, tracks));
+    if (!domainHit && !pathHit) continue;
+
+    // Prefer already-indexed body in specs_fts to avoid disk I/O on hot hook path
+    const ftsRow = db.prepare('SELECT body FROM specs_fts WHERE rel_path = ?').get(row.rel_path) as
+      { body: string } | undefined;
+    let body = ftsRow?.body ?? '';
+    if (!body) {
+      const abs = path.join(paths.worktreeRoot, row.rel_path);
+      if (fs.existsSync(abs)) {
+        body = parseFrontmatter<Record<string, unknown>>(fs.readFileSync(abs, 'utf8')).body;
+      }
+    }
+    if (!body) continue;
+
+    const placeholders = new Set(findLivingSpecPlaceholderReqs(body));
+    const reqs = extractLivingRequirements(body)
+      .filter((r) => !placeholders.has(r.reqId))
+      .slice(0, maxReqs)
+      .map((r) => {
+        const title = r.heading.replace(/^#{1,6}\s+/, '').trim();
+        const firstMeaningful =
+          r.content
+            .split(/\r?\n/)
+            .map((l) =>
+              l
+                .replace(/^[-*]\s+/, '')
+                .replace(/\*\*/g, '')
+                .trim(),
+            )
+            .find((l) => l.length > 0 && !/^#{1,6}\s+/.test(l)) ?? '';
+        const combined = firstMeaningful ? `${title} — ${firstMeaningful}` : title;
+        const summary = combined.length > 150 ? `${combined.slice(0, 147)}...` : combined;
+        return { reqId: r.reqId, summary };
+      });
+
+    if (reqs.length > 0) {
+      results.push({
+        domain: row.domain,
+        relPath: row.rel_path,
+        contentSha: row.content_sha,
+        reqs,
+      });
+    }
+  }
+
+  return results;
+}
+
+export interface VerifyLivingSpecResult {
+  domain: string;
+  relPath: string;
+  previousSha: string | null;
+  verifiedAtSha: string;
+}
+
+/**
+ * Refreshes a Living Spec's `verifiedAtSha` to current `HEAD` after human/agent verification
+ * so normal non-breaking changes do not trigger false `STALE` warnings.
+ */
+export function verifyLivingSpec(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  domain: string,
+): VerifyLivingSpecResult {
+  const safeDomain = domain
+    .trim()
+    .replace(/\.md$/i, '')
+    .replace(/[^a-zA-Z0-9._-]/g, '-');
+  if (!safeDomain) throw new Error('A Living Spec domain name is required.');
+  const filePath = path.join(paths.specsDir, `${safeDomain}.md`);
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Living spec not found: .lattice/specs/${safeDomain}.md`);
+  }
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const parsed = parseFrontmatter<Record<string, unknown>>(raw);
+  const previousSha =
+    typeof parsed.data.verifiedAtSha === 'string' ? parsed.data.verifiedAtSha : null;
+  const headSha = paths.isGitRepo ? getHeadSha(paths.worktreeRoot) : 'NO_GIT';
+  const nextData = {
+    ...parsed.data,
+    domain: typeof parsed.data.domain === 'string' ? parsed.data.domain : safeDomain,
+    verifiedAtSha: headSha,
+  };
+  fs.writeFileSync(filePath, stringifyFrontmatter(nextData, parsed.body), 'utf8');
+  indexLivingSpecs(db, paths);
+  return {
+    domain: String(nextData.domain),
+    relPath: normalizeRelPath(path.relative(paths.worktreeRoot, filePath)),
+    previousSha,
+    verifiedAtSha: headSha,
+  };
 }

@@ -31,7 +31,7 @@ export function listLivingSpecFiles(paths: RepoPaths): string[] {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name === 'changes') continue;
+        if (entry.name === 'changes' || entry.name === 'archive') continue;
         walk(full);
       } else if (entry.isFile() && entry.name.endsWith('.md')) {
         results.push(full);

@@ -3,8 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
 import {
+  bootstrapLivingSpecs,
   defaultConfig,
   inoculateRepoFromBrain,
+  listLivingSpecFiles,
   loadConfig,
   openStateDb,
   refreshRepoMap,
@@ -864,6 +866,16 @@ export function initProject(opts: InitOptions): InitResult {
             path: paths.stateDbPath,
             detail: `Auto-inoculated ${inoc.inoculatedCount} stack-matched vaccine(s) from Global Brain [${inoc.detectedStacks.join(',')}]`,
           });
+        }
+        if (listLivingSpecFiles(paths).length === 0 && scan.scanned >= 3) {
+          const seeded = bootstrapLivingSpecs(db, paths, { maxDomains: 3 });
+          for (const item of seeded.created) {
+            actions.push({
+              op: 'create',
+              path: item.filePath,
+              detail: `Bootstrapped baseline Living Spec (${item.domain})`,
+            });
+          }
         }
       }
     } finally {

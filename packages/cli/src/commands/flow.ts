@@ -57,6 +57,11 @@ export function registerFlowCommands(
     .option('--ac <spec...>', 'Acceptance criteria in "ID:text[::verifyCmd]" format')
     .option('--strict', 'Enforce allow globs as hard blocks', false)
     .option('--wt', 'Create and attach an isolated Git worktree for this task', false)
+    .option(
+      '--quick',
+      'Skip minimal upfront planning guard (--allow, --step, --ac) for trivial scaffolding',
+      false,
+    )
     .option('--force', 'Override existing active task or draft/claim guards', false)
     .option('--actor <actor>', 'Actor override')
     .action((target: string, opts) => {
@@ -195,6 +200,27 @@ export function registerFlowCommands(
           id: `S${idx + 1}`,
           title: s,
         }));
+
+        // Refuse hollow L1/L2 specs unless retroactively anchoring (--from-diff) or explicitly --quick
+        if (rigor !== 'L0' && !opts.fromDiff && !opts.quick) {
+          const missing: string[] = [];
+          if (allowSet.size === 0) missing.push('--allow <glob...>');
+          if (steps.length === 0) missing.push('--step <title...>');
+          if (acs.length === 0) missing.push('--ac "AC-1:<criteria>[::<verifyCmd>]"');
+          if (missing.length > 0) {
+            throw new Error(
+              `Refusing hollow task spec for "${target}" (missing: ${missing.join(', ')}).\n` +
+                `Capture a minimal plan in one command so .lattice/specs/changes/<id>.md records real scope, steps, and acceptance criteria:\n` +
+                `  lt start "${target}" \\\n` +
+                `    --allow "src/module/**" \\\n` +
+                `    --step "Implement core logic" \\\n` +
+                `    --step "Wire UI/integration and tests" \\\n` +
+                `    --ac "AC-1:Expected behavior holds::pnpm test"\n` +
+                `(Use --from-diff to retroactively anchor existing edits, or --quick for trivial scaffolding.)`,
+            );
+          }
+        }
+
         if (steps.length === 0 && rigor !== 'L0') {
           steps.push({ id: 'S1', title: `Implement and verify: ${target}` });
         }
@@ -313,6 +339,10 @@ export function registerFlowCommands(
     .option(
       '--delta <entry...>',
       'Append ADDED requirement delta(s) into Change Spec before archiving (REQ-ID:Title::Body or Title::Body)',
+    )
+    .option(
+      '--evidence <entry...>',
+      'Manual verification evidence for text-only ACs ("AC-1:verified note")',
     )
     .option('--summary <text>', 'Custom session summary')
     .option('--actor <actor>', 'Actor override')
@@ -456,11 +486,22 @@ export function registerFlowCommands(
             ? resolveRepoPaths(task.worktreePath)
             : paths;
 
+        const manualEvidence: Record<string, string> = {};
+        for (const rawEv of (opts.evidence as string[] | undefined) ?? []) {
+          const idx = rawEv.indexOf(':');
+          if (idx > 0) {
+            const k = rawEv.slice(0, idx).trim();
+            const v = rawEv.slice(idx + 1).trim();
+            if (k && v) manualEvidence[k] = v;
+          }
+        }
+
         // 1. Run deterministic gate FIRST (before marking any L1 steps done)
         const report = runDeterministicGate(db, effectivePaths, config, {
           taskId: task.id,
           scoped: Boolean(opts.scoped),
           mutate: Boolean(opts.mutate),
+          manualEvidence: Object.keys(manualEvidence).length > 0 ? manualEvidence : undefined,
           actor,
         });
         if (!report.passed) {
@@ -585,6 +626,11 @@ export function registerFlowCommands(
           nextStep: 'Run `lt next` for the next task or `lt pr` to export PR summary',
         });
 
+        const specTip =
+          !archived.specMerge.mergedSpecPath && resolvedDomain
+            ? `\n  spec tip: touched living spec '${resolvedDomain}' — pass '--delta "REQ-ID:Title::Rule"' when invariants change, or run 'lt spec verify ${resolvedDomain}'.`
+            : '';
+
         printOut(
           {
             mode: 'archived',
@@ -599,9 +645,13 @@ export function registerFlowCommands(
             (autoCompletedSteps.length > 0
               ? `\n  steps completed: ${autoCompletedSteps.join(', ')}`
               : '') +
+            (archived.specMerge.archivedChangePath
+              ? `\n  archived spec: ${path.relative(effectivePaths.worktreeRoot, archived.specMerge.archivedChangePath)}`
+              : '') +
             (archived.specMerge.mergedSpecPath
               ? `\n  spec merged: +${archived.specMerge.addedCount}/~${archived.specMerge.modifiedCount}/-${archived.specMerge.removedCount} into ${archived.specMerge.mergedSpecPath}`
               : '') +
+            specTip +
             `\n  session: ${handoff.session.id}`,
         );
       } finally {
