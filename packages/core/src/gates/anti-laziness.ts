@@ -347,7 +347,9 @@ export function scanLinesForLaziness(
           }
         }
 
-        if (!sawOpenBrace) continue;
+        // Only flag assertion-less tests when the scanned hunk actually contains the complete
+        // test block (closing `}` reached); partial Edit hunks of a larger test have assertions below.
+        if (!sawOpenBrace || depth > 0) continue;
         const body = bodyParts.join('\n');
         const hasAssertion =
           /\b(?:expect|assert|should|toThrow|rejects|resolves|verify|check|strictEqual|deepEqual|match)\b/.test(

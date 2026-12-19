@@ -184,4 +184,32 @@ describe('Anti-Laziness, Anti-Fake-Test, Anti-Hallucination & Spec Integrity Gat
       db.close();
     }
   });
+
+  it('ignores partial Edit hunks of larger tests while still blocking complete assertion-less tests', () => {
+    const config = defaultConfig();
+
+    // 1. Partial Edit hunk covering only the setup lines of a test (closing `}` is below the hunk)
+    const partialHunk = [
+      "test('Skill changes create immutable versions', async () => {",
+      '  const ctx = await createTestContext();',
+      '  const created = await ctx.skills.create({ name: "demo" });',
+      '  await ctx.skills.publish(created.id);',
+    ].join('\n');
+    const partialRes = scanContentForLaziness('tests/skills.test.ts', partialHunk, config, {
+      mode: 'edit',
+    });
+    expect(partialRes.issues.some((i) => i.ruleId === 'no-assertionless-test')).toBe(false);
+
+    // 2. Complete newly added test block with closing `}` and zero assertions MUST still be blocked
+    const emptyCompleteTest = [
+      "test('fake empty test without assertions', async () => {",
+      '  const x = 1 + 1;',
+      '  void x;',
+      '});',
+    ].join('\n');
+    const completeRes = scanContentForLaziness('tests/skills.test.ts', emptyCompleteTest, config, {
+      mode: 'edit',
+    });
+    expect(completeRes.issues.some((i) => i.ruleId === 'no-assertionless-test')).toBe(true);
+  });
 });
