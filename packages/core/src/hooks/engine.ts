@@ -671,9 +671,9 @@ function handlePreTool(
       );
     }
 
-    if (resolvedProfile.risk.highBlastCallers >= 5) {
+    if (resolvedProfile.risk.fileBlastCallers >= 5) {
       advisories.push(
-        `[High Blast Radius] '${relPath}' has ${resolvedProfile.risk.highBlastCallers} downstream callers. Check contracts via 'lt blast ${relPath}' before changing signatures.`,
+        `[High Blast Radius] '${relPath}' has ${resolvedProfile.risk.fileBlastCallers} downstream callers. Check contracts via 'lt blast ${relPath}' before changing signatures.`,
       );
     }
 

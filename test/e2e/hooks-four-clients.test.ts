@@ -13,6 +13,7 @@ import {
   openStateDb,
   readRegistry,
   recallRecentSessions,
+  refreshRepoMap,
   resolveRepoPaths,
   rollbackToCheckpoint,
   runHookFast,
@@ -841,5 +842,65 @@ describe('Unified 4-Client Hook Engine, Doom-Loop Breaker & Cold-Start Latency',
     const stats = getRepoStats(db, paths);
     db.close();
     expect(stats.avgHookLatencyMs).toBeLessThan(120);
+  });
+
+  it('attributes [High Blast Radius] strictly to the edited file rather than leaking task-wide max callers onto zero-caller files', () => {
+    const repo = setupRepo();
+    fs.writeFileSync(path.join(repo, 'src/core.ts'), 'export const core = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'src/style.css'), 'body { color: black; }\n', 'utf8');
+    for (let i = 1; i <= 6; i += 1) {
+      fs.writeFileSync(
+        path.join(repo, `src/caller${i}.ts`),
+        `import { core } from './core.js';\nexport const c${i} = core;\n`,
+        'utf8',
+      );
+    }
+
+    const paths = resolveRepoPaths(repo);
+    const cfg = loadConfig(paths);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      // Index real repo_edges for src/core.ts (6 downstream callers) and claim a task allowing both files
+      refreshRepoMap(db, repo);
+      const task = createTask(db, paths, cfg, {
+        title: 'Mixed high-blast and css task',
+        rigor: 'L1',
+        allow: ['src/core.ts', 'src/style.css'],
+        actor: 'dev-1',
+      });
+      claimTask(db, paths, cfg, { taskId: task.id, actor: 'dev-1' });
+    } finally {
+      db.close();
+    }
+
+    // 1. Editing src/core.ts (6 real callers) MUST emit High Blast Radius warning
+    const coreOut = JSON.parse(
+      runHookFast({
+        event: 'pre_tool',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({
+          tool_name: 'Edit',
+          tool_input: { file_path: 'src/core.ts', new_string: 'export const core = 2;\n' },
+        }),
+      }).stdout,
+    );
+    expect(coreOut.hookSpecificOutput?.additionalContext).toContain(
+      "[High Blast Radius] 'src/core.ts' has 6 downstream callers",
+    );
+
+    // 2. Editing src/style.css (0 callers) in the same task MUST NOT inherit src/core.ts's 6 callers
+    const cssOut = JSON.parse(
+      runHookFast({
+        event: 'pre_tool',
+        client: 'claude',
+        cwd: repo,
+        stdinText: JSON.stringify({
+          tool_name: 'Edit',
+          tool_input: { file_path: 'src/style.css', new_string: 'body { color: navy; }\n' },
+        }),
+      }).stdout,
+    );
+    expect(cssOut.hookSpecificOutput?.additionalContext ?? '').not.toContain('[High Blast Radius]');
   });
 });

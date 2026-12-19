@@ -22,6 +22,7 @@ export interface AimdState {
 
 export interface RiskAssessment {
   highRiskPath: boolean;
+  fileBlastCallers: number;
   highBlastCallers: number;
   isL2: boolean;
   highRisk: boolean;
@@ -329,14 +330,19 @@ export function assessEditRisk(
     }
   }
   const highRiskPath = candidatePaths.some((p) => matchGlobList(p, DEFAULT_HIGH_RISK_GLOBS));
-  let highBlastCallers = 0;
-  for (const p of candidatePaths.slice(0, 12)) {
+  let fileBlastCallers = 0;
+  for (const p of relPaths.slice(0, 12)) {
+    const cnt = getDirectDownstreamCallerCount(db, p);
+    if (cnt > fileBlastCallers) fileBlastCallers = cnt;
+  }
+  let highBlastCallers = fileBlastCallers;
+  for (const p of candidatePaths.slice(relPaths.length, 12)) {
     const cnt = getDirectDownstreamCallerCount(db, p);
     if (cnt > highBlastCallers) highBlastCallers = cnt;
   }
   const isL2 = task?.rigor === 'L2';
   const highRisk = highRiskPath || highBlastCallers >= 5 || isL2;
-  return { highRiskPath, highBlastCallers, isL2, highRisk };
+  return { highRiskPath, fileBlastCallers, highBlastCallers, isL2, highRisk };
 }
 
 function getCachedSessionModel(db: DatabaseSync, sessionId?: string): string | undefined {
