@@ -523,6 +523,9 @@ function handleSessionStart(
   const latest = sessions[0];
   if (latest) {
     lines.push(`LastSession: ${latest.summary}`);
+    if (latest.decisions.length > 0) {
+      lines.push(`RecentDecisions: ${latest.decisions.slice(0, 3).join(' | ')}`);
+    }
     if (latest.openLoops.length > 0) {
       lines.push(`OpenLoops: ${latest.openLoops.slice(0, 3).join('; ')}`);
     }

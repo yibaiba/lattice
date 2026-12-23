@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
-import { detectRepoProfile, initProject } from '@lattice/adapters';
+import { detectRepoProfile, initProject, renderLatticeDocs } from '@lattice/adapters';
 import {
   createCheckpoint,
   evaluateHookEvent,
@@ -1073,5 +1073,138 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
       matchLivingSpecDomain(paths, ['README.md', 'README_CN.md'], 'Refresh onboarding docs')
         ?.domain,
     ).toBe('release-docs');
+  });
+
+  it('closes the 4-stage loop: restrained Grill Me docs + Hindsight decision/lesson capture & recall across start/done/search/SessionStart', () => {
+    // 1. Verify restrained Grill Me guidance exists in rendered CLI & MCP skills
+    const cliDocs = renderLatticeDocs(false);
+    expect(cliDocs.agentsMd).toContain('0 questions');
+    expect(cliDocs.agentsMd).toContain('(Recommended)');
+    expect(cliDocs.specSkill).toContain('Restrained Clarification');
+    expect(cliDocs.specSkill).toContain('at most 1 round, max 3 questions');
+    expect(cliDocs.specSkill).toContain('(Recommended)');
+    const mcpDocs = renderLatticeDocs(true);
+    expect(mcpDocs.specSkill).toContain('Restrained Clarification');
+    expect(mcpDocs.specSkill).toContain('at most 1 round, max 3 questions');
+
+    const repo = setupRepo();
+
+    // 2. Start task with confirmed Grill decision -> written into Change Spec ## Design & Notes
+    const started = runCliJson<{ task: { id: string; specPath: string } }>(repo, [
+      'start',
+      'Implement token bucket rate limiter',
+      '--allow',
+      'src/greet.ts',
+      '--step',
+      'Add rate limiter helper',
+      '--ac',
+      'AC-1:greet still compiles::node -e "process.exit(0)"',
+      '--decision',
+      'Fail-open on Redis timeout to protect checkout availability',
+    ]);
+    expect(started.status).toBe(0);
+    const taskId = started.json.task.id;
+    const specRaw = fs.readFileSync(path.join(repo, started.json.task.specPath), 'utf8');
+    expect(specRaw).toContain('## Design & Notes');
+    expect(specRaw).toContain('### Decisions');
+    expect(specRaw).toContain('Fail-open on Redis timeout to protect checkout availability');
+
+    // Make a real committed edit within allow globs
+    fs.writeFileSync(
+      path.join(repo, 'src/greet.ts'),
+      'export function greet(name: string): string { return `RateLimited ${name}`; }\n',
+      'utf8',
+    );
+    git(repo, ['add', 'src/greet.ts']);
+    git(repo, ['commit', '-m', 'feat: add rate limiter hook']);
+
+    // 3. Finish with an extra --decision and --lesson -> harvests Change Spec decision + persists both
+    const finished = runCliJson<{
+      mode: string;
+      session: { id: string; decisions: string[] };
+      savedDecisions: string[];
+      savedLessons: Array<{ id: string; trigger: string; rule: string; fixPattern: string }>;
+    }>(repo, [
+      'done',
+      '--decision',
+      '采用令牌桶限流而非固定窗口',
+      '--lesson',
+      'rate limiter burst::Always cap burst size to 2x steady RPS::Set maxBurst = rps * 2',
+    ]);
+    expect(finished.status).toBe(0);
+    expect(finished.json.mode).toBe('archived');
+    expect(finished.json.savedDecisions).toContain(
+      'Fail-open on Redis timeout to protect checkout availability',
+    );
+    expect(finished.json.savedDecisions).toContain('采用令牌桶限流而非固定窗口');
+    expect(finished.json.session.decisions).toContain(
+      'Fail-open on Redis timeout to protect checkout availability',
+    );
+    expect(finished.json.savedLessons).toHaveLength(1);
+    expect(finished.json.savedLessons[0]?.rule).toContain('cap burst size');
+
+    // 4. `lt mem search` surfaces decisions in snippet for both ASCII (FTS) and CJK (LIKE) queries
+    const asciiSearch = runCliJson<Array<{ source: string; snippet: string }>>(repo, [
+      'mem',
+      'search',
+      'Redis timeout',
+    ]);
+    expect(asciiSearch.status).toBe(0);
+    expect(
+      asciiSearch.json.some(
+        (h) => h.source === 'session' && h.snippet.includes('Fail-open on Redis timeout'),
+      ),
+    ).toBe(true);
+
+    const cjkSearch = runCliJson<Array<{ source: string; snippet: string }>>(repo, [
+      'mem',
+      'search',
+      '令牌桶',
+    ]);
+    expect(cjkSearch.status).toBe(0);
+    expect(
+      cjkSearch.json.some((h) => h.source === 'session' && h.snippet.includes('采用令牌桶限流')),
+    ).toBe(true);
+
+    // 5. SessionStart hook surfaces RecentDecisions automatically
+    const paths = resolveRepoPaths(repo);
+    const config = loadConfig(paths);
+    const identity = loadLocalIdentity(paths);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      const startHook = evaluateHookEvent(db, paths, config, identity, {
+        client: 'claude',
+        event: 'session_start',
+        sessionId: 'sess-hindsight-check',
+      });
+      expect(startHook.additionalContext).toContain('RecentDecisions:');
+      expect(startHook.additionalContext).toContain('Fail-open on Redis timeout');
+    } finally {
+      db.close();
+    }
+
+    // 6. Subsequent `lt start` on a related topic automatically surfaces Hindsight recall
+    const nextStart = runCliJson<{
+      task: { id: string };
+      hindsight: Array<{ source: string; snippet: string }>;
+    }>(repo, [
+      'start',
+      'Tune rate limiter burst settings',
+      '--allow',
+      'src/greet.ts',
+      '--step',
+      'Adjust burst config',
+      '--ac',
+      'AC-1:burst updated::node -e "process.exit(0)"',
+    ]);
+    expect(nextStart.status).toBe(0);
+    expect(nextStart.json.hindsight.length).toBeGreaterThan(0);
+    expect(
+      nextStart.json.hindsight.some(
+        (h) =>
+          h.snippet.includes('cap burst size') || h.snippet.includes('Fail-open on Redis timeout'),
+      ),
+    ).toBe(true);
+    expect(taskId).not.toBe(nextStart.json.task.id);
   });
 });

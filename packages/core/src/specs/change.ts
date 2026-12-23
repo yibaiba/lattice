@@ -209,3 +209,62 @@ export function getRoleContextRefs(
   }
   return out;
 }
+
+/**
+ * Extracts concise decision/design bullets from a Change Spec's `## Design & Notes` section
+ * (checking active `changes/<taskId>.md` first, then `archive/<taskId>.md`) so confirmed
+ * architectural and business trade-offs automatically flow into Hindsight session memory.
+ */
+export function extractDecisionsFromChangeDoc(
+  paths: RepoPaths,
+  taskId: string,
+  maxItems = 5,
+): string[] {
+  const candidates = [
+    getChangeFilePath(paths, taskId),
+    path.join(paths.specsDir, 'archive', `${taskId}.md`),
+  ];
+  let doc: ChangeDocument | null = null;
+  for (const filePath of candidates) {
+    try {
+      doc = readChangeDocument(filePath);
+      if (doc) break;
+    } catch {
+      // Ignore malformed frontmatter when harvesting optional notes
+    }
+  }
+  if (!doc) return [];
+
+  const sectionMatch = doc.body.match(/^## Design & Notes\s*\r?\n([\s\S]*?)(?=^##\s|(?![\s\S]))/m);
+  if (!sectionMatch?.[1]) return [];
+  const section = sectionMatch[1].trim();
+  if (!section) return [];
+
+  const collected: string[] = [];
+  const seen = new Set<string>();
+  const pushClean = (rawLine: string) => {
+    if (collected.length >= maxItems) return;
+    const cleaned = rawLine
+      .replace(/^[-*+]\s+/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned || cleaned.startsWith('#') || /^\*\(none.*\)\*$/i.test(cleaned)) return;
+    const capped = cleaned.length > 240 ? `${cleaned.slice(0, 237)}...` : cleaned;
+    const key = capped.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    collected.push(capped);
+  };
+
+  // Prioritize explicit `### Decisions` entries first, then any remaining notes lines
+  const decisionsSub = section.match(/^### Decisions\s*\r?\n([\s\S]*?)(?=^###\s|(?![\s\S]))/m);
+  if (decisionsSub?.[1]) {
+    for (const line of decisionsSub[1].split(/\r?\n/)) {
+      pushClean(line);
+    }
+  }
+  for (const line of section.split(/\r?\n/)) {
+    pushClean(line);
+  }
+  return collected;
+}

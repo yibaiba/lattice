@@ -12,12 +12,14 @@ const CLI_AGENTS_MD_SNIPPET = `${LATTICE_MARKER_START}
 ## Lattice Harness
 
 This repository uses **Lattice** (progressive CLI + real-time Hooks + 3 Skills; zero always-on MCP overhead).
-- Daily 3-verb loop: plan & start in one command via \`lt start "<title>" --allow "<glob...>" --step "<s1>" --step "<s2>" --ac "AC-1:<criteria>[::<verifyCmd>]"\` (or \`--from-diff\` to retroactively anchor edits, \`--wt\` for isolated worktree) → implement → \`lt done\` (runs gate + ACs, archives plan to \`.lattice/specs/archive/\`, add \`--delta "REQ-ID:Title::Rule"\` to fold invariants into Living Specs); instant rollback: \`lt undo --apply\`.
+- 4-stage loop: **Clarify (restrained)** → **Spec** → **Build & Gate** → **Hindsight**.
+  - Clarify silently first (\`lt map\` / \`lt spec list\` / \`lt mem search\`): ask **0 questions** on clear bugfixes/L0; on ambiguous L1/L2 features ask **at most 1 round (≤3 questions)** covering only direction-changing business/scope trade-offs, each with concise options + a \`(Recommended)\` default.
+  - Plan & start in one command: \`lt start "<title>" --allow "<glob...>" --step "<s1>" --step "<s2>" --ac "AC-1:<criteria>[::<verifyCmd>]" [--decision "<trade-off>"]\` (or \`--from-diff\` to retroactively anchor edits, \`--wt\` for isolated worktree) → implement → \`lt done [--decision "<why>"] [--lesson "<pitfall>"] [--delta "REQ-ID:Title::Rule"]\` (runs gate + ACs, archives plan to \`.lattice/specs/archive/\`, persists decisions/lessons to Hindsight memory); instant rollback: \`lt undo --apply\`.
 - Ground before editing: \`lt map [query]\` / \`lt slice <file#symbol>\` / \`lt blast <file#symbol>\`.
 - Task sizing: tiny 1–2 file fixes stay L0 (no task needed); for features, refactors, or 3+ core source files, plan upfront with \`lt start --allow --step --ac\` (or load \`lattice-spec\` for multi-task DAGs / L2 specs).
 - Follow micro-steps, honor injected Living Spec invariants, never leave stubs/TODOs/skipped or fake tests, and finish via \`lt done\` (never \`lt task cancel\` completed work).
 - On repeated identical errors, stop blind edits: run \`lt mem search <query>\` / \`lt diff\` / \`lt undo\`.
-- Load skills on demand: \`lattice-spec\` (draft & validate specs/DAGs), \`lattice-dev\` (implement, wave, gate), \`lattice-audit\` (independent review & verify).
+- Load skills on demand: \`lattice-spec\` (restrained clarify, draft & validate specs/DAGs), \`lattice-dev\` (implement, wave, gate, record lessons), \`lattice-audit\` (independent review & verify).
 ${LATTICE_MARKER_END}`;
 
 const MCP_AGENTS_MD_SNIPPET = `${LATTICE_MARKER_START}
@@ -44,11 +46,18 @@ Use this skill whenever designing a feature, refactoring a module, bootstrapping
 1. **Explore & Ground First (Zero Guessing)**
    - Inspect existing specs via \`lt spec list\` / \`lt spec show <target>\` and recall durable project truths via \`lt mem facts\` and \`lt mem search <query>\`.
    - Run \`lt map [query]\`, \`lt slice <file#symbol>\`, and \`lt blast <file#symbol>\` to verify real paths, exported symbols, and downstream callers BEFORE naming any file or API in a spec.
-2. **Clarify Before Drafting**
-   - If scope, edge cases, acceptance criteria, or architectural trade-offs are ambiguous, ask focused questions first instead of silently guessing or writing \`TODO\`/\`TBD\` placeholders.
+2. **Restrained Clarification (Grill Without Interrogation)**
+   - **Never ask anything answerable from the repo** (codebase facts, existing Living Specs, or past decisions in \`lt mem\`).
+   - **Right-size questioning**:
+     - Clear bugfix / tiny L0 edit → ask **0 questions**, proceed directly.
+     - Ambiguous L1 feature → ask **at most 1 round, max 3 questions** (skip if requirements are already clear).
+     - High-risk / cross-module / schema L2 change → **at most 2 rounds, max 3 questions/round**.
+   - **Filter ruthlessly**: Only ask questions whose answer changes business rules, user-visible behavior, failure/fallback semantics, data compatibility, or explicit Non-Goals — never low-level implementation trivia.
+   - **Make answering effortless**: Every question MUST include concise A/B options with one marked \`(Recommended)\` so the user can reply \`"default"\` or \`"1A 2B"\`.
+   - **Stop early & lock**: Once key ambiguities are resolved (or the user says "use defaults"), stop questioning immediately, summarize agreed decisions in 2–4 bullets, and pass them via \`--decision\` / \`--notes\` into the Change Spec (and Hindsight).
 3. **Author Grounded Specs (Baseline Living Spec, Change Spec, or Multi-Task DAG)**
    - **Existing undocumented repository / module**: run \`lt spec bootstrap\` to auto-seed code-grounded module specs from the Repo Map, or \`lt spec init <domain> --tracks "src/..." --req "REQ-<DOMAIN>-01:<title>::<real Given/When/Then invariant>"\`.
-   - **Single change (L1 default, L2 for risky/cross-module/multi-agent work)**: call \`lt start "<title>" --allow "..."\` for fast L1 work, or \`lt task create "<title>" --rigor L1|L2 --domain <name> --goal "..." --allow "..." --step "..." --ac "AC-1:<text>::<verifyCmd>" --context-common "file#symbol"\` (add \`--strict\` for L2 and structured OpenSpec \`### ADDED\` / \`### MODIFIED\` / \`### REMOVED\` \`REQ-*\` deltas via \`--delta-file\`). If edits already started without a task, retroactively anchor them via \`lt start "<title>" --from-diff\`.
+   - **Single change (L1 default, L2 for risky/cross-module/multi-agent work)**: call \`lt start "<title>" --allow "..." --step "..." --ac "AC-1:<text>[::<verifyCmd>]" [--decision "<agreed trade-off>"]\` for fast L1 work, or \`lt task create "<title>" --rigor L1|L2 --domain <name> --goal "..." --allow "..." --step "..." --ac "AC-1:<text>::<verifyCmd>" --context-common "file#symbol"\` (add \`--strict\` for L2 and structured OpenSpec \`### ADDED\` / \`### MODIFIED\` / \`### REMOVED\` \`REQ-*\` deltas via \`--delta-file\`). If edits already started without a task, retroactively anchor them via \`lt start "<title>" --from-diff\`.
    - **Multi-task DAG plan**: when breaking work into 2+ coordinated tasks, write a declarative YAML plan and validate/apply atomically via \`lt plan preview <plan.yaml>\` → \`lt plan apply <plan.yaml>\` (rejects dependency cycles and previews conflict-free parallel waves).
    - If you directly edit \`.lattice/specs/changes/<taskId>.md\` on disk while drafting, ALWAYS run \`lt spec sync <taskId>\` to refresh SQLite and \`specHash\`.
 4. **Mechanically Validate & Lock**
@@ -70,7 +79,7 @@ Follow this disciplined loop for any feature, refactor, or bugfix (use \`lt next
    - Recall relevant history via 3-layer progressive disclosure: \`lt mem search <query>\` → \`lt mem timeline <id>\` → \`lt mem get <id>\`, and pin durable project truths with \`lt mem set <key> <value>\`.
 2. **Right-Size Rigor (3-Verb Golden Path)**
    - **L0 Quick**: tiny 1–2 file hotfix; skip spec creation, finish via \`lt done\`. If edits grow to 3+ core files, 120+ lines, or touch sensitive paths, Lattice auto-saves a pre-edit safety checkpoint (\`lt undo --apply\`) and you can promote anytime with \`lt start "<title>" --from-diff\`.
-   - **L1 Change** (default): plan upfront in one command via \`lt start "<title>" --allow "<glob...>" --step "<s1>" --step "<s2>" --ac "AC-1:<criteria>[::<verifyCmd>]"\` (auto-matches Living Spec \`domain\` by tracks/title; use \`--from-diff\` to retroactively anchor edits, \`--wt\` for isolated worktree) → implement while honoring auto-injected Living Spec invariants → \`lt done\` (runs gate + AC checks, completes steps, submits, archives plan to \`.lattice/specs/archive/\`, and saves session memory; use \`--scoped\` if the branch has unrelated dirty WIP, or \`--delta "REQ-ID:Title::Rule"\` to fold new invariants into the Living Spec; \`lt spec verify <domain>\` refreshes staleness after confirming invariants still hold). Never use \`lt task cancel\` to bypass gates after committing real changes.
+   - **L1 Change** (default): plan upfront in one command via \`lt start "<title>" --allow "<glob...>" --step "<s1>" --step "<s2>" --ac "AC-1:<criteria>[::<verifyCmd>]" [--decision "<agreed trade-off>"]\` (auto-matches Living Spec \`domain\` by tracks/title and recalls relevant Hindsight decisions/lessons; use \`--from-diff\` to retroactively anchor edits, \`--wt\` for isolated worktree) → implement while honoring auto-injected Living Spec invariants → \`lt done [--decision "<key trade-off>"] [--lesson "<trigger::rule::fix>"]\` (runs gate + AC checks, completes steps, submits, archives plan to \`.lattice/specs/archive/\`, and persists decisions/lessons into Hindsight memory; use \`--scoped\` if the branch has unrelated dirty WIP, or \`--delta "REQ-ID:Title::Rule"\` to fold new invariants into the Living Spec; \`lt spec verify <domain>\` refreshes staleness after confirming invariants still hold). Never use \`lt task cancel\` to bypass gates after committing real changes.
    - **L2 Rigorous**: architect locks spec via \`lt spec ready <id>\`, implementer starts via \`lt start <id> --wt\`, completes micro-steps, and runs \`lt done\` (gates + submits for independent \`lt review\` / \`lt relay\`).
 3. **Execute Micro-Steps Cleanly**
    - Work one step at a time (\`lt task step <id> <stepId>\`). Never write truncation placeholders (\`// ... existing code\`), unimplemented stubs, \`.skip()\` tests, or tautological assertions.
@@ -117,8 +126,11 @@ Use this skill whenever designing a feature, refactoring a module, bootstrapping
 1. **Explore & Ground First (Zero Guessing)**
    - Inspect existing specs via \`spec(action="list")\` / \`spec(action="show")\` and recall durable project truths via \`memory(action="facts")\` and \`memory(action="search")\`.
    - Run \`ground(action="map")\`, \`ground(action="slice", ref="file#symbol")\`, and \`ground(action="blast", ref="file#symbol")\` to verify real paths, exported symbols, and downstream callers (auto-suggests \`allow\` globs & \`context\` slices) BEFORE naming any file or API in a spec.
-2. **Clarify Before Drafting**
-   - If scope, edge cases, acceptance criteria, or architectural trade-offs are ambiguous, ask focused questions first instead of silently guessing or writing \`TODO\`/\`TBD\` placeholders.
+2. **Restrained Clarification (Grill Without Interrogation)**
+   - **Never ask anything answerable from the repo** (codebase facts, existing Living Specs, or past decisions in \`memory\`).
+   - **Right-size questioning**: clear bugfix/L0 → **0 questions**; ambiguous L1 feature → **at most 1 round, max 3 questions**; high-risk/cross-module L2 → **at most 2 rounds, max 3 questions/round**.
+   - **Filter ruthlessly**: Ask only direction-changing business rules, failure semantics, data compatibility, or Non-Goals — never low-level implementation trivia.
+   - **Make answering effortless**: Every question MUST offer concise A/B options with one marked \`(Recommended)\`, and stop immediately once resolved or when the user chooses defaults.
 3. **Author Grounded Specs (Baseline Living Spec or Change Proposal)**
    - **Existing undocumented module**: bootstrap its Living Spec baseline via \`spec(action="init", domain="...", tracks=["src/.../**"], requirements=[...])\`.
    - **New change (L1 default, L2 for risky/cross-module/multi-agent work)**: call \`task(action="create", ...)\` with:

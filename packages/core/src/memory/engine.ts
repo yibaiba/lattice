@@ -523,6 +523,30 @@ function buildSnippetAround(text: string, needles: string[], maxLen = 140): stri
   return `${start > 0 ? '...' : ''}${compact.slice(start, end)}${end < compact.length ? '...' : ''}`;
 }
 
+function parseDecisionsList(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((x) => String(x).trim()).filter(Boolean);
+  }
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.map((x) => String(x).trim()).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function formatSessionSearchSnippet(
+  summary: string,
+  decisionsRaw: unknown,
+  nextStep: unknown,
+): string {
+  const decisions = parseDecisionsList(decisionsRaw);
+  const decPart = decisions.length > 0 ? ` | Decisions: ${decisions.slice(0, 2).join('; ')}` : '';
+  const nextPart = nextStep ? ` -> Next: ${String(nextStep)}` : '';
+  return `${summary}${decPart}${nextPart}`;
+}
+
 export function searchMemory(
   db: DatabaseSync,
   paths: RepoPaths,
@@ -548,7 +572,7 @@ export function searchMemory(
     try {
       const sessRows = db
         .prepare(
-          `SELECT s.id, s.summary, s.next_step, s.branch
+          `SELECT s.id, s.summary, s.decisions_json, s.next_step, s.branch
            FROM sessions_fts f
            JOIN sessions s ON s.id = f.id
            WHERE sessions_fts MATCH ? AND s.superseded_by IS NULL
@@ -561,7 +585,7 @@ export function searchMemory(
             source: 'session',
             id: String(r.id),
             title: `session(${String(r.branch || 'main')})`,
-            snippet: `${String(r.summary)}${r.next_step ? ` -> Next: ${String(r.next_step)}` : ''}`,
+            snippet: formatSessionSearchSnippet(String(r.summary), r.decisions_json, r.next_step),
             matchMode: mode,
           },
           baseScore,
@@ -668,16 +692,14 @@ export function searchMemory(
         .all(...sessArgs) as Array<Record<string, unknown>>;
       for (const r of sessRows) {
         const summary = String(r.summary);
-        const exactBonus = summary.toLowerCase().includes(rawLower) ? 14 : 0;
+        const fullText = formatSessionSearchSnippet(summary, r.decisions_json, r.next_step);
+        const exactBonus = fullText.toLowerCase().includes(rawLower) ? 14 : 0;
         addHit(
           {
             source: 'session',
             id: String(r.id),
             title: `session(${String(r.branch || 'main')})`,
-            snippet: buildSnippetAround(
-              `${summary}${r.next_step ? ` -> Next: ${String(r.next_step)}` : ''}`,
-              terms,
-            ),
+            snippet: buildSnippetAround(fullText, terms, 180),
             matchMode: mode,
           },
           baseScore + exactBonus,
@@ -1076,8 +1098,10 @@ export function renderMemoryDigestMarkdown(
     lines.push('- *(none)*');
   } else {
     for (const s of sessions) {
+      const decPart =
+        s.decisions.length > 0 ? ` | Decisions: ${s.decisions.slice(0, 3).join('; ')}` : '';
       lines.push(
-        `- \`${s.id}\` (${s.branch || 'main'}, @${s.actor}): ${s.summary}${s.nextStep ? ` | Next: ${s.nextStep}` : ''}`,
+        `- \`${s.id}\` (${s.branch || 'main'}, @${s.actor}): ${s.summary}${decPart}${s.nextStep ? ` | Next: ${s.nextStep}` : ''}`,
       );
     }
   }

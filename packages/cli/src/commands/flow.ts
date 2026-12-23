@@ -10,6 +10,7 @@ import {
   computeBlastRadius,
   createManagedWorktree,
   createTask,
+  extractDecisionsFromChangeDoc,
   finishSessionHandoff,
   getMergeTargetBranch,
   getNextStep,
@@ -24,10 +25,118 @@ import {
   resolveRepoPaths,
   rollbackToCheckpoint,
   runDeterministicGate,
+  saveLesson,
+  searchMemory,
   submitTask,
+  type LatticeConfig,
+  type LessonRecord,
+  type MemorySearchHit,
+  type RepoPaths,
   type Rigor,
 } from '@lattice/core';
+import type { DatabaseSync } from 'node:sqlite';
 import { openCtx, printOut, type CliGlobals } from '../cli-context.js';
+
+function composeDesignNotes(
+  notes: string | undefined,
+  decisions: string[] | undefined,
+): string | undefined {
+  const cleanNotes = notes?.trim() ?? '';
+  const cleanDecisions = (decisions ?? []).map((d) => d.trim()).filter(Boolean);
+  if (!cleanNotes && cleanDecisions.length === 0) return undefined;
+  const parts: string[] = [];
+  if (cleanNotes) parts.push(cleanNotes);
+  if (cleanDecisions.length > 0) {
+    parts.push(`### Decisions\n${cleanDecisions.map((d) => `- ${d}`).join('\n')}`);
+  }
+  return parts.join('\n\n');
+}
+
+function mergeUniqueDecisions(explicit: string[] | undefined, extracted: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [...(explicit ?? []), ...extracted]) {
+    const clean = raw.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+function parseLessonEntry(
+  raw: string,
+  fallbackTrigger: string,
+): { trigger: string; rule: string; fixPattern?: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split('::').map((p) => p.trim());
+  if (parts.length >= 3 && parts[0] && parts[1]) {
+    return { trigger: parts[0], rule: parts[1], fixPattern: parts.slice(2).join('::').trim() };
+  }
+  if (parts.length === 2 && parts[0] && parts[1]) {
+    return { trigger: parts[0], rule: parts[1] };
+  }
+  return { trigger: fallbackTrigger, rule: trimmed };
+}
+
+function persistDoneLessons(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  actor: string,
+  entries: string[] | undefined,
+  pathGlobs: string[],
+  fallbackTrigger: string,
+): LessonRecord[] {
+  const saved: LessonRecord[] = [];
+  for (const raw of entries ?? []) {
+    const parsed = parseLessonEntry(raw, fallbackTrigger);
+    if (!parsed) continue;
+    saved.push(
+      saveLesson(db, paths, config, {
+        actor,
+        trigger: parsed.trigger,
+        rule: parsed.rule,
+        fixPattern: parsed.fixPattern,
+        pathGlobs: pathGlobs.length > 0 ? pathGlobs : ['**/*'],
+      }),
+    );
+  }
+  return saved;
+}
+
+function recallTaskHindsight(
+  db: DatabaseSync,
+  paths: RepoPaths,
+  config: LatticeConfig,
+  queryParts: Array<string | undefined | null>,
+): MemorySearchHit[] {
+  const query = queryParts
+    .map((p) => p?.trim() ?? '')
+    .filter(Boolean)
+    .join(' ');
+  if (!query) return [];
+  try {
+    const hits = searchMemory(db, paths, query, 6, config);
+    const relevant = hits.filter(
+      (h) =>
+        h.source === 'lesson' ||
+        h.source === 'state' ||
+        (h.source === 'session' && h.snippet.includes('Decisions:')),
+    );
+    return relevant.slice(0, 2);
+  } catch {
+    return [];
+  }
+}
+
+function formatHindsightBlock(hits: MemorySearchHit[]): string {
+  if (hits.length === 0) return '';
+  return '\n  hindsight:\n' + hits.map((h) => `    - [${h.source}] ${h.snippet}`).join('\n');
+}
 
 export function registerFlowCommands(
   program: Command,
@@ -56,6 +165,10 @@ export function registerFlowCommands(
     .option(
       '--notes <text>',
       'Design notes, architecture approach, or key risks for ## Design & Notes',
+    )
+    .option(
+      '--decision <text...>',
+      'Confirmed business or design decision(s) recorded in ## Design & Notes and Hindsight',
     )
     .option('--step <title...>', 'Atomic micro-steps')
     .option('--ac <spec...>', 'Acceptance criteria in "ID:text[::verifyCmd]" format')
@@ -137,14 +250,20 @@ export function registerFlowCommands(
             }
           }
 
+          const hindsight = recallTaskHindsight(db, paths, config, [
+            claimed.task.title,
+            claimed.task.domain,
+          ]);
+
           printOut(
-            { mode: 'claimed', task: claimed.task, worktree: wtInfo ?? null },
+            { mode: 'claimed', task: claimed.task, worktree: wtInfo ?? null, hindsight },
             globalJson(),
             `Started ${claimed.task.id} (${claimed.task.rigor}, ${claimed.task.status}): ${claimed.task.title}` +
               (wtInfo ? `\n  worktree: ${wtInfo.path} (branch: ${wtInfo.branch})` : '') +
               (claimed.fileCollisions.length > 0
                 ? `\n  ⚠️ File scope overlaps: ${claimed.fileCollisions.map((c) => c.taskId).join(', ')}`
                 : '') +
+              formatHindsightBlock(hindsight) +
               dirtyTip,
           );
           return;
@@ -251,7 +370,10 @@ export function registerFlowCommands(
           domain: resolvedDomain,
           baseSha: diffBaseSha,
           goal: goal ?? target,
-          designNotes: (opts.notes as string | undefined)?.trim() || undefined,
+          designNotes: composeDesignNotes(
+            opts.notes as string | undefined,
+            opts.decision as string[] | undefined,
+          ),
           allow: allowSet.size > 0 ? [...allowSet] : undefined,
           deny: opts.deny as string[] | undefined,
           strictBoundary: Boolean(opts.strict),
@@ -302,12 +424,15 @@ export function registerFlowCommands(
             ? `\n  Next: edit/validate ${task.specPath ?? task.id}, then run 'lt spec ready ${task.id}' and 'lt start ${task.id}'.`
             : `\n  Next: implement changes, then run 'lt done' (or 'lt undo' to preview rollback).`;
 
+        const hindsight = recallTaskHindsight(db, paths, config, [target, resolvedDomain]);
+
         printOut(
           {
             mode: claimed ? 'created_and_claimed' : 'created_draft',
             task,
             worktree: wtInfo ?? null,
             autoMatchedDomain,
+            hindsight,
           },
           globalJson(),
           `Started ${task.id} (${task.rigor}, ${task.status}): ${task.title}` +
@@ -320,6 +445,7 @@ export function registerFlowCommands(
             (diffNote ? `\n  from-diff: ${diffNote}` : '') +
             (blastNotes.length > 0 ? `\n  from-blast: ${blastNotes.join('; ')}` : '') +
             (wtInfo ? `\n  worktree: ${wtInfo.path} (branch: ${wtInfo.branch})` : '') +
+            formatHindsightBlock(hindsight) +
             dirtyTip +
             nextHint,
         );
@@ -348,6 +474,14 @@ export function registerFlowCommands(
     .option(
       '--evidence <entry...>',
       'Manual verification evidence for text-only ACs ("AC-1:verified note")',
+    )
+    .option(
+      '--decision <text...>',
+      'Key business or design decision(s) to persist into Hindsight memory',
+    )
+    .option(
+      '--lesson <entry...>',
+      'Pitfall lesson(s) to persist into Hindsight ("rule" or "trigger::rule[::fix]")',
     )
     .option('--summary <text>', 'Custom session summary')
     .option('--actor <actor>', 'Actor override')
@@ -382,9 +516,20 @@ export function registerFlowCommands(
           const summary =
             (opts.summary as string | undefined)?.trim() ||
             `Completed L0 changes (${report.touchedFiles.length} file(s))`;
+          const l0Decisions = mergeUniqueDecisions(opts.decision as string[] | undefined, []);
+          const l0Lessons = persistDoneLessons(
+            db,
+            paths,
+            config,
+            actor,
+            opts.lesson as string[] | undefined,
+            report.touchedFiles,
+            'l0-change',
+          );
           const handoff = finishSessionHandoff(db, paths, config, {
             actor,
             summary,
+            decisions: l0Decisions.length > 0 ? l0Decisions : undefined,
             nextStep: 'Review diff and commit changes',
           });
           const scopeTip =
@@ -392,9 +537,18 @@ export function registerFlowCommands(
               ? `\n  Tip: ${report.touchedFiles.length} files changed — anchor scope & PR brief anytime via 'lt start "<title>" --from-diff'.`
               : '';
           printOut(
-            { mode: 'l0_done', report, session: handoff.session },
+            {
+              mode: 'l0_done',
+              report,
+              session: handoff.session,
+              savedDecisions: l0Decisions,
+              savedLessons: l0Lessons,
+            },
             globalJson(),
-            `Done (L0 quick gate passed, ${report.touchedFiles.length} file(s)). Session saved: ${handoff.session.id}${scopeTip}`,
+            `Done (L0 quick gate passed, ${report.touchedFiles.length} file(s)). Session saved: ${handoff.session.id}` +
+              (l0Decisions.length > 0 ? `\n  decisions saved: ${l0Decisions.length}` : '') +
+              (l0Lessons.length > 0 ? `\n  lessons saved: ${l0Lessons.length}` : '') +
+              scopeTip,
           );
           return;
         }
@@ -543,6 +697,26 @@ export function registerFlowCommands(
           scoped: Boolean(opts.scoped),
         });
 
+        // Harvest confirmed decisions from Change Spec + explicit --decision flags, and save --lesson entries
+        const harvestedDecisions = mergeUniqueDecisions(
+          opts.decision as string[] | undefined,
+          extractDecisionsFromChangeDoc(effectivePaths, submitted.id),
+        );
+        const savedLessons = persistDoneLessons(
+          db,
+          effectivePaths,
+          config,
+          actor,
+          opts.lesson as string[] | undefined,
+          submitted.allowGlobs.length > 0 ? submitted.allowGlobs : report.touchedFiles,
+          submitted.domain ?? submitted.title,
+        );
+        const hindsightSavedLines =
+          (harvestedDecisions.length > 0
+            ? `\n  hindsight decisions: ${harvestedDecisions.length}`
+            : '') +
+          (savedLessons.length > 0 ? `\n  hindsight lessons: ${savedLessons.length}` : '');
+
         // 4. L2 stops at reviewing and points to independent audit; L1 archives if not awaiting merge
         if (submitted.rigor === 'L2') {
           const handoff = finishSessionHandoff(db, effectivePaths, config, {
@@ -551,12 +725,21 @@ export function registerFlowCommands(
             summary:
               (opts.summary as string | undefined)?.trim() ||
               `Gated & submitted L2 task ${submitted.id}: ${submitted.title}`,
+            decisions: harvestedDecisions.length > 0 ? harvestedDecisions : undefined,
             nextStep: `Independent review: lt review ${submitted.id} --approve (or lt relay ${submitted.id} --to <client> --mode review)`,
           });
           printOut(
-            { mode: 'submitted_l2', task: submitted, report, session: handoff.session },
+            {
+              mode: 'submitted_l2',
+              task: submitted,
+              report,
+              session: handoff.session,
+              savedDecisions: harvestedDecisions,
+              savedLessons,
+            },
             globalJson(),
             `PASS gate ${report.id} -> submitted ${submitted.id} (${submitted.status})` +
+              hindsightSavedLines +
               `\n  Next: lt review ${submitted.id} --approve (or lt relay ${submitted.id} --to <client> --mode review)`,
           );
           return;
@@ -573,6 +756,7 @@ export function registerFlowCommands(
             summary:
               (opts.summary as string | undefined)?.trim() ||
               `Completed ${submitted.id}: ${submitted.title}`,
+            decisions: harvestedDecisions.length > 0 ? harvestedDecisions : undefined,
             nextStep,
           });
           printOut(
@@ -582,12 +766,15 @@ export function registerFlowCommands(
               report,
               autoCompletedSteps,
               session: handoff.session,
+              savedDecisions: harvestedDecisions,
+              savedLessons,
             },
             globalJson(),
             `PASS gate ${report.id} -> ${submitted.id} (${submitted.status})` +
               (autoCompletedSteps.length > 0
                 ? `\n  steps completed: ${autoCompletedSteps.join(', ')}`
                 : '') +
+              hindsightSavedLines +
               `\n  Next: ${nextStep}`,
           );
           return;
@@ -628,6 +815,7 @@ export function registerFlowCommands(
           summary:
             (opts.summary as string | undefined)?.trim() ||
             `Completed & archived ${archived.task.id}: ${archived.task.title}`,
+          decisions: harvestedDecisions.length > 0 ? harvestedDecisions : undefined,
           nextStep: 'Run `lt next` for the next task or `lt pr` to export PR summary',
         });
 
@@ -644,6 +832,8 @@ export function registerFlowCommands(
             autoCompletedSteps,
             specMerge: archived.specMerge,
             session: handoff.session,
+            savedDecisions: harvestedDecisions,
+            savedLessons,
           },
           globalJson(),
           `Done ${archived.task.id} (gate ${report.id} PASS -> archived)` +
@@ -656,6 +846,7 @@ export function registerFlowCommands(
             (archived.specMerge.mergedSpecPath
               ? `\n  spec merged: +${archived.specMerge.addedCount}/~${archived.specMerge.modifiedCount}/-${archived.specMerge.removedCount} into ${archived.specMerge.mergedSpecPath}`
               : '') +
+            hindsightSavedLines +
             specTip +
             `\n  session: ${handoff.session.id}`,
         );
