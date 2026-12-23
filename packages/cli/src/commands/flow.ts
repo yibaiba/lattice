@@ -6,6 +6,7 @@ import {
   archiveTask,
   claimTask,
   collectDiffTaskSeed,
+  collectRecentCuredCommands,
   completeStep,
   computeBlastRadius,
   createManagedWorktree,
@@ -338,7 +339,8 @@ export function registerFlowCommands(
                 `    --allow "src/module/**" \\\n` +
                 `    --step "Implement core logic" \\\n` +
                 `    --step "Wire UI/integration and tests" \\\n` +
-                `    --ac "AC-1:Expected behavior holds::pnpm test"\n` +
+                `    --ac "AC-1:Expected behavior holds::pnpm test" \\\n` +
+                `    --decision "Key business rule or design trade-off"\n` +
                 `(Use --from-diff to retroactively anchor existing edits, or --quick for trivial scaffolding.)`,
             );
           }
@@ -516,7 +518,8 @@ export function registerFlowCommands(
           const summary =
             (opts.summary as string | undefined)?.trim() ||
             `Completed L0 changes (${report.touchedFiles.length} file(s))`;
-          const l0Decisions = mergeUniqueDecisions(opts.decision as string[] | undefined, []);
+          const l0Cured = collectRecentCuredCommands(db);
+          const l0Decisions = mergeUniqueDecisions(opts.decision as string[] | undefined, l0Cured);
           const l0Lessons = persistDoneLessons(
             db,
             paths,
@@ -697,11 +700,17 @@ export function registerFlowCommands(
           scoped: Boolean(opts.scoped),
         });
 
-        // Harvest confirmed decisions from Change Spec + explicit --decision flags, and save --lesson entries
-        const harvestedDecisions = mergeUniqueDecisions(
+        // Harvest confirmed decisions from Change Spec + explicit --decision flags,
+        // falling back to any cured command failures observed during this task, and save --lesson entries
+        const explicitAndSpecDecisions = mergeUniqueDecisions(
           opts.decision as string[] | undefined,
           extractDecisionsFromChangeDoc(effectivePaths, submitted.id),
         );
+        const curedFallback = collectRecentCuredCommands(db, submitted.id);
+        const harvestedDecisions =
+          explicitAndSpecDecisions.length > 0
+            ? explicitAndSpecDecisions
+            : mergeUniqueDecisions([], curedFallback);
         const savedLessons = persistDoneLessons(
           db,
           effectivePaths,
@@ -716,6 +725,12 @@ export function registerFlowCommands(
             ? `\n  hindsight decisions: ${harvestedDecisions.length}`
             : '') +
           (savedLessons.length > 0 ? `\n  hindsight lessons: ${savedLessons.length}` : '');
+        const hindsightTip =
+          explicitAndSpecDecisions.length === 0 &&
+          savedLessons.length === 0 &&
+          (report.touchedFiles.length >= 3 || curedFallback.length > 0)
+            ? `\n  hindsight tip: capture any non-obvious trade-off or pitfall via 'lt mem lesson "<rule>"' (or pass '--decision' / '--lesson' to 'lt done').`
+            : '';
 
         // 4. L2 stops at reviewing and points to independent audit; L1 archives if not awaiting merge
         if (submitted.rigor === 'L2') {
@@ -847,6 +862,7 @@ export function registerFlowCommands(
               ? `\n  spec merged: +${archived.specMerge.addedCount}/~${archived.specMerge.modifiedCount}/-${archived.specMerge.removedCount} into ${archived.specMerge.mergedSpecPath}`
               : '') +
             hindsightSavedLines +
+            hindsightTip +
             specTip +
             `\n  session: ${handoff.session.id}`,
         );

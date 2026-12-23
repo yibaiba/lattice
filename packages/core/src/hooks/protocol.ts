@@ -15,6 +15,14 @@ const EVENT_ALIASES: Record<string, CanonicalHookEvent> = {
   sessionstart: 'session_start',
   before_agent_start: 'session_start',
   beforeagentstart: 'session_start',
+  user_prompt: 'user_prompt',
+  userprompt: 'user_prompt',
+  user_prompt_submit: 'user_prompt',
+  userpromptsubmit: 'user_prompt',
+  before_agent: 'user_prompt',
+  beforeagent: 'user_prompt',
+  before_submit_prompt: 'user_prompt',
+  beforesubmitprompt: 'user_prompt',
   pre_invocation: 'pre_invocation',
   preinvocation: 'pre_invocation',
   pre_tool: 'pre_tool',
@@ -177,6 +185,17 @@ export function normalizeHookStdin(
       typeof wsPaths[0] === 'string' ? wsPaths[0] : undefined,
     ) ?? fallbackCwd;
   const subagentPrompt = pickStr(toolInput.prompt, toolInput.Prompt, parsed.prompt);
+  const userPrompt =
+    event === 'user_prompt'
+      ? pickStr(
+          parsed.prompt,
+          parsed.user_prompt,
+          parsed.userPrompt,
+          parsed.message,
+          parsed.text,
+          toolInput.prompt,
+        )
+      : undefined;
 
   let subagentRole: 'implement' | 'review' | 'debug' | undefined;
   const roleHint = (pickStr(toolInput.role, toolInput.Role, subagentPrompt) ?? '').toLowerCase();
@@ -191,6 +210,7 @@ export function normalizeHookStdin(
     sessionId: pickStr(parsed.session_id, parsed.sessionId),
     modelId: pickModelId(parsed),
     transcriptPath: pickStr(parsed.transcript_path, parsed.transcriptPath),
+    userPrompt,
     toolName,
     filePath,
     content,
@@ -261,11 +281,13 @@ export function serializeHookDecision(
     const claudeEventName =
       event === 'session_start'
         ? 'SessionStart'
-        : event === 'post_tool'
-          ? 'PostToolUse'
-          : event === 'subagent_start'
-            ? 'SubagentStart'
-            : 'PreCompact';
+        : event === 'user_prompt'
+          ? 'UserPromptSubmit'
+          : event === 'post_tool'
+            ? 'PostToolUse'
+            : event === 'subagent_start'
+              ? 'SubagentStart'
+              : 'PreCompact';
 
     if (decision.additionalContext) {
       return {
@@ -287,13 +309,15 @@ export function serializeHookDecision(
     const geminiEventName =
       event === 'session_start'
         ? 'SessionStart'
-        : event === 'pre_tool'
-          ? 'BeforeTool'
-          : event === 'post_tool'
-            ? 'AfterTool'
-            : event === 'pre_compact'
-              ? 'PreCompress'
-              : 'AfterAgent';
+        : event === 'user_prompt'
+          ? 'BeforeAgent'
+          : event === 'pre_tool'
+            ? 'BeforeTool'
+            : event === 'post_tool'
+              ? 'AfterTool'
+              : event === 'pre_compact'
+                ? 'PreCompress'
+                : 'AfterAgent';
 
     const payload: Record<string, unknown> = {
       decision: decision.decision === 'allow' ? 'allow' : event === 'stop' ? 'block' : 'deny',
@@ -310,7 +334,7 @@ export function serializeHookDecision(
 
   if (client === 'antigravity') {
     // Strict camelCase protojson contract (no unknown keys allowed!)
-    if (event === 'session_start' || event === 'pre_invocation') {
+    if (event === 'session_start' || event === 'pre_invocation' || event === 'user_prompt') {
       if (decision.additionalContext) {
         return {
           exitCode: 0,

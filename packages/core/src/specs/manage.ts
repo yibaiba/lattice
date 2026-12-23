@@ -822,6 +822,18 @@ export function validateChangeSpec(
     });
   }
 
+  const designNotesText = extractMarkdownSection(doc.body, 'Design & Notes');
+  if (isL2 && (!designNotesText || designNotesText.trim().length < 8)) {
+    issues.push({
+      gate: 'spec',
+      ruleId: 'spec-missing-design-notes',
+      severity: 'warn',
+      message:
+        'L2 spec has no "## Design & Notes"; capture agreed trade-offs/decisions so Hindsight preserves why this approach was chosen.',
+      file: relPath,
+    });
+  }
+
   // 2. Scope globs
   if (fm.rigor !== 'L0' && fm.allow.length === 0) {
     issues.push({

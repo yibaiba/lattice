@@ -176,6 +176,7 @@ function mergeClaudeSettings(
   };
 
   hooks.SessionStart = [...stripOld(hooks.SessionStart), makeEntry('session_start')];
+  hooks.UserPromptSubmit = [...stripOld(hooks.UserPromptSubmit), makeEntry('user_prompt')];
   hooks.PreToolUse = [
     ...stripOld(hooks.PreToolUse),
     makeEntry('pre_tool', 'Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|Agent|Task'),
@@ -239,6 +240,10 @@ function mergeGeminiSettings(
     makeEntry('session-start', 'session_start', 'startup'),
     makeEntry('session-resume', 'session_start', 'resume'),
     makeEntry('session-clear', 'session_start', 'clear'),
+  ];
+  hooks.BeforeAgent = [
+    ...stripOld(hooks.BeforeAgent),
+    makeEntry('before-agent', 'user_prompt', '*'),
   ];
   hooks.BeforeTool = [
     ...stripOld(hooks.BeforeTool),
@@ -328,6 +333,10 @@ function mergeCursorHooks(existing: Record<string, unknown>, bin: string): Recor
     return arr.filter((item) => !JSON.stringify(item).includes('--client cursor'));
   };
 
+  hooks.beforeSubmitPrompt = [
+    ...stripOld(hooks.beforeSubmitPrompt),
+    { command: `${bin} hook user_prompt --client cursor`, timeout: 5 },
+  ];
   hooks.beforeShellExecution = [
     ...stripOld(hooks.beforeShellExecution),
     { command: `${bin} hook pre_tool --client cursor`, timeout: 5 },
@@ -360,6 +369,7 @@ function mergeCodexHooks(existing: Record<string, unknown>, bin: string): Record
   });
 
   hooks.SessionStart = [...stripOld(hooks.SessionStart), makeEntry('session_start')];
+  hooks.UserPromptSubmit = [...stripOld(hooks.UserPromptSubmit), makeEntry('user_prompt')];
   hooks.PreToolUse = [...stripOld(hooks.PreToolUse), makeEntry('pre_tool')];
   hooks.PostToolUse = [...stripOld(hooks.PostToolUse), makeEntry('post_tool')];
   hooks.Stop = [...stripOld(hooks.Stop), makeEntry('stop')];

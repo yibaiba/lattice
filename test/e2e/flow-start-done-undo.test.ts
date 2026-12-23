@@ -13,6 +13,9 @@ import {
   matchLivingSpecDomain,
   openStateDb,
   resolveRepoPaths,
+  runHookFast,
+  shouldSuggestRestrainedClarify,
+  validateChangeSpec,
 } from '@lattice/core';
 
 const tempDirs: string[] = [];
@@ -1206,5 +1209,133 @@ describe('3-Verb Golden Path: lt start, lt done, and lt undo', () => {
       ),
     ).toBe(true);
     expect(taskId).not.toBe(nextStart.json.task.id);
+  });
+
+  it('triggers restrained UserPromptSubmit clarify hook only on ambiguous feature prompts and guides Hindsight capture', () => {
+    // 1. Heuristic precision: fires on ambiguous feature/design/refactor prompts, stays silent on noise/bugfixes
+    expect(shouldSuggestRestrainedClarify('帮我新增一个基于租户的 API 限流功能')).toBe(true);
+    expect(
+      shouldSuggestRestrainedClarify('Implement a billing webhook integration for Stripe'),
+    ).toBe(true);
+    expect(shouldSuggestRestrainedClarify('重构权限模块，支持多角色继承')).toBe(true);
+
+    // Must NOT trigger on confirmations, bugfixes, diagnostics, slash commands, or detailed specs
+    expect(shouldSuggestRestrainedClarify('可以')).toBe(false);
+    expect(shouldSuggestRestrainedClarify('1A 2B')).toBe(false);
+    expect(shouldSuggestRestrainedClarify('Fix the null pointer error in login.ts')).toBe(false);
+    expect(shouldSuggestRestrainedClarify('帮我修复一下登录页报错')).toBe(false);
+    expect(shouldSuggestRestrainedClarify('看看最近的运行状态咋样')).toBe(false);
+    expect(shouldSuggestRestrainedClarify('/compact')).toBe(false);
+    expect(shouldSuggestRestrainedClarify('Implement cache --allow src/cache.ts AC-1:works')).toBe(
+      false,
+    );
+
+    const repo = setupRepo();
+
+    // 2. Claude UserPromptSubmit fires once on feature prompt, then dedups follow-up in same session
+    const firstResp = runHookFast({
+      event: 'UserPromptSubmit',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        session_id: 'sess-clarify-1',
+        prompt: '帮我新增一个多租户配额告警系统',
+      }),
+    });
+    expect(firstResp.exitCode).toBe(0);
+    const firstJson = JSON.parse(firstResp.stdout) as {
+      hookSpecificOutput?: { hookEventName?: string; additionalContext?: string };
+    };
+    expect(firstJson.hookSpecificOutput?.hookEventName).toBe('UserPromptSubmit');
+    expect(firstJson.hookSpecificOutput?.additionalContext).toContain('[Lattice Clarify]');
+    expect(firstJson.hookSpecificOutput?.additionalContext).toContain('(Recommended)');
+
+    // Follow-up in same session is deduplicated (zero harassment while answering questions)
+    const secondResp = runHookFast({
+      event: 'UserPromptSubmit',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        session_id: 'sess-clarify-1',
+        prompt: '设计一下方案，按默认推荐即可',
+      }),
+    });
+    expect(secondResp.stdout).toBe('{}');
+
+    // Gemini BeforeAgent protocol serialization works cleanly for a fresh session
+    const geminiResp = runHookFast({
+      event: 'BeforeAgent',
+      client: 'gemini',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        session_id: 'sess-clarify-gemini',
+        prompt: 'Design a new webhook retry workflow with backoff',
+      }),
+    });
+    const geminiJson = JSON.parse(geminiResp.stdout) as {
+      decision?: string;
+      hookSpecificOutput?: { hookEventName?: string; additionalContext?: string };
+    };
+    expect(geminiJson.decision).toBe('allow');
+    expect(geminiJson.hookSpecificOutput?.hookEventName).toBe('BeforeAgent');
+    expect(geminiJson.hookSpecificOutput?.additionalContext).toContain('[Lattice Clarify]');
+
+    // Hollow `lt start` error includes `--decision` example
+    const hollow = runCli(repo, ['start', 'Add quota alerts']);
+    expect(hollow.status).not.toBe(0);
+    expect(`${hollow.stdout}${hollow.stderr}`).toContain('--decision');
+
+    // Once an active task exists, UserPromptSubmit stays completely silent
+    const activeStart = runCliJson<{ task: { id: string } }>(repo, [
+      'start',
+      'Add quota alerts',
+      '--allow',
+      'src/greet.ts',
+      '--step',
+      'Add alert check',
+      '--ac',
+      'AC-1:compiles::node -e "process.exit(0)"',
+    ]);
+    expect(activeStart.status).toBe(0);
+
+    const duringTaskResp = runHookFast({
+      event: 'UserPromptSubmit',
+      client: 'claude',
+      cwd: repo,
+      stdinText: JSON.stringify({
+        session_id: 'sess-clarify-fresh',
+        prompt: 'Implement another new feature right now',
+      }),
+    });
+    expect(duringTaskResp.stdout).toBe('{}');
+
+    // 3. L2 spec without ## Design & Notes emits non-blocking spec-missing-design-notes warn
+    const l2Draft = runCliJson<{ id: string }>(repo, [
+      'task',
+      'create',
+      'High risk auth refactor',
+      '--rigor',
+      'L2',
+      '--goal',
+      'Refactor auth token verification safely',
+      '--allow',
+      'src/greet.ts',
+      '--step',
+      'Verify token flow',
+      '--ac',
+      'AC-1:Token verification rejects expired signatures::node -e "process.exit(0)"',
+    ]);
+    expect(l2Draft.status).toBe(0);
+    const paths = resolveRepoPaths(repo);
+    const db = openStateDb(paths.stateDbPath);
+    try {
+      const val = validateChangeSpec(db, paths, l2Draft.json.id);
+      expect(val.passed).toBe(true);
+      expect(
+        val.issues.some((i) => i.ruleId === 'spec-missing-design-notes' && i.severity === 'warn'),
+      ).toBe(true);
+    } finally {
+      db.close();
+    }
   });
 });

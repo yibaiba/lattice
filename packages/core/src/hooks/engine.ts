@@ -53,6 +53,7 @@ import { evaluateCustomRules } from './rules.js';
 
 export type CanonicalHookEvent =
   | 'session_start'
+  | 'user_prompt'
   | 'pre_invocation'
   | 'pre_tool'
   | 'post_tool'
@@ -68,6 +69,7 @@ export interface NormalizedHookInput {
   sessionId?: string;
   modelId?: string;
   transcriptPath?: string;
+  userPrompt?: string;
   toolName?: string;
   filePath?: string;
   content?: string;
@@ -383,6 +385,9 @@ export function evaluateHookEvent(
     case 'session_start':
       result = handleSessionStart(db, paths, config, identity, task, resolvedProfile, input, t0);
       break;
+    case 'user_prompt':
+      result = handleUserPrompt(db, task, resolvedProfile, input, t0);
+      break;
     case 'pre_invocation':
       result = handlePreInvocation(db, task, t0);
       break;
@@ -410,6 +415,71 @@ export function evaluateHookEvent(
   const modelFamily = resolvedProfile.modelFamily || 'other';
   recordFlightEvent(db, input, modelFamily, task?.id ?? null, result);
   return result;
+}
+
+const CLARIFY_HINT_TTL_MS = 5 * 60 * 1000;
+const CLARIFY_EXCLUDE_RE =
+  /^\s*(?:\/|ok\b|yes\b|go ahead\b|proceed\b|continue\b|done\b|looks good\b|lgtm\b|ship it\b|[1-9][a-d](?:\s+[1-9][a-d])*$|(?:可以|好的|好|行|继续|同意|按默认|全按推荐|没问题|开始吧|发版|发布|提交|推送)\b)|\b(?:fix\b|bug\b|bugfix\b|hotfix\b|error\b|exception\b|crash\b|typo\b|failing\b|failed\b|debug\b|trace\b|stack\s*trace\b|why\b|what\s+is\b|explain\b|check\b|inspect\b|review\b|status\b|run\s+test|git\s+(?:status|diff|commit|push)|lint\b|format\b|release\b|upgrade\b|lt\s+(?:start|done|gate|status|stats|spec|mem|upgrade))|(?:修复|修一下|报错|异常|崩溃|排查|调试|查一下|看看|检查|解释|为什么|怎么回事|状态咋样|跑测试|发版本|升级)/i;
+const CLARIFY_FEATURE_INTENT_RE =
+  /\b(?:implement|build|design|architect|refactor|rewrite|migrate|introduce|integrate|create\s+(?:a\s+)?(?:new\s+)?(?:feature|module|service|system|endpoint|api|workflow|page|dashboard|command|hook|plugin)|add\s+(?:a\s+)?(?:new\s+)?(?:feature|support|module|service|system|auth|billing|rate\s*limit|cache|queue|webhook|export|import|permission|role|plugin|provider|integration|mode|workflow))\b|(?:新增|实现|设计|重构|架构|改造|接入|集成|迁移|搭建|做一个|写一个|加一个|开发一个|支持一下|需求|方案)/i;
+
+/**
+ * Strict, low-noise heuristic ("prefer false negatives over false positives") that detects
+ * non-trivial feature/design/refactor prompts where a brief pre-spec clarification prevents rework.
+ */
+export function shouldSuggestRestrainedClarify(prompt: string): boolean {
+  const trimmed = prompt.trim();
+  if (!trimmed) return false;
+  // Already looks like a detailed multi-bullet spec or explicit command
+  if (trimmed.length > 600) return false;
+  const bulletCount = (trimmed.match(/^\s*[-*•]\s+/gm) ?? []).length;
+  if (bulletCount >= 4) return false;
+  if (/\bAC-\d+:/i.test(trimmed) || /--allow\b/.test(trimmed)) return false;
+
+  const hasCjk = /[\u4e00-\u9fff]/.test(trimmed);
+  if (hasCjk ? trimmed.length < 8 : trimmed.length < 16) return false;
+
+  if (CLARIFY_EXCLUDE_RE.test(trimmed)) return false;
+  return CLARIFY_FEATURE_INTENT_RE.test(trimmed);
+}
+
+function handleUserPrompt(
+  db: DatabaseSync,
+  task: TaskRecord | null,
+  resolvedProfile: ResolvedProfile,
+  input: NormalizedHookInput,
+  t0: number,
+): HookDecision {
+  // Zero noise in quiet mode or when already inside an active scoped task
+  if (resolvedProfile.mode === 'quiet' || task !== null) {
+    return { decision: 'allow', latencyMs: performance.now() - t0 };
+  }
+  const prompt = input.userPrompt?.trim() ?? '';
+  if (!shouldSuggestRestrainedClarify(prompt)) {
+    return { decision: 'allow', latencyMs: performance.now() - t0 };
+  }
+
+  // Deduplicate per session for 5 minutes so user answers to our questions never re-trigger the hint
+  const sessionKey = input.sessionId ?? 'repo';
+  const hintKey = `clarify_hint:${sessionKey}`;
+  const row = db
+    .prepare('SELECT updated_at FROM runtime_counters WHERE scope_key = ?')
+    .get(hintKey) as { updated_at: string } | undefined;
+  if (row) {
+    const ageMs = Date.now() - Date.parse(row.updated_at);
+    if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < CLARIFY_HINT_TTL_MS) {
+      return { decision: 'allow', latencyMs: performance.now() - t0 };
+    }
+  }
+  setCounter(db, hintKey, 1, shortHash(prompt));
+
+  return {
+    decision: 'allow',
+    ruleId: 'restrained-clarify',
+    additionalContext:
+      '[Lattice Clarify] Ground silently first (`lt map`/`lt spec list`/`lt mem search`). If business rules, failure behavior, or scope have real ambiguity, ask ≤1 round (≤3 questions with `(Recommended)` defaults) before `lt start --allow --step --ac --decision`; skip questions if already clear.',
+    latencyMs: performance.now() - t0,
+  };
 }
 
 function handlePreInvocation(db: DatabaseSync, task: TaskRecord | null, t0: number): HookDecision {
@@ -444,6 +514,7 @@ function handleSessionStart(
   const sessionKey = input.sessionId ?? 'repo';
   setCounter(db, `untracked_edits:${sessionKey}`, 0, '');
   clearSpecGuardCounters(db, sessionKey);
+  db.prepare('DELETE FROM runtime_counters WHERE scope_key = ?').run(`clarify_hint:${sessionKey}`);
 
   // Passive zero-token AutoDream consolidation when threshold reached
   try {
@@ -1223,7 +1294,7 @@ function handleSubagentStop(
   return { decision: 'allow', latencyMs: performance.now() - t0 };
 }
 
-function collectRecentCuredCommands(
+export function collectRecentCuredCommands(
   db: DatabaseSync,
   taskId?: string,
   sinceIso?: string,
