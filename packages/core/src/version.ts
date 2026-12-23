@@ -1,4 +1,4 @@
-export const LATTICE_VERSION = '0.1.20';
+export const LATTICE_VERSION = '0.1.21';
 export const MIN_NODE_MAJOR = 22;
 export const MIN_NODE_MINOR = 13;
 
