@@ -157,6 +157,7 @@ function formatPiModel(model?: string | PiModelRef): string | undefined {
 export default function latticePiExtension(pi: PiExtensionAPI): void {
   let injectedThisSession = false;
   let activeModel: string | undefined;
+  let piSessionId = \`pi-\${process.pid}-\${Date.now().toString(36)}\`;
 
   const currentModel = (ctx?: PiExtensionContext): string | undefined => {
     const live = formatPiModel(ctx?.model);
@@ -166,7 +167,7 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
 
   const withModel = (payload: Record<string, unknown>, ctx?: PiExtensionContext): Record<string, unknown> => {
     const m = currentModel(ctx);
-    return m ? { ...payload, model: m } : payload;
+    return { session_id: piSessionId, ...payload, ...(m ? { model: m } : {}) };
   };
 
   pi.on('model_select', (event, ctx) => {
@@ -176,6 +177,7 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
 
   const snapshotAndReset = (reason: string, ctx?: PiExtensionContext) => {
     injectedThisSession = false;
+    piSessionId = \`pi-\${process.pid}-\${Date.now().toString(36)}\`;
     const cwd = ctx?.cwd ?? process.cwd();
     const res = callLatticeHook('pre_compact', withModel({ cwd, reason }, ctx), cwd);
     pi.appendEntry?.('lattice-snapshot', {
@@ -189,18 +191,47 @@ export default function latticePiExtension(pi: PiExtensionAPI): void {
   };
 
   // 1. Session context injection (capped <300 tokens; auto re-injects after compact or tree switch)
+  //    + low-noise restrained clarify hint on ambiguous new feature prompts (via message to preserve systemPrompt cache)
   pi.on('before_agent_start', (event, ctx) => {
-    if (injectedThisSession) return;
-    injectedThisSession = true;
     const cwd = ctx?.cwd ?? process.cwd();
-    const res = callLatticeHook('session_start', withModel({ cwd }, ctx), cwd);
-    if (!res.additionalContext) return;
-    const currentPrompt = typeof event.systemPrompt === 'string' ? event.systemPrompt : '';
-    return {
-      systemPrompt: currentPrompt
-        ? \`\${currentPrompt}\\n\\n\${res.additionalContext}\`
-        : res.additionalContext,
-    };
+    const out: {
+      systemPrompt?: string;
+      message?: { customType: string; content: string; display: boolean };
+    } = {};
+
+    if (!injectedThisSession) {
+      injectedThisSession = true;
+      const res = callLatticeHook('session_start', withModel({ cwd }, ctx), cwd);
+      if (res.additionalContext) {
+        const currentPrompt = typeof event.systemPrompt === 'string' ? event.systemPrompt : '';
+        out.systemPrompt = currentPrompt
+          ? \`\${currentPrompt}\\n\\n\${res.additionalContext}\`
+          : res.additionalContext;
+      }
+    }
+
+    const userPrompt =
+      typeof event.prompt === 'string'
+        ? event.prompt.trim()
+        : typeof event.userPrompt === 'string'
+          ? event.userPrompt.trim()
+          : '';
+    if (userPrompt) {
+      const clarify = callLatticeHook(
+        'user_prompt',
+        withModel({ cwd, prompt: userPrompt }, ctx),
+        cwd,
+      );
+      if (clarify.additionalContext) {
+        out.message = {
+          customType: 'lattice-clarify',
+          content: clarify.additionalContext,
+          display: false,
+        };
+      }
+    }
+
+    return out.systemPrompt || out.message ? out : undefined;
   });
 
   // 2. Real-time pre-tool guardrail (blocks lazy stubs, deny globs, locked specs, dangerous bash, unheld locks)

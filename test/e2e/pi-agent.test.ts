@@ -362,4 +362,69 @@ describe('Pi Coding Agent Native Extension, Skills, MCP & Uninstall', () => {
     expect(fs.existsSync(auditSkillPath)).toBe(false);
     expect(fs.existsSync(mcpPath)).toBe(false);
   });
+
+  it('wires restrained user_prompt clarify hint through Pi before_agent_start without busting systemPrompt cache', async () => {
+    const home = makeTempDir('lattice-pi-clarify-home-');
+    process.env.LATTICE_HOME = home;
+    const repo = makeTempDir('lattice-pi-clarify-repo-');
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', 'user.name', 'Tester']);
+    git(repo, ['config', 'user.email', 'tester@example.com']);
+    fs.writeFileSync(
+      path.join(repo, 'package.json'),
+      JSON.stringify({ name: 'pi-clarify-demo', dependencies: {} }),
+      'utf8',
+    );
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src/index.ts'), 'export const ok = true;\n', 'utf8');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'init']);
+
+    initProject({
+      cwd: repo,
+      targets: ['pi'],
+      auto: true,
+      actor: 'pi-dev',
+      commandBin: `${process.execPath} ${BIN_PATH}`,
+    });
+
+    const extPath = path.join(repo, '.pi', 'extensions', 'lattice.ts');
+    const mod = (await import(`${pathToFileURL(extPath).href}?t=${Date.now()}`)) as {
+      default: (api: unknown) => void;
+    };
+    type Handler = (event: Record<string, unknown>, ctx?: unknown) => unknown;
+    const listeners = new Map<string, Handler>();
+    mod.default({
+      on: (event: string, handler: Handler) => {
+        listeners.set(event, handler);
+      },
+    });
+    const ctx = { cwd: repo };
+    const beforeStart = listeners.get('before_agent_start')!;
+
+    // Turn 1: bugfix prompt injects session_start systemPrompt only (no clarify hint)
+    const turn1 = beforeStart({ systemPrompt: 'BASE', prompt: '帮我修复一下登录报错' }, ctx) as {
+      systemPrompt?: string;
+      message?: { customType: string; content: string; display: boolean };
+    };
+    expect(turn1.systemPrompt).toContain('[Lattice Session Context]');
+    expect(turn1.message).toBeUndefined();
+
+    // Turn 2: ambiguous feature prompt injects hidden clarify message WITHOUT touching systemPrompt
+    const turn2 = beforeStart(
+      { systemPrompt: 'BASE', prompt: '帮我新增一个基于租户的 API 限流模块' },
+      ctx,
+    ) as {
+      systemPrompt?: string;
+      message?: { customType: string; content: string; display: boolean };
+    };
+    expect(turn2.systemPrompt).toBeUndefined();
+    expect(turn2.message?.customType).toBe('lattice-clarify');
+    expect(turn2.message?.display).toBe(false);
+    expect(turn2.message?.content).toContain('[Lattice Clarify]');
+
+    // Turn 3: follow-up in same session is deduplicated (returns undefined)
+    const turn3 = beforeStart({ systemPrompt: 'BASE', prompt: '设计一下方案，按默认来' }, ctx);
+    expect(turn3).toBeUndefined();
+  });
 });
